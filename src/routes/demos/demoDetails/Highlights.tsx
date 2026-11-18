@@ -58,7 +58,13 @@ function involvedPlayers(
       return [highlight.player];
     case "PlayerTeamChange":
       return [highlight.player];
-    default:
+    // Listed rather than a `default`, so that a new type must say whether it names players
+    case "Message":
+    case "RoundStalemate":
+    case "SuddenDeath":
+    case "RoundStart":
+    case "RoundWin":
+    case "Pause":
       return [];
   }
 }
@@ -76,55 +82,38 @@ function doesHighlightIncludePlayer(
   return players.some((player) => samePlayer(playerId, player, aliases));
 }
 
-function visibleHighlightTypes(filters: Filters): HighlightType[] {
-  const result: HighlightType[] = [];
-
-  if (filters.visibleHighlights.airshots) {
-    result.push("Airshot");
-    result.push("CrossbowAirshot");
-  }
-  if (filters.visibleHighlights.captures) {
-    result.push("PointCaptured");
-  }
-  if (filters.visibleHighlights.chat) {
-    result.push("ChatMessage");
-  }
-  if (filters.visibleHighlights.connectionMessages) {
-    result.push("PlayerConnected");
-    result.push("PlayerDisconnected");
-    result.push("PlayerTeamChange");
-  }
-  if (filters.visibleHighlights.killfeed) {
-    result.push("Kill");
-  }
-  if (filters.visibleHighlights.killstreaks) {
-    result.push("KillStreak");
-    result.push("KillStreakEnded");
-  }
-  if (filters.visibleHighlights.rounds) {
-    result.push("Message");
-    result.push("RoundStalemate");
-    result.push("SuddenDeath");
-    result.push("Pause");
-    result.push("RoundStart");
-    result.push("RoundWin");
-  }
-
-  return result;
-}
+/** The filter that shows each type. A `Record`, so that a new type can't be left without one. */
+const HIGHLIGHT_FILTERS: Record<
+  HighlightType,
+  keyof Filters["visibleHighlights"]
+> = {
+  Airshot: "airshots",
+  CrossbowAirshot: "airshots",
+  PointCaptured: "captures",
+  ChatMessage: "chat",
+  PlayerConnected: "connectionMessages",
+  PlayerDisconnected: "connectionMessages",
+  PlayerTeamChange: "connectionMessages",
+  Kill: "killfeed",
+  KillStreak: "killstreaks",
+  KillStreakEnded: "killstreaks",
+  Message: "rounds",
+  RoundStalemate: "rounds",
+  SuddenDeath: "rounds",
+  Pause: "rounds",
+  RoundStart: "rounds",
+  RoundWin: "rounds",
+};
 
 function filterHighlights(
   unfilteredHighlights: HighlightEvent[],
   filters: Filters,
   aliases: UserIdAliases
 ): HighlightEvent[] {
-  const visibleHighlights = visibleHighlightTypes(filters);
-  let highlights = unfilteredHighlights;
-
-  highlights = highlights.filter((highlight) => {
+  let highlights = unfilteredHighlights.filter((highlight) => {
     const { type } = destructureHighlight(highlight.event);
 
-    return visibleHighlights.includes(type);
+    return filters.visibleHighlights[HIGHLIGHT_FILTERS[type]];
   });
 
   if (filters.playerIds.length > 0) {

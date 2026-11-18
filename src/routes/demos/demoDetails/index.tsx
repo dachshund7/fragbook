@@ -52,7 +52,7 @@ import { openRenameDemoModal } from "@/modals/RenameDemoModal";
 import { RconContext } from "@/RconContext";
 import {
   decodePathParam,
-  encodePathParam,
+  demoDetailsUrl,
   formatDuration,
   formatFileSize,
 } from "@/util";
@@ -85,7 +85,7 @@ function DemoTitle({ demo }: { demo: Demo }) {
           size="sm"
           onClick={() =>
             openRenameDemoModal(demo, (newPath) => {
-              navigate(`/demos/show/${encodePathParam(newPath)}`, {
+              navigate(demoDetailsUrl(newPath), {
                 replace: true,
               });
             })

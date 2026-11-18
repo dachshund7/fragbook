@@ -36,7 +36,7 @@ import type { Demo } from "@/demo";
 import useStore from "@/hooks/useStore";
 import { openDeleteDemoModal } from "@/modals/DeleteDemoModal";
 import { openRenameDemoModal } from "@/modals/RenameDemoModal";
-import { encodePathParam, formatDuration } from "@/util";
+import { demoDetailsUrl, formatDuration } from "@/util";
 import Badges from "./Badges";
 import MapBox from "./MapBox";
 
@@ -93,7 +93,7 @@ export default function DemoListRow({
         radius="md"
         shadow="xl"
         onClick={() => {
-          navigate(`../show/${encodePathParam(demo.path)}`);
+          navigate(demoDetailsUrl(demo.path));
         }}
         data-selected={selected}
       >

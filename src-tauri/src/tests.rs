@@ -74,7 +74,7 @@ impl SummariesFixture {
     }
 }
 
-fn make_old(path: &Path) {
+pub fn make_old(path: &Path) {
     set_modified(path, SystemTime::now() - DEMO_AGE);
 }
 

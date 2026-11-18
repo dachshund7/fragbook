@@ -1,7 +1,7 @@
 import { redirect, replace } from "react-router";
 
 import { getFileArgument } from "@/api";
-import { encodePathParam } from "@/util";
+import { demoDetailsUrl } from "@/util";
 
 export async function loader() {
   // This is the first route the app loads.
@@ -15,5 +15,5 @@ export async function loader() {
   }
 
   history.replaceState(history.state, "", "/demos");
-  return redirect(`/demos/show/${encodePathParam(fileArgument)}`);
+  return redirect(demoDetailsUrl(fileArgument));
 }

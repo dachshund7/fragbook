@@ -6,13 +6,14 @@ import { Button, Group, Stack } from "@mantine/core";
 import { type ContextModalProps, modals } from "@mantine/modals";
 
 import { getKnownTags, setDemoTags } from "@/api";
+import { AsyncButton } from "@/components";
 import {
   TagSelector,
   type TagSelectorTag,
   type TagsState,
 } from "@/components/TagSelector";
 import type { Demo } from "@/demo";
-import { type DemoFailure, DemoFailures, runForEach } from "./DemoFailures";
+import { DemoFailures, useRunForEach } from "./DemoFailures";
 
 export async function openTagMultipleDemosModal(
   demos: Demo[],
@@ -94,8 +95,8 @@ export const TagMultipleDemosModal = ({
     [tagSelectorStateDiff, initialTagState]
   );
 
-  const [saving, setSaving] = useState(false);
-  const [failures, setFailures] = useState<DemoFailure[]>([]);
+  const close = () => context.closeModal(id);
+  const { failures, run } = useRunForEach(onConfirm, close);
 
   const handleTag = async () => {
     const applyDiff = (oldTags: string[]) => {
@@ -113,26 +114,18 @@ export const TagMultipleDemosModal = ({
     };
 
     // Only the demos whose tags change, so that the others' JSON files stay as they are
-    const changed = demos.filter((demo) => {
+    const changed = demos.flatMap((demo) => {
+      // As sets: a JSON file edited by hand can list a tag twice
+      const oldTags = new Set(demo.tags);
       const newTags = applyDiff(demo.tags);
-      return (
-        newTags.size !== demo.tags.length ||
-        demo.tags.some((tag) => !newTags.has(tag))
-      );
+      const unchanged =
+        newTags.size === oldTags.size &&
+        [...oldTags].every((tag) => newTags.has(tag));
+
+      return unchanged ? [] : [{ ...demo, newTags: [...newTags] }];
     });
 
-    setSaving(true);
-    const failures = await runForEach(changed, (demo) =>
-      setDemoTags(demo.path, [...applyDiff(demo.tags)])
-    );
-    // Those that didn't fail have their new tags either way
-    onConfirm();
-
-    if (failures.length === 0) {
-      context.closeModal(id);
-    } else {
-      setFailures(failures);
-    }
+    await run(changed, (demo) => setDemoTags(demo.path, demo.newTags));
   };
 
   const handleChange = (tag: string, newState: boolean) => {
@@ -142,26 +135,19 @@ export const TagMultipleDemosModal = ({
   };
 
   if (failures.length > 0) {
-    return (
-      <Stack gap="xs">
-        <DemoFailures action="tag" failures={failures} />
-        <Group justify="end">
-          <Button onClick={() => context.closeModal(id)}>Close</Button>
-        </Group>
-      </Stack>
-    );
+    return <DemoFailures action="tag" failures={failures} onClose={close} />;
   }
 
   return (
     <Stack gap="xs">
       <TagSelector state={tagSelectorState} onChange={handleChange} />
       <Group gap="xs" justify="end">
-        <Button variant="default" onClick={() => context.closeModal(id)}>
+        <Button variant="default" onClick={close}>
           Cancel
         </Button>
-        <Button onClick={handleTag} type="submit" loading={saving}>
+        <AsyncButton onClick={handleTag} type="submit">
           Apply
-        </Button>
+        </AsyncButton>
       </Group>
     </Stack>
   );

@@ -56,7 +56,7 @@ pub use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyser's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub const ANALYSER_VERSION: u32 = 4;
+pub const ANALYSER_VERSION: u32 = 5;
 
 // `death_flags` of the player_death event (TF_DEATH_* in tf_shareddefs.h)
 const DEATH_FLAG_DOMINATION: u16 = 0x0001;
@@ -71,6 +71,15 @@ fn is_feign_death(event: &PlayerDeathEvent) -> bool {
     event.death_flags & DEATH_FLAG_FEIGN_DEATH != 0
 }
 
+/// The ticks from `from` to `to`, saturating, should a damaged demo's ticks run backwards
+fn ticks_between(from: DemoTick, to: DemoTick) -> u32 {
+    u32::from(to).saturating_sub(u32::from(from))
+}
+
+/// A Vaccinator's charge comes in four chunks, each an uber of its own
+/// (`CWeaponMedigun::GetMinChargeAmount`)
+const VACCINATOR_CHUNK: f32 = 0.25;
+
 /// A medigun's charge, from 0 to 1
 #[derive(Debug, Default, Clone, Copy)]
 struct Charge {
@@ -78,6 +87,8 @@ struct Charge {
     /// When the charge last fell to 0 at once, and what it was before. A death empties the
     /// medic's medigun, and that update arrives up to a few ticks before the death event.
     emptied: Option<(DemoTick, f32)>,
+    /// When the medic last deployed an uber that empties the medigun, in this life
+    deployed: Option<DemoTick>,
 }
 
 impl Charge {
@@ -85,7 +96,11 @@ impl Charge {
     /// second at TF2's 66 ticks per second. A Valve casual match showed up to 7 ticks.
     const DEATH_EMPTIES_WITHIN: u32 = 16;
 
-    /// A charge as the medigun or the player resource sends it
+    /// How long an uber lasts at least (`weapon_medigun_chargerelease_rate`, 8 s), during which
+    /// the medigun can't charge
+    const UBER_TICKS: u32 = 8 * 66;
+
+    /// A charge as the medigun sends it
     fn update(&mut self, value: f32, tick: DemoTick) {
         if value <= 0.0 && self.value > 0.0 {
             self.emptied = Some((tick, self.value));
@@ -93,7 +108,35 @@ impl Charge {
         self.value = value;
     }
 
-    /// Empties the medigun for a reason other than a death, such as a deployed uber
+    /// A charge as the player resource sends it
+    ///
+    /// The resource is refreshed less often than the medigun, so a full charge it sends during an
+    /// uber is from before the uber, which can arrive after the deploy event. It would undo the
+    /// deploy, and a death in a pit or by a telefrag, which uber doesn't prevent, would count as
+    /// a drop.
+    fn update_from_resource(&mut self, value: f32, tick: DemoTick) {
+        let stale = value >= 1.0
+            && self
+                .deployed
+                .is_some_and(|deployed| ticks_between(deployed, tick) <= Self::UBER_TICKS);
+
+        if !stale {
+            self.update(value, tick);
+        }
+    }
+
+    /// Empties the medigun for an uber deployed at `tick`, as only the Vaccinator's doesn't
+    fn deploy(&mut self, tick: DemoTick) {
+        self.clear();
+        self.mark_deployed(tick);
+    }
+
+    /// Notes an uber deployed at `tick` that the medigun shows, draining its charge
+    fn mark_deployed(&mut self, tick: DemoTick) {
+        self.deployed = Some(tick);
+    }
+
+    /// Empties the medigun for a new life
     fn clear(&mut self) {
         *self = Self::default();
     }
@@ -103,8 +146,7 @@ impl Charge {
         match self.emptied {
             Some((emptied, before))
                 if self.value <= 0.0
-                    && u32::from(tick).saturating_sub(u32::from(emptied))
-                        <= Self::DEATH_EMPTIES_WITHIN =>
+                    && ticks_between(emptied, tick) <= Self::DEATH_EMPTIES_WITHIN =>
             {
                 before
             }
@@ -114,12 +156,13 @@ impl Charge {
 }
 
 /// Whether a medigun with `charge` (from 0 to 1) holds an uber, which dying drops: a full charge,
-/// or a chunk of the Vaccinator's (`CWeaponMedigun::GetMinChargeAmount`)
+/// or a chunk of the Vaccinator's
+///
+/// Compared exactly, as `CTFPlayer::Event_Killed` does: the medigun sends its charge as an exact
+/// float, and the player resource sends it in percent rounded down, so 100 means full. A charge of
+/// 99.75% that was still building is no uber, which the game's `medic_death` confirms.
 fn holds_uber(charge: f32, vaccinator: bool) -> bool {
-    // In percent, rounded, since the networked charge can fall just short of full
-    let min_charge = if vaccinator { 25.0 } else { 100.0 };
-
-    (charge * 100.0).round() >= min_charge
+    charge >= if vaccinator { VACCINATOR_CHUNK } else { 1.0 }
 }
 
 /// `object_type` of a sapper. Sappers are buildings to the game, but destroying one doesn't count.
@@ -536,8 +579,7 @@ impl PlayerState {
 
     fn handle_life_end(&mut self, teams_switched: bool, tick: DemoTick) {
         if let Some(last_spawn_tick) = self.last_spawn_tick {
-            // Saturating, should a damaged demo's ticks run backwards
-            let life_duration = u32::from(tick).saturating_sub(u32::from(last_spawn_tick)) as usize;
+            let life_duration = ticks_between(last_spawn_tick, tick) as usize;
 
             let team = if teams_switched {
                 match self.team {
@@ -926,11 +968,36 @@ enum RoundState {
     #[default]
     NotRunning,
     Running,
-    /// The end of a round that ran out of time, on servers with `mp_stalemate_enable`
-    SuddenDeath,
+    /// Sudden death, the end of a round that ran out of time on servers with
+    /// `mp_stalemate_enable`, or an arena round, which is a stalemate from start to end
+    Stalemate,
 }
 
 impl MatchState {
+    // gamerules_roundstate_t
+    const GR_STATE_RND_RUNNING: i64 = 4;
+    const GR_STATE_TEAM_WIN: i64 = 5;
+    const GR_STATE_STALEMATE: i64 = 7;
+
+    /// Follows `m_iRoundState`
+    ///
+    /// A round's end and sudden death follow their events instead (see `handle_round_end` and
+    /// `handle_sudden_death_event`): within a tick, this update can come before the events of the
+    /// kills that happened just before. A stalemate that follows no running round has no event to
+    /// follow, though. An arena round goes from pre-round straight to one
+    /// (`CTeamplayRoundBasedRules::State_Think_PREROUND`), and a recording that starts during
+    /// sudden death starts after its event.
+    fn handle_round_state(&mut self, value: i64) {
+        match value {
+            Self::GR_STATE_RND_RUNNING => self.round = RoundState::Running,
+            Self::GR_STATE_STALEMATE if self.round == RoundState::NotRunning => {
+                self.round = RoundState::Stalemate;
+            }
+            Self::GR_STATE_TEAM_WIN | Self::GR_STATE_STALEMATE => {}
+            _ => self.round = RoundState::NotRunning,
+        }
+    }
+
     /// On matchmaking servers, the game only counts scoreboard stats in `GR_STATE_RND_RUNNING`
     /// (`CTFGameStats::IncrementStat`). Neither humiliation after a round win nor sudden death
     /// counts, for example.
@@ -1341,7 +1408,7 @@ impl GameDetailsAnalyser {
         // going. A Vaccinator's uses a chunk, which they show where they're sent. Subtracting it
         // here as well could count it twice, since an update can come before this event.
         if !uses_vaccinator && let Some(medic) = self.players.get_mut(user_id) {
-            medic.medigun_charge.clear();
+            medic.medigun_charge.deploy(self.demo_tick);
         }
     }
 
@@ -1427,7 +1494,7 @@ impl GameDetailsAnalyser {
                     let charge = f32::from(u8::try_from(value).unwrap_or_default()) / 100.0;
                     self.resource_sends_charges |= charge > 0.0;
                     if self.resource_sends_charges {
-                        player.medigun_charge.update(charge, tick);
+                        player.medigun_charge.update_from_resource(charge, tick);
                     }
                 }
                 ResourceProp::Team => {
@@ -1703,7 +1770,7 @@ impl GameDetailsAnalyser {
         const ITEM_DEFINITION_INDEX_PROP: SendPropIdentifier =
             SendPropIdentifier::new("DT_ScriptCreatedItem", "m_iItemDefinitionIndex");
         const VACCINATOR_ITEM_DEFINITION_INDEX: i64 = 998;
-        // A Vaccinator chunk is 0.25 of a full charge; the margin allows for healing in between
+        // Less than a `VACCINATOR_CHUNK`, allowing for healing in between
         const VACCINATOR_CHUNK_DROP: f32 = 0.2;
 
         let medigun_id = entity.entity_index;
@@ -1768,9 +1835,18 @@ impl GameDetailsAnalyser {
                     let released = bool::try_from(&prop.value).unwrap_or_default();
                     let was_released = std::mem::replace(&mut medigun.charge_released, released);
 
-                    // Only count deploys, not mediguns entering the PVS mid-charge
-                    if released && !was_released && entity.update_type != UpdateType::Enter {
-                        deploys += 1;
+                    if released && !was_released {
+                        // Only count deploys, not mediguns entering the PVS mid-charge
+                        if entity.update_type != UpdateType::Enter {
+                            deploys += 1;
+                        }
+                        // For servers that don't send `player_chargedeployed`, which marks it
+                        // otherwise (see `Charge::update_from_resource`)
+                        if !medigun.is_vaccinator
+                            && let Some((owner, true)) = owner.as_mut()
+                        {
+                            owner.medigun_charge.mark_deployed(self.demo_tick);
+                        }
                     }
                 }
                 _ => {}
@@ -1876,11 +1952,6 @@ impl GameDetailsAnalyser {
             SendPropIdentifier::new("DT_TeamplayRoundBasedRules", "m_iRoundState");
         const WAITING_FOR_PLAYERS_PROP: SendPropIdentifier =
             SendPropIdentifier::new("DT_TeamplayRoundBasedRules", "m_bInWaitingForPlayers");
-        // gamerules_roundstate_t
-        const GR_STATE_RND_RUNNING: i64 = 4;
-        const GR_STATE_TEAM_WIN: i64 = 5;
-        const GR_STATE_STALEMATE: i64 = 7;
-
         for prop in entity_props(entity, parser_state) {
             let value = i64::try_from(&prop.value).unwrap_or_default();
             match prop.identifier {
@@ -1888,14 +1959,7 @@ impl GameDetailsAnalyser {
                 // ETFMatchGroup: ladder (2-4), casual (5-7) and event (8) matches are the ones for
                 // which CTFGameRules::IsCompetitiveMode() holds. -1 means no matchmaking.
                 MATCH_GROUP_PROP => self.match_state.matchmaking = (2..=8).contains(&value),
-                // A round's end and sudden death follow their events instead (see
-                // `handle_round_end` and `handle_sudden_death_event`): within a tick, this update
-                // can come before the events of the kills that happened just before.
-                ROUND_STATE_PROP => match value {
-                    GR_STATE_RND_RUNNING => self.match_state.round = RoundState::Running,
-                    GR_STATE_TEAM_WIN | GR_STATE_STALEMATE => {}
-                    _ => self.match_state.round = RoundState::NotRunning,
-                },
+                ROUND_STATE_PROP => self.match_state.handle_round_state(value),
                 WAITING_FOR_PLAYERS_PROP => self.match_state.waiting_for_players = value != 0,
                 _ => {}
             }
@@ -2242,7 +2306,7 @@ impl GameDetailsAnalyser {
     /// The round goes on, and ends with `teamplay_round_win`. On servers without sudden death, a
     /// round that runs out of time only gets the latter, without a winner.
     fn handle_sudden_death_event(&mut self, event: &TeamPlayRoundStalemateEvent) {
-        self.match_state.round = RoundState::SuddenDeath;
+        self.match_state.round = RoundState::Stalemate;
         self.add_highlight(Highlight::SuddenDeath {
             reason: event.reason,
         });
@@ -2257,8 +2321,8 @@ impl GameDetailsAnalyser {
     fn handle_round_win_event(&mut self, event: &TeamPlayRoundWinEvent) {
         let team = Team::try_from(event.team).unwrap_or_default();
 
-        // In at least one of my demos, a stalemate was represented by team "Other" winning a round,
-        // and handle_round_stalemate_event was not called. I'm not sure if this is always the case.
+        // A round that ran out of time on a server without sudden death: see
+        // `handle_sudden_death_event`
         if matches!(team, Team::Red | Team::Blue) {
             self.add_highlight(Highlight::RoundWin { winner: team });
         } else {
@@ -2530,7 +2594,7 @@ fn test_drops() {
     const SOLDIER: u16 = 3;
 
     fn next_tick(analyser: &mut GameDetailsAnalyser) {
-        analyser.demo_tick = DemoTick::from(u32::from(analyser.demo_tick) + 1);
+        analyser.demo_tick = analyser.demo_tick + 1;
     }
 
     let mut analyser = GameDetailsAnalyser::default();
@@ -2600,8 +2664,37 @@ fn test_a_death_sees_the_charge_it_emptied() {
 
     // A deployed uber empties the medigun too, but isn't a drop
     charge.update(1.0, tick(200));
-    charge.clear();
+    charge.deploy(tick(200));
     assert!(!holds_uber(charge.at_death(tick(201)), false));
+}
+
+/// Only a full charge is an uber, as `medic_death` has it. A serveme demo had a medic die at
+/// 99.75%, which isn't a drop.
+#[test]
+fn test_holds_uber_is_exact() {
+    assert!(holds_uber(1.0, false));
+    assert!(!holds_uber(0.9975, false));
+    assert!(holds_uber(0.25, true));
+    assert!(!holds_uber(0.2499, true));
+}
+
+/// A full charge the player resource sends during an uber is from before it was deployed
+#[test]
+fn test_a_full_charge_from_the_resource_during_an_uber_is_stale() {
+    let tick = DemoTick::from;
+    let mut charge = Charge::default();
+    charge.update_from_resource(1.0, tick(10));
+    charge.deploy(tick(20));
+
+    charge.update_from_resource(1.0, tick(25));
+    assert!(!holds_uber(charge.at_death(tick(30)), false));
+
+    // The medigun is always believed, as is the resource once the uber is over
+    charge.update(1.0, tick(40));
+    assert!(holds_uber(charge.at_death(tick(41)), false));
+    charge.deploy(tick(100));
+    charge.update_from_resource(1.0, tick(100 + Charge::UBER_TICKS + 1));
+    assert!(holds_uber(charge.at_death(tick(700)), false));
 }
 
 /// Sudden death ends the round it follows rather than being a round of its own. Matchmaking
@@ -2639,6 +2732,28 @@ fn test_sudden_death_is_part_of_its_round() {
         analyser.highlights[0].event,
         Highlight::SuddenDeath { .. }
     ));
+}
+
+/// A stalemate that follows no running round is one in progress, without an event: an arena
+/// round, or sudden death that was under way when the recording started
+#[test]
+fn test_a_stalemate_after_no_running_round_is_in_progress() {
+    // gamerules_roundstate_t
+    const GR_STATE_PREROUND: i64 = 3;
+
+    let mut match_state = MatchState::default();
+    match_state.handle_round_state(GR_STATE_PREROUND);
+    assert!(!match_state.round_in_progress());
+    match_state.handle_round_state(MatchState::GR_STATE_STALEMATE);
+    assert!(match_state.round_in_progress());
+
+    // Sudden death after a running round still waits for its event
+    let mut match_state = MatchState {
+        round: RoundState::Running,
+        ..Default::default()
+    };
+    match_state.handle_round_state(MatchState::GR_STATE_STALEMATE);
+    assert_eq!(match_state.round, RoundState::Running);
 }
 
 /// The fixture's server runs in tournament mode, which goes back to its warm-up once the match's

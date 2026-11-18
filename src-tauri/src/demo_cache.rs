@@ -2,14 +2,17 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     ffi::OsStr,
     fs::{self, remove_file},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::Path,
     sync::Arc,
 };
 
-use crate::demo::{
-    Demo, DemoEvent, Error, FileStamp, error::Result, read_demo, read_sidecar,
-    write_events_and_tags,
+use crate::{
+    demo::{
+        Demo, DemoEvent, Error, FileStamp, error::Result, read_demo, read_sidecar,
+        write_events_and_tags,
+    },
+    disk_cache::temporary_path,
 };
 
 /// A demo as it was read, with the stamp its file had before
@@ -55,16 +58,19 @@ impl DemoMetadataCache {
         self.entry(path, stamp).map(|demo| Arc::clone(demo))
     }
 
-    pub fn get_demo(&mut self, path: &str) -> Result<Arc<Demo>> {
+    /// The demo at `path`, with the stamp its file has now
+    fn current_entry(&mut self, path: &str) -> Result<&mut Arc<Demo>> {
         let stamp = FileStamp::of(&fs::metadata(path)?);
 
-        self.get_listed_demo(path, stamp)
+        self.entry(path, stamp)
+    }
+
+    pub fn get_demo(&mut self, path: &str) -> Result<Arc<Demo>> {
+        self.current_entry(path).map(|demo| Arc::clone(demo))
     }
 
     fn get_demo_mut(&mut self, path: &str) -> Result<&mut Demo> {
-        let stamp = FileStamp::of(&fs::metadata(path)?);
-
-        self.entry(path, stamp).map(Arc::make_mut)
+        self.current_entry(path).map(Arc::make_mut)
     }
 
     pub fn set_events(&mut self, path: &str, events: Vec<DemoEvent>) -> Result<()> {
@@ -170,7 +176,7 @@ impl DemoMetadataCache {
     }
 
     /// Renames the demo at `path` to `new_path`, together with its JSON file. Fails without
-    /// changing anything if either would replace another file.
+    /// changing anything if either would replace another file, or if either can't be renamed.
     pub fn rename(&mut self, path: &str, new_path: &str) -> Result<()> {
         let json_path = Path::new(path).with_extension("json");
         let new_json_path = Path::new(new_path).with_extension("json");
@@ -178,16 +184,30 @@ impl DemoMetadataCache {
         ensure_free(Path::new(path), Path::new(new_path))?;
         ensure_free(&json_path, &new_json_path)?;
 
-        fs::rename(path, new_path)?;
+        // The demo first: it's the one more likely to fail, such as while TF2 still records it,
+        // and then nothing has changed yet
+        rename_file(Path::new(path), Path::new(new_path))?;
 
-        // Only logged: the demo has been renamed, which an error would tell the frontend it hadn't
-        match fs::rename(&json_path, &new_json_path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => log::error!(
-                "Could not rename {} to {}: {error}",
+        if let Err(error) = rename_file(&json_path, &new_json_path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            // Put the demo back, so that it keeps its events and tags
+            let Err(undo_error) = rename_file(Path::new(new_path), Path::new(path)) else {
+                let name = json_path.file_name().unwrap_or_default().to_string_lossy();
+                return Err(Error::JsonNotRenamed(name.into_owned(), error));
+            };
+
+            // Only logged: the demo has been renamed, which an error would tell the frontend it
+            // hadn't. Its entry is dropped rather than moved, since the events and tags it holds
+            // are in the JSON file left behind.
+            log::error!(
+                "Could not rename {} to {}: {error}, nor {new_path} back to {path}: {undo_error}",
                 json_path.display(),
                 new_json_path.display()
-            ),
-            _ => {}
+            );
+            self.cache.remove(path);
+
+            return Ok(());
         }
 
         // The entry stays fresh, since a rename keeps the file's mtime and size
@@ -213,16 +233,34 @@ impl DemoMetadataCache {
 /// Windows alike
 ///
 /// Both paths can name the same file: when the name stays the same, or only its case changes on a
-/// case-insensitive file system. Renaming it replaces nothing. A file that appears at `to` after
-/// this check is still replaced, but only another program could create one in that moment.
+/// case-insensitive file system. Renaming it replaces nothing. They're compared by file identity
+/// (device and inode, or volume and file index on Windows), not by canonical path: on Linux,
+/// canonicalizing keeps the case it's given, even on a case-insensitive file system.
+///
+/// A symbolic link at `to` counts as a file, even a dangling one or one to `from`, since the
+/// rename would replace it. A file that appears at `to` after this check is still replaced, but
+/// only another program could create one in that moment.
 fn ensure_free(from: &Path, to: &Path) -> Result<()> {
-    let target = match fs::canonicalize(to) {
-        Ok(target) => target,
+    if from == to {
+        return Ok(());
+    }
+
+    let metadata = match fs::symlink_metadata(to) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
 
-    if fs::canonicalize(from).is_ok_and(|source| source == target) {
+    // `is_same_file` follows symbolic links
+    let same_file = !metadata.is_symlink()
+        && match same_file::is_same_file(from, to) {
+            Ok(same_file) => same_file,
+            // Such as a JSON file that exists only at `to`
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+
+    if same_file {
         return Ok(());
     }
 
@@ -231,13 +269,45 @@ fn ensure_free(from: &Path, to: &Path) -> Result<()> {
     Err(Error::AlreadyExists(name.into_owned()))
 }
 
+/// Renames `from` to `to`, which may be another name of the same file, such as one that differs
+/// only in case on a case-insensitive file system
+///
+/// A plain rename between two names of one file succeeds without doing anything, as POSIX
+/// `rename` specifies, so that one goes through a temporary name. On a case-insensitive file
+/// system, both names are the one entry that this moves away. A hard link at `to` is another
+/// entry, and stays the file's only name.
+fn rename_file(from: &Path, to: &Path) -> io::Result<()> {
+    if from == to || !same_file::is_same_file(from, to).unwrap_or(false) {
+        return fs::rename(from, to);
+    }
+
+    let temporary_path = temporary_path(from);
+    fs::rename(from, &temporary_path)?;
+
+    let result = if fs::symlink_metadata(to).is_ok() {
+        fs::remove_file(&temporary_path)
+    } else {
+        fs::rename(&temporary_path, to)
+    };
+
+    result.inspect_err(|_| {
+        if let Err(error) = fs::rename(&temporary_path, from) {
+            log::error!(
+                "Could not rename {} back to {}: {error}",
+                temporary_path.display(),
+                from.display()
+            );
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         fs::{self, File},
         io::Read,
         path::{Path, PathBuf},
-        time::{Duration, SystemTime},
+        time::SystemTime,
     };
 
     use tempfile::TempDir;
@@ -248,7 +318,7 @@ mod tests {
             DemoEvent, DemoEventType, Error, HEADER_SIZE, read_events_and_tags,
             write_events_and_tags,
         },
-        tests::{TEST_DEMO, set_modified},
+        tests::{TEST_DEMO, make_old, set_modified},
     };
 
     /// A demo of only the test demo's header, which is all the cache reads
@@ -262,7 +332,7 @@ mod tests {
 
         let path = dir.path().join(name);
         fs::write(&path, header).unwrap();
-        set_modified(&path, SystemTime::now() - Duration::from_hours(1));
+        make_old(&path);
 
         path.into_os_string().into_string().unwrap()
     }
@@ -389,5 +459,39 @@ mod tests {
         assert!(Path::new(&path).exists());
         assert!(Path::new(&other_demo).exists());
         assert!(!leftover_demo.exists());
+    }
+
+    /// Another name of the same file, as a case-insensitive file system has one in each case,
+    /// isn't another file. The rename takes it, although a plain rename between two names of one
+    /// file does nothing.
+    #[test]
+    fn test_rename_to_another_name_of_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = DemoMetadataCache::new();
+        let path = demo(&dir, "a.dem");
+        let other_name = dir.path().join("A.dem");
+        fs::hard_link(&path, &other_name).unwrap();
+        let other_name = other_name.into_os_string().into_string().unwrap();
+
+        cache.rename(&path, &other_name).unwrap();
+
+        assert!(!Path::new(&path).exists());
+        assert_eq!(cache.get_demo(&other_name).unwrap().name, "A");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The rename would replace the link, not the file it points to
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_never_replaces_a_link_to_the_demo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = DemoMetadataCache::new();
+        let path = demo(&dir, "a.dem");
+        let link = dir.path().join("b.dem");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        let result = cache.rename(&path, &link.to_string_lossy());
+        assert!(matches!(result, Err(Error::AlreadyExists(name)) if name == "b.dem"));
+        assert!(Path::new(&path).exists());
     }
 }

@@ -982,6 +982,7 @@ dependencies = [
  "num-traits",
  "postcard",
  "rcon",
+ "same-file",
  "serde",
  "serde_json",
  "steamid-ng",

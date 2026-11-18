@@ -139,14 +139,14 @@ pub struct StatSources {
     pub infer_escort_captures: bool,
 }
 
-/// A `CTFPlayerResource` value, continued across the player's reconnects.
-///
 /// The sum of `terms`, which stops at `u32::MAX` rather than overflowing: the values come from the
 /// demo, and a damaged one can hold anything
 fn saturating_sum(terms: impl IntoIterator<Item = u32>) -> u32 {
     terms.into_iter().fold(0, u32::saturating_add)
 }
 
+/// A `CTFPlayerResource` value, continued across the player's reconnects.
+///
 /// Per-round arrays drop to 0 when a round starts; each drop closes a segment whose last value
 /// is kept. Match totals are taken as they are, as they can legitimately decrease: the frag count
 /// goes down by one for a kill credited on a teammate (`CTeamplayRules::IPointsForKill`).

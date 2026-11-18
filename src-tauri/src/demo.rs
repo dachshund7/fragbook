@@ -2,7 +2,7 @@ use std::{
     cmp::Ordering,
     ffi::OsStr,
     fs::{self, File, read_dir},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -12,7 +12,7 @@ use bitbuffer::BitRead;
 use log::warn;
 use serde::{Deserialize, Serialize};
 
-use crate::demo_cache::DemoMetadataCache;
+use crate::{demo_cache::DemoMetadataCache, disk_cache::write_atomically};
 
 use self::{
     analyser::{GameDetailsAnalyser, GameSummary},
@@ -405,19 +405,15 @@ pub fn write_events_and_tags(
         };
     }
 
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .create(true)
-        .open(json_path)?;
-
     // Use tabs for indentation to reproduce the style TF2 produces
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b"\t");
     let mut serializer = serde_json::Serializer::with_formatter(Vec::new(), formatter);
     let new_content = DemoJsonFileSer { events, tags };
     new_content.serialize(&mut serializer)?;
 
-    file.write_all(&serializer.into_inner())?;
+    // A partly written file would be invalid, and an invalid file blocks any further change to the
+    // demo's events and tags (`DemoMetadataCache::update_sidecar`)
+    write_atomically(json_path, &serializer.into_inner())?;
     Ok(())
 }
 

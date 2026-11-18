@@ -11,6 +11,10 @@ pub enum Error {
     /// A rename would have replaced this file, named by its file name
     #[error("a file named {0} already exists")]
     AlreadyExists(String),
+    /// A demo's JSON file, named by its file name, couldn't follow the demo in a rename, which was
+    /// undone
+    #[error("could not rename {0}: {1}")]
+    JsonNotRenamed(String, #[source] std::io::Error),
     #[error("postcard (de-)serialization failed: {0}")]
     Postcard(#[from] postcard::Error),
     #[error("bitbuffer error: {0}")]

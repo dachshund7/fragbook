@@ -26,15 +26,16 @@ type DemoCache = Arc<Mutex<DemoMetadataCache>>;
 /// Runs `f` on the demo list's cache, on the blocking pool
 ///
 /// Listing a folder reads every demo the cache doesn't hold yet, and most other operations read or
-/// write files, which would hold up other commands on the async runtime. The lock is Tokio's, so
-/// a command that waits for it there doesn't block a thread either.
+/// write files, which would hold up other commands on the async runtime. The lock is taken before
+/// `f` moves to the blocking pool, so that commands waiting for it, such as a batch of tag changes,
+/// wait as tasks rather than each holding a thread.
 async fn with_demo_cache<T: Send + 'static>(
     demo_cache: &DemoCache,
     f: impl FnOnce(&mut DemoMetadataCache) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let demo_cache = Arc::clone(demo_cache);
+    let mut demo_cache = Arc::clone(demo_cache).lock_owned().await;
 
-    tauri::async_runtime::spawn_blocking(move || f(&mut demo_cache.blocking_lock())).await?
+    tauri::async_runtime::spawn_blocking(move || f(&mut demo_cache)).await?
 }
 
 #[tauri::command]
@@ -64,30 +65,28 @@ pub async fn get_demos_in_directory(
 
 #[tauri::command]
 pub async fn set_demo_events(
-    demo_path: &str,
+    demo_path: String,
     new_events: Vec<DemoEvent>,
     demo_cache: State<'_, DemoCache>,
 ) -> Result<()> {
     log_command!("set_demo_events {demo_path} {new_events:?}");
 
-    let path = demo_path.to_owned();
     with_demo_cache(&demo_cache, move |demo_cache| {
-        demo_cache.set_events(&path, new_events)
+        demo_cache.set_events(&demo_path, new_events)
     })
     .await
 }
 
 #[tauri::command]
 pub async fn set_demo_tags(
-    demo_path: &str,
+    demo_path: String,
     new_tags: Vec<String>,
     demo_cache: State<'_, DemoCache>,
 ) -> Result<()> {
     log_command!("set_demo_tags {demo_path} {new_tags:?}");
 
-    let path = demo_path.to_owned();
     with_demo_cache(&demo_cache, move |demo_cache| {
-        demo_cache.set_tags(&path, new_tags)
+        demo_cache.set_tags(&demo_path, new_tags)
     })
     .await
 }
@@ -220,11 +219,13 @@ async fn demo_moved(
 }
 
 #[tauri::command]
-pub async fn get_demo(demo_path: &str, demo_cache: State<'_, DemoCache>) -> Result<Arc<Demo>> {
+pub async fn get_demo(demo_path: String, demo_cache: State<'_, DemoCache>) -> Result<Arc<Demo>> {
     log_command!("get_demo {demo_path}");
 
-    let path = demo_path.to_owned();
-    with_demo_cache(&demo_cache, move |demo_cache| demo_cache.get_demo(&path)).await
+    with_demo_cache(&demo_cache, move |demo_cache| {
+        demo_cache.get_demo(&demo_path)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -292,8 +293,6 @@ mod tests {
     use super::with_demo_cache;
     use crate::demo_cache::DemoMetadataCache;
 
-    /// The lock is taken on the blocking pool, where Tokio allows `blocking_lock`: in async code,
-    /// it would panic
     #[test]
     fn test_with_demo_cache() {
         let demo_cache = Arc::new(Mutex::new(DemoMetadataCache::new()));

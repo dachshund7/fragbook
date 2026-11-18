@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { Text, UnstyledButton } from "@mantine/core";
 
 import type { Label, Path } from "@/store";
-import { encodePathParam } from "@/util";
+import { demoDirUrl } from "@/util";
 
 import classes from "./DemoDirButton.module.css";
 
@@ -17,7 +17,7 @@ export default function DemoDirButton({
   return (
     <UnstyledButton
       component={Link}
-      to={`dir/${encodePathParam(path)}`}
+      to={demoDirUrl(path)}
       variant="default"
       className={classes.root}
     >

@@ -42,6 +42,8 @@ export const RconProvider = ({ children }: { children: ReactNode }) => {
   // Not each keystroke of a password typed in the settings, which would each be a failed login.
   // Source bans an address after too many (`sv_rcon_maxfailures`).
   const [pingPassword] = useDebouncedValue(rconPassword, 1000);
+  // The password the next ping uses, read as it starts
+  const latestPingPassword = useRef(pingPassword);
   // Set while a ping waits for its answer, which can take as long as TF2 takes to load a map. A
   // new ping would only pile up behind it, and could answer first.
   const pinging = useRef(false);
@@ -69,21 +71,41 @@ export const RconProvider = ({ children }: { children: ReactNode }) => {
     };
 
     try {
-      const response = await sendRconCommand("echo ping", pingPassword);
+      // A password changed while a ping waited is tried as soon as that ping has answered, rather
+      // than at the next interval
+      let password: string;
+      do {
+        password = latestPingPassword.current;
 
-      if (response === "ping \n") {
-        setRconState({ status: "connected" });
-        failuresInARow.current = 0;
-        setAnalysisPause("tf2 running");
-      } else {
-        connectionError("Server returned an unexpected response");
-      }
-    } catch (error) {
-      connectionError(error as string);
+        let error: string | null;
+        try {
+          const response = await sendRconCommand("echo ping", password);
+          error =
+            response === "ping \n"
+              ? null
+              : "Server returned an unexpected response";
+        } catch (reason) {
+          error = reason as string;
+        }
+
+        // The answer for a password that has changed since is dropped, neither shown nor counted:
+        // the ping with the new one follows at once
+        if (password !== latestPingPassword.current) {
+          continue;
+        }
+
+        if (error === null) {
+          setRconState({ status: "connected" });
+          failuresInARow.current = 0;
+          setAnalysisPause("tf2 running");
+        } else {
+          connectionError(error);
+        }
+      } while (password !== latestPingPassword.current);
     } finally {
       pinging.current = false;
     }
-  }, [pingPassword]);
+  }, []);
 
   // The pause as the backend last confirmed it, which is what's shown, so that a call that failed
   // doesn't claim a pause or a resume that never happened. The backend runs these calls in order
@@ -106,8 +128,9 @@ export const RconProvider = ({ children }: { children: ReactNode }) => {
   useInterval(updateRconState, 5000, { autoInvoke: true });
 
   useEffect(() => {
+    latestPingPassword.current = pingPassword;
     updateRconState();
-  }, [updateRconState]);
+  }, [pingPassword, updateRconState]);
 
   return (
     <RconContext.Provider value={rconState}>

@@ -1,12 +1,57 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{ErrorKind, Read},
+    io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
+
+/// The extension of files being written by [`write_atomically`]
+const TEMPORARY_EXTENSION: &str = "tmp";
+
+/// Writes `bytes` to the file at `path`, replacing it atomically
+///
+/// The bytes go to a temporary file next to it first, of a name no other write uses in this
+/// process or another, which is synced to disk and then renamed over it. A reader never sees a
+/// partial file, a write that fails or is interrupted leaves the old file as it was, and
+/// concurrent writers to one path don't corrupt it. Without the sync, a power cut could leave the
+/// renamed file empty on file systems that don't flush a file that replaces another before the
+/// rename itself.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temporary_path = temporary_path(path);
+    let result = File::create(&temporary_path)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary_path, path));
+
+    if result.is_err()
+        && let Err(error) = fs::remove_file(&temporary_path)
+        && error.kind() != ErrorKind::NotFound
+    {
+        log::warn!(
+            "Could not remove the temporary file {}: {error}",
+            temporary_path.display()
+        );
+    }
+
+    result
+}
+
+/// A path next to `path` that no other write or rename uses, in this process or another
+pub fn temporary_path(path: &Path) -> PathBuf {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+
+    let write = WRITES.fetch_add(1, Ordering::Relaxed);
+
+    let mut file_name = path.file_name().unwrap_or_default().to_owned();
+    file_name.push(format!(".{}-{write}.{TEMPORARY_EXTENSION}", process::id()));
+
+    path.with_file_name(file_name)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -23,9 +68,8 @@ pub enum Error {
 /// Files under a directory, each holding the bytes stored under a relative path
 ///
 /// Several processes can use the same directory: double-clicking a demo while the app is running
-/// starts a second instance. Writes are atomic, through a temporary file of a name no other writer
-/// uses, so a reader never sees a partial entry, and concurrent writers to one key don't corrupt
-/// it.
+/// starts a second instance. Writes go through [`write_atomically`], so a reader never sees a
+/// partial entry, and concurrent writers to one key don't corrupt it.
 pub struct DiskCache {
     path: PathBuf,
 }
@@ -38,9 +82,6 @@ pub struct RetainCounts {
 }
 
 impl DiskCache {
-    /// The extension of entries being written
-    const TEMPORARY_EXTENSION: &str = "tmp";
-
     pub fn new(path: PathBuf) -> Self {
         Self { path }
     }
@@ -80,37 +121,7 @@ impl DiskCache {
             fs::create_dir_all(parent)?;
         }
 
-        let temporary_path = Self::temporary_path(&path);
-        let result =
-            fs::write(&temporary_path, bytes).and_then(|()| fs::rename(&temporary_path, &path));
-
-        if result.is_err()
-            && let Err(error) = fs::remove_file(&temporary_path)
-            && error.kind() != ErrorKind::NotFound
-        {
-            log::warn!(
-                "Could not remove the temporary file {}: {error}",
-                temporary_path.display()
-            );
-        }
-
-        Ok(result?)
-    }
-
-    /// A path next to `path` that no other write uses, in this process or another
-    fn temporary_path(path: &Path) -> PathBuf {
-        static WRITES: AtomicU64 = AtomicU64::new(0);
-
-        let write = WRITES.fetch_add(1, Ordering::Relaxed);
-
-        let mut file_name = path.file_name().unwrap_or_default().to_owned();
-        file_name.push(format!(
-            ".{}-{write}.{}",
-            process::id(),
-            Self::TEMPORARY_EXTENSION
-        ));
-
-        path.with_file_name(file_name)
+        Ok(write_atomically(&path, bytes)?)
     }
 
     /// Removes the entry at `key`. An entry that doesn't exist counts as removed.
@@ -162,7 +173,7 @@ impl DiskCache {
                 let path = file.path();
                 let file_extension = path.extension();
 
-                let stale = if file_extension == Some(OsStr::new(Self::TEMPORARY_EXTENSION)) {
+                let stale = if file_extension == Some(OsStr::new(TEMPORARY_EXTENSION)) {
                     file.metadata()
                         .and_then(|metadata| metadata.modified())
                         .ok()
@@ -204,7 +215,7 @@ mod tests {
         time::{Duration, SystemTime},
     };
 
-    use super::{DiskCache, RetainCounts};
+    use super::{DiskCache, RetainCounts, temporary_path};
 
     #[test]
     fn test_insert_replaces_the_entry_and_leaves_no_temporary_file() {
@@ -229,8 +240,8 @@ mod tests {
     fn test_temporary_paths_are_unique() {
         let path = Path::new("/cache/a/b.bin");
 
-        let first = DiskCache::temporary_path(path);
-        let second = DiskCache::temporary_path(path);
+        let first = temporary_path(path);
+        let second = temporary_path(path);
 
         assert_ne!(first, second);
         assert_eq!(first.parent(), path.parent());

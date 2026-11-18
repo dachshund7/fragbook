@@ -60,6 +60,8 @@ export type KillHighlight = {
   streak: number;
   drop: boolean;
   airshot: boolean;
+  /** A Dead Ringer's feign death, which the kill feed shows like any other, though nobody died */
+  feign: boolean;
 };
 
 export type KillStreakHighlight = {

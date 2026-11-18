@@ -2,6 +2,8 @@ import * as log from "@tauri-apps/plugin-log";
 
 import type { ReactNode } from "react";
 
+import { Text, Tooltip } from "@mantine/core";
+
 import CapturePoints from "@/assets/translations/capture_points.json";
 import { KillIcon } from "@/components";
 import KillstreakIcon from "@/components/KillstreakIcon";
@@ -162,6 +164,13 @@ function KillHighlightBox(highlight: KillHighlight) {
       <KillIcon killIcon={highlight.kill_icon} />
       &nbsp;
       <PlayerName player={victim} />
+      {highlight.feign && (
+        <Tooltip label="Faked with the Dead Ringer: nobody died">
+          <Text span c="dimmed">
+            &nbsp;(feign death)
+          </Text>
+        </Tooltip>
+      )}
     </div>
   );
 }

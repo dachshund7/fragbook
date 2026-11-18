@@ -56,7 +56,7 @@ pub use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyser's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub const ANALYSER_VERSION: u32 = 2;
+pub const ANALYSER_VERSION: u32 = 3;
 
 // `death_flags` of the player_death event (TF_DEATH_* in tf_shareddefs.h)
 const DEATH_FLAG_DOMINATION: u16 = 0x0001;
@@ -64,6 +64,12 @@ const DEATH_FLAG_ASSISTER_DOMINATION: u16 = 0x0002;
 const DEATH_FLAG_REVENGE: u16 = 0x0004;
 const DEATH_FLAG_ASSISTER_REVENGE: u16 = 0x0008;
 const DEATH_FLAG_FEIGN_DEATH: u16 = 0x0020;
+
+/// Whether a death is a Dead Ringer's feign death, which shows in the kill feed but leaves the spy
+/// alive
+fn is_feign_death(event: &PlayerDeathEvent) -> bool {
+    event.death_flags & DEATH_FLAG_FEIGN_DEATH != 0
+}
 
 /// `object_type` of a sapper. Sappers are buildings to the game, but destroying one doesn't count.
 const OBJECT_TYPE_SAPPER: u16 = 3;
@@ -221,6 +227,8 @@ pub enum Highlight {
         streak: usize,
         drop: bool,
         airshot: bool,
+        /// A Dead Ringer's feign death, which the kill feed shows like any other, though nobody died
+        feign: bool,
     },
     KillStreak {
         player: HighlightPlayerSnapshot,
@@ -446,6 +454,22 @@ impl PlayerState {
         conditions
     }
 
+    /// Follows the player's `m_lifeState`, which starts a life only as a fallback
+    ///
+    /// Lives start and end with the spawn and death events, which reach the recorder wherever the
+    /// player is. In a POV demo, the prop changes only while the player is in the recorder's PVS,
+    /// possibly long after the spawn, so it doesn't restart a life that's open.
+    fn handle_life_state(&mut self, life_state: PlayerLifeState, tick: DemoTick) {
+        if life_state == PlayerLifeState::Alive
+            && self.life_state != life_state
+            && self.last_spawn_tick.is_none()
+        {
+            self.last_spawn_tick = Some(tick);
+        }
+
+        self.life_state = life_state;
+    }
+
     fn handle_life_end(&mut self, teams_switched: bool, tick: DemoTick) {
         if let Some(last_spawn_tick) = self.last_spawn_tick {
             let life_duration = u32::from(tick - last_spawn_tick) as usize;
@@ -490,7 +514,7 @@ impl PlayerState {
         self.present_this_round = self.connected;
     }
 
-    fn into_summary(self, sources: StatSources, current_round: u32) -> PlayerSummary {
+    fn into_summary(self, sources: StatSources, round_in_progress: Option<u32>) -> PlayerSummary {
         let PlayerState {
             name,
             steam_id,
@@ -506,7 +530,8 @@ impl PlayerState {
         let scoreboard = stats.scoreboard(sources);
 
         // Each round's scoreboard is the difference between the totals at its end and at the end
-        // of the round before. A round still in progress when the demo ended gets one as well.
+        // of the round before. A round still in progress when the demo ended gets one as well, but
+        // not the time after the last round's end, such as the humiliation after a match's win.
         let mut round_scoreboards = HashMap::new();
         let mut previous_totals = Scoreboard::default();
         for (round, round_stats) in round_end_stats {
@@ -514,8 +539,8 @@ impl PlayerState {
             round_scoreboards.insert(round, totals.since(&previous_totals));
             previous_totals = totals;
         }
-        if present_this_round {
-            round_scoreboards.insert(current_round, scoreboard.since(&previous_totals));
+        if present_this_round && let Some(round) = round_in_progress {
+            round_scoreboards.insert(round, scoreboard.since(&previous_totals));
         }
 
         PlayerSummary {
@@ -603,16 +628,15 @@ impl Players {
             .map_or_default(PlayerState::snapshot)
     }
 
+    /// `round_in_progress` is the round still running when the demo ended, if one was
     pub fn finish(
         mut self,
         teams_switched: bool,
         tick: DemoTick,
         sources: StatSources,
-        current_round: u32,
+        round_in_progress: Option<u32>,
     ) -> (Vec<PlayerSummary>, HashMap<UserId, UserId>) {
-        for player in self.alive_players_mut() {
-            player.handle_life_end(teams_switched, tick);
-        }
+        self.end_lives(teams_switched, tick);
 
         let Self {
             by_user_id,
@@ -621,7 +645,7 @@ impl Players {
         } = self;
         let player_summaries = by_user_id
             .into_values()
-            .map(|player| player.into_summary(sources, current_round))
+            .map(|player| player.into_summary(sources, round_in_progress))
             .collect();
 
         (player_summaries, aliases)
@@ -640,10 +664,14 @@ impl Players {
         }
     }
 
-    pub fn alive_players_mut(&mut self) -> impl Iterator<Item = &mut PlayerState> {
-        self.by_user_id
-            .values_mut()
-            .filter(|player| player.life_state == PlayerLifeState::Alive)
+    /// Ends every life in progress
+    ///
+    /// Every open one, not only those of the players whose `life_state` is Alive: in a POV demo,
+    /// that prop is out of date for players outside the recorder's PVS.
+    pub fn end_lives(&mut self, teams_switched: bool, tick: DemoTick) {
+        for player in self.by_user_id.values_mut() {
+            player.handle_life_end(teams_switched, tick);
+        }
     }
 
     fn find_previous_user_id(&self, steam_id: u64) -> Option<UserId> {
@@ -1012,6 +1040,7 @@ impl MessageHandler for GameDetailsAnalyser {
             is_stv,
             seen_events,
             map_name,
+            match_state,
             ..
         } = self;
 
@@ -1028,8 +1057,11 @@ impl MessageHandler for GameDetailsAnalyser {
             infer_escort_captures: map_name.starts_with("pl_") || map_name.starts_with("plr_"),
         };
 
+        // Counted as a round of its own, with the stats since the last round ended
+        let round_in_progress = match_state.round_running.then_some(current_round);
+
         let (players, aliases) =
-            players.finish(self.teams_switched, demo_tick, sources, current_round);
+            players.finish(self.teams_switched, demo_tick, sources, round_in_progress);
 
         Self::Output {
             local_user_id,
@@ -1038,7 +1070,7 @@ impl MessageHandler for GameDetailsAnalyser {
             blue_team_score,
             interval_per_tick,
             players,
-            num_rounds: current_round,
+            num_rounds: current_round + u32::from(round_in_progress.is_some()),
             aliases,
         }
     }
@@ -1449,13 +1481,7 @@ impl GameDetailsAnalyser {
                 LIFE_STATE_PROP => {
                     let life_state = PlayerLifeState::try_from(&prop.value).unwrap_or_default();
 
-                    if player.life_state != life_state {
-                        if life_state == PlayerLifeState::Alive {
-                            player.last_spawn_tick = Some(self.demo_tick);
-                        }
-
-                        player.life_state = life_state;
-                    }
+                    player.handle_life_state(life_state, self.demo_tick);
                 }
                 PLAYER_COND_PROP => {
                     player.player_cond = i64::try_from(&prop.value).unwrap_or_default() as u32;
@@ -1865,22 +1891,23 @@ impl GameDetailsAnalyser {
             Some(UserId::from(event.assister))
         };
         let victim_id = UserId::from(event.user_id);
+        // Nobody died in a feign death. Its victim isn't even the spy when they were disguised as
+        // a teammate: `CTFGameRules::DeathNotice` names that teammate instead.
+        let feign = is_feign_death(event);
 
         self.count_death_stats(event, killer_id, maybe_assister_id, victim_id);
 
-        let victim = self.players.get_mut(victim_id);
-
-        let drop: bool;
-        let airshot: bool;
-
-        if let Some(victim) = victim {
-            drop = victim.charge == 100;
-            airshot = victim.has_cond(PlayerCondition::TF_COND_BLASTJUMPING);
-            victim.handle_life_end(self.teams_switched, self.demo_tick);
-        } else {
-            drop = false;
-            airshot = false;
-        }
+        let (drop, airshot) = match self.players.get_mut(victim_id) {
+            Some(victim) if !feign => {
+                let flags = (
+                    victim.charge == 100,
+                    victim.has_cond(PlayerCondition::TF_COND_BLASTJUMPING),
+                );
+                victim.handle_life_end(self.teams_switched, self.demo_tick);
+                flags
+            }
+            _ => (false, false),
+        };
 
         let mut kill_icon = event.weapon.as_ref();
         let mut killer_name_override: Option<String> = None;
@@ -1987,8 +2014,12 @@ impl GameDetailsAnalyser {
             streak: event.kill_streak_total as usize,
             drop,
             airshot,
+            feign,
         });
 
+        // Feign deaths included: the server adds them to the killer's and the assisting medic's
+        // streaks as well (`IncrementStreak` in `CTFGameRules::DeathNotice`), and everyone's kill
+        // feed announces them
         if event.kill_streak_total > 0 && event.kill_streak_total.is_multiple_of(5) {
             self.add_highlight(Highlight::KillStreak {
                 player: self.players.snapshot_or_fallback(killer_id),
@@ -2009,7 +2040,9 @@ impl GameDetailsAnalyser {
             });
         }
 
-        if event.kill_streak_victim >= 10 {
+        // The kill feed says so for a feign death too, but only a real death resets a streak
+        // (`CTFPlayer::Event_Killed`)
+        if !feign && event.kill_streak_victim >= 10 {
             self.add_highlight(Highlight::KillStreakEnded {
                 killer: self.players.snapshot_or_fallback(killer_id),
                 victim: self.players.snapshot_or_fallback(victim_id),
@@ -2027,8 +2060,7 @@ impl GameDetailsAnalyser {
         assister_id: Option<UserId>,
         victim_id: UserId,
     ) {
-        // Dead Ringer feign deaths show up in the kill feed, but aren't kills
-        if event.death_flags & DEATH_FLAG_FEIGN_DEATH != 0 {
+        if is_feign_death(event) {
             return;
         }
 
@@ -2136,9 +2168,7 @@ impl GameDetailsAnalyser {
         self.match_state.round_running = false;
         self.players.handle_round_end(self.current_round);
         self.current_round += 1;
-        for player in self.players.alive_players_mut() {
-            player.handle_life_end(self.teams_switched, self.demo_tick);
-        }
+        self.players.end_lives(self.teams_switched, self.demo_tick);
     }
 
     fn handle_point_captured_event(&mut self, event: &TeamPlayPointCapturedEvent) {
@@ -2254,20 +2284,21 @@ fn test_steam_id_from_steam3() {
     assert_eq!(steam_id_from_steam3("[U:1:9999999999]"), 0);
 }
 
+#[cfg(test)]
+fn user_info(name: &str, user_id: u16, entity_id: u32) -> UserInfo {
+    UserInfo {
+        entity_id: EntityId::from(entity_id),
+        player_info: tf_demo_parser::demo::data::userinfo::PlayerInfo {
+            name: name.into(),
+            user_id: UserId::from(user_id),
+            steam_id: format!("[U:1:{user_id}]"),
+            ..Default::default()
+        },
+    }
+}
+
 #[test]
 fn test_reused_entity_slot_belongs_to_new_player() {
-    fn user_info(name: &str, user_id: u16, entity_id: u32) -> UserInfo {
-        UserInfo {
-            entity_id: EntityId::from(entity_id),
-            player_info: tf_demo_parser::demo::data::userinfo::PlayerInfo {
-                name: name.into(),
-                user_id: UserId::from(user_id),
-                steam_id: format!("[U:1:{user_id}]"),
-                ..Default::default()
-            },
-        }
-    }
-
     let mut players = Players::default();
     players.insert_or_update_player(user_info("left early", 2, 5));
     players.insert_or_update_player(user_info("joined late", 7, 5));
@@ -2277,6 +2308,131 @@ fn test_reused_entity_slot_belongs_to_new_player() {
         .expect("Slot 5 is occupied");
     assert_eq!(in_slot.name, "joined late");
     assert!(players.get(UserId::from(2u16)).is_some());
+}
+
+/// A POV demo has every player's spawn and death events, but their `m_lifeState` only while
+/// they're in the recorder's PVS. Neither that prop turning Alive late, nor a round ending while
+/// it still says dead, cuts a life short.
+#[test]
+fn test_playtime_of_a_player_out_of_view() {
+    let tick = DemoTick::from;
+    let user_id = UserId::from(2u16);
+
+    let mut players = Players::default();
+    players.insert_or_update_player(user_info("out of view", 2, 5));
+    let player = players.get_mut(user_id).unwrap();
+    player.class = Class::Scout;
+    player.team = Team::Blue;
+
+    // Spawned out of view while the prop said dead, in view from 20 s on, then killed
+    player.last_spawn_tick = Some(tick(0));
+    player.handle_life_state(PlayerLifeState::Alive, tick(1320));
+    player.handle_life_end(false, tick(2000));
+    player.handle_life_state(PlayerLifeState::Death, tick(2000));
+
+    // Spawned out of view again, and still there when the round ends
+    player.last_spawn_tick = Some(tick(2500));
+    players.end_lives(false, tick(4000));
+
+    let player = players.get(user_id).unwrap();
+    assert_eq!(player.time_on_class[Class::Scout], 2000 + 1500);
+    assert_eq!(player.time_on_team[Team::Blue], 2000 + 1500);
+}
+
+/// A Dead Ringer's feign death leaves the spy alive and their streak running, though the kill feed
+/// shows both ending
+#[test]
+fn test_feign_death() {
+    use tf_demo_parser::demo::data::MaybeUtf8String;
+
+    fn death(user_id: u16, death_flags: u16) -> PlayerDeathEvent {
+        PlayerDeathEvent {
+            user_id,
+            victim_ent_index: 0,
+            inflictor_ent_index: 0,
+            attacker: 3,
+            weapon: MaybeUtf8String::default(),
+            weapon_id: 0,
+            damage_bits: 0,
+            custom_kill: 0,
+            assister: u16::MAX,
+            weapon_log_class_name: MaybeUtf8String::default(),
+            stun_flags: 0,
+            death_flags,
+            silent_kill: false,
+            player_penetrate_count: 0,
+            assister_fallback: MaybeUtf8String::default(),
+            kill_streak_total: 0,
+            kill_streak_wep: 0,
+            kill_streak_assist: 0,
+            kill_streak_victim: 0,
+            ducks_streaked: 0,
+            duck_streak_total: 0,
+            duck_streak_assist: 0,
+            duck_streak_victim: 0,
+            rocket_jump: false,
+            weapon_def_index: 0,
+            crit_type: 0,
+        }
+    }
+
+    let mut analyser = GameDetailsAnalyser::default();
+    analyser
+        .players
+        .insert_or_update_player(user_info("spy", 2, 5));
+    let spy = analyser.players.get_mut(UserId::from(2u16)).unwrap();
+    spy.class = Class::Spy;
+    spy.last_spawn_tick = Some(DemoTick::from(0));
+
+    // Both deaths end a streak of 12, as far as the kill feed says
+    analyser.demo_tick = DemoTick::from(1000);
+    analyser.handle_player_death_event(&PlayerDeathEvent {
+        kill_streak_victim: 12,
+        ..death(2, DEATH_FLAG_FEIGN_DEATH)
+    });
+    analyser.demo_tick = DemoTick::from(3000);
+    analyser.handle_player_death_event(&PlayerDeathEvent {
+        kill_streak_victim: 12,
+        ..death(2, 0)
+    });
+
+    let spy = analyser.players.get(UserId::from(2u16)).unwrap();
+    assert_eq!(spy.time_on_class[Class::Spy], 3000);
+
+    let feign_flags: Vec<_> = analyser
+        .highlights
+        .iter()
+        .filter_map(|highlight| match highlight.event {
+            Highlight::Kill { feign, .. } => Some(feign),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(feign_flags, [true, false]);
+
+    let streaks_ended: Vec<_> = analyser
+        .highlights
+        .iter()
+        .filter(|highlight| matches!(highlight.event, Highlight::KillStreakEnded { .. }))
+        .map(|highlight| u32::from(highlight.tick))
+        .collect();
+    assert_eq!(streaks_ended, [3000]);
+}
+
+/// A round still running when the demo ended gets a scoreboard, but the time after the last
+/// round's end doesn't
+#[test]
+fn test_only_a_round_in_progress_gets_a_scoreboard() {
+    let summary = |round_in_progress| {
+        let player = PlayerState {
+            present_this_round: true,
+            ..Default::default()
+        };
+
+        player.into_summary(StatSources::default(), round_in_progress)
+    };
+
+    assert!(summary(Some(2)).round_scoreboards.contains_key(&2));
+    assert!(summary(None).round_scoreboards.is_empty());
 }
 
 #[test]

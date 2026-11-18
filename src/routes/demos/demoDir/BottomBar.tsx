@@ -1,6 +1,6 @@
 import * as log from "@tauri-apps/plugin-log";
 
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 
 import { Button, Text } from "@mantine/core";
 import { useDebouncedValue } from "@mantine/hooks";
@@ -12,6 +12,7 @@ import {
 } from "@/api";
 import type { BackgroundAnalysisProgress } from "@/demo";
 import useStore from "@/hooks/useStore";
+import { RconContext } from "@/RconContext";
 import { formatFileSize } from "@/util";
 
 import classes from "./BottomBar.module.css";
@@ -38,6 +39,7 @@ const PROGRESS_DELAY_MS = 1000;
 /** How many demos background analysis has left, or that it's paused */
 function AnalysisProgress() {
   const [enabled] = useStore("backgroundAnalysis");
+  const rconState = useContext(RconContext);
   const [progress, setProgress] = useState<BackgroundAnalysisProgress>({
     left: 0,
     paused: false,
@@ -67,14 +69,19 @@ function AnalysisProgress() {
 
     return () => {
       mounted = false;
-      unlisten.then((unlisten) => unlisten());
+      // A failure to subscribe was logged above
+      unlisten.then((unlisten) => unlisten()).catch(() => {});
     };
   }, []);
 
   const busy = enabled && progress.left > 0;
   const [busyForAWhile] = useDebouncedValue(busy, PROGRESS_DELAY_MS);
 
-  if (!busy || !busyForAWhile) {
+  // Analysis is also paused until the first ping over RCON answers, which doesn't mean that TF2
+  // is running
+  const waitingForRcon = progress.paused && rconState.status === "unknown";
+
+  if (!busy || !busyForAWhile || waitingForRcon) {
     return null;
   }
 

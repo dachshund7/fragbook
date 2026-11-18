@@ -502,8 +502,8 @@ impl FileStamp {
 
 /// Parses the demo at `path`, and returns its summary with the stamp of the file as it was read
 ///
-/// `cancelled` is checked after each packet; once it returns true, the parse stops with
-/// [`Error::Cancelled`]. It's a cheap check, such as an atomic load.
+/// `cancelled` is checked after each megabyte read and each packet parsed; once it returns true,
+/// the parse stops with [`Error::Cancelled`]. It's a cheap check, such as an atomic load.
 ///
 /// The stamp is taken from the open file before reading it. A demo that TF2 is still writing, or
 /// that is still being copied, can change during the parse, and the parser treats a truncated demo
@@ -513,11 +513,21 @@ pub fn read_demo_details(
     path: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(GameSummary, FileStamp)> {
-    let mut file = File::open(path)?;
+    const CHUNK_SIZE: u64 = 1024 * 1024;
+
+    let file = File::open(path)?;
     let stamp = FileStamp::of(&file.metadata()?);
 
+    // Read in chunks, so that a cancelled parse of a large demo on a slow disk stops before it's
+    // read in full
     let mut bytes = Vec::with_capacity(usize::try_from(stamp.file_size).unwrap_or_default());
-    file.read_to_end(&mut bytes)?;
+    while (&file).take(CHUNK_SIZE).read_to_end(&mut bytes)? > 0 {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+    }
+    // Closed before the parse, so that a demo can be renamed or deleted on Windows meanwhile
+    drop(file);
 
     let demo = tf_demo_parser::Demo::new(&bytes);
 

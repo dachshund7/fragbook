@@ -231,12 +231,15 @@ impl ParsedDemoCache {
 
         match fs::metadata(&header.path) {
             Ok(metadata) => FileStamp::of(&metadata) != header.stamp,
-            // A demo is gone only if its folder is still there. A missing folder may be on a drive
-            // or share that isn't mounted right now, and analysing a whole library again would
-            // take minutes. Such entries go once a release invalidates them.
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                header.path.parent().is_some_and(Path::is_dir)
-            }
+            // A demo is gone only if its folder is still there, with something in it. A missing
+            // folder may be on a drive or share that isn't mounted right now, and so may an empty
+            // one, which can be its mount point. Analysing a whole library again would take
+            // minutes. Such entries go once a release invalidates them.
+            Err(error) if error.kind() == ErrorKind::NotFound => header
+                .path
+                .parent()
+                .and_then(|parent| fs::read_dir(parent).ok())
+                .is_some_and(|mut entries| entries.next().is_some()),
             // Unreadable for now
             Err(_) => false,
         }
@@ -456,6 +459,12 @@ mod tests {
         let deleted = fixture.cached_demo("deleted.dem");
         fs::remove_file(&deleted).unwrap();
 
+        // The only demo of a folder that's empty now, as the mount point of a drive that isn't
+        // mounted would be
+        fs::create_dir(fixture.demo_dir.path().join("empty")).unwrap();
+        let alone = fixture.cached_demo("empty/alone.dem");
+        fs::remove_file(&alone).unwrap();
+
         let other_version = fixture.demo("other_version.dem");
         fixture.write_entry(
             &ParsedDemoCache::cache_key(&other_version).unwrap(),
@@ -501,12 +510,13 @@ mod tests {
         assert_eq!(
             counts,
             RetainCounts {
-                kept: 2,
+                kept: 3,
                 removed: 5
             }
         );
         assert!(fixture.has_entry(&fresh));
         assert!(fixture.has_entry(unmounted));
+        assert!(fixture.has_entry(&alone));
         assert!(!fixture.has_entry(&changed));
         assert!(!fixture.has_entry(&deleted));
         assert!(!fixture.has_entry(&other_version));

@@ -129,6 +129,7 @@ pub async fn delete_demo(
     trash: bool,
     demo_cache: State<'_, Mutex<DemoMetadataCache>>,
     game_summaries: State<'_, Arc<GameSummaries>>,
+    background_analysis: State<'_, BackgroundAnalysis>,
 ) -> Result<()> {
     log_command!("delete_demo {demo_path}");
 
@@ -136,6 +137,7 @@ pub async fn delete_demo(
 
     demo_cache.delete(demo_path, trash)?;
     remove_parsed_demo(&game_summaries, demo_path).await;
+    background_analysis.forget(Path::new(demo_path));
 
     Ok(())
 }
@@ -146,6 +148,7 @@ pub async fn rename_demo(
     new_path: &str,
     demo_cache: State<'_, Mutex<DemoMetadataCache>>,
     game_summaries: State<'_, Arc<GameSummaries>>,
+    background_analysis: State<'_, BackgroundAnalysis>,
 ) -> Result<()> {
     log_command!("rename_demo {demo_path} {new_path}");
 
@@ -153,6 +156,7 @@ pub async fn rename_demo(
 
     demo_cache.rename(demo_path, new_path).await?;
     remove_parsed_demo(&game_summaries, demo_path).await;
+    background_analysis.forget(Path::new(demo_path));
 
     Ok(())
 }
@@ -194,29 +198,38 @@ pub async fn get_demo_details(
 }
 
 /// Turns background analysis on or off, following the setting, which the backend can't read
+///
+/// Not `async`, unlike the other commands: Tauri runs synchronous commands on the main thread in
+/// the order they're invoked, whereas two async invocations can swap. The last call has to win,
+/// and the lock it takes is held only briefly.
 #[tauri::command]
-pub async fn set_background_analysis_enabled(
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri passes managed state by value"
+)]
+pub fn set_background_analysis_enabled(
     enabled: bool,
     background_analysis: State<'_, BackgroundAnalysis>,
-) -> Result<()> {
+) {
     log_command!("set_background_analysis_enabled {enabled}");
 
     background_analysis.set_enabled(enabled);
-
-    Ok(())
 }
 
-/// Pauses background analysis while TF2 is running, or resumes it
+/// Pauses background analysis while TF2 is running, or resumes it. Not `async`, for the same
+/// reason as [`set_background_analysis_enabled`].
 #[tauri::command]
-pub async fn set_background_analysis_paused(
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri passes managed state by value"
+)]
+pub fn set_background_analysis_paused(
     paused: bool,
     background_analysis: State<'_, BackgroundAnalysis>,
-) -> Result<()> {
+) {
     log_command!("set_background_analysis_paused {paused}");
 
     background_analysis.set_paused(paused);
-
-    Ok(())
 }
 
 /// The progress of background analysis, as last reported by the `background-analysis-progress`

@@ -4,11 +4,19 @@
 //! and the background analysis don't parse the same demo twice. Whoever claims a demo first owns
 //! it: they read the cache, parse on a miss, write the entry and publish the result. Everyone
 //! claiming it in the meantime waits for that result.
+//!
+//! A background worker runs at a lowered priority, which a busy CPU can slow to a crawl. So a
+//! details request that has waited [`TAKEOVER_DELAY`] for a worker asks it to give the demo up,
+//! and parses it at its own priority.
 
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use tokio::sync::watch;
@@ -27,25 +35,44 @@ pub type Outcome = std::result::Result<Arc<GameSummary>, String>;
 
 type OutcomeReceiver = watch::Receiver<Option<Outcome>>;
 
+/// How long a details request waits for a background parse of its demo before taking it over.
+/// Without load, a parse usually finishes within this, and waiting for the rest of it beats
+/// starting over.
+const TAKEOVER_DELAY: Duration = Duration::from_secs(2);
+
+/// A demo being loaded
+struct InProgress {
+    /// Kept so that the channel always has a receiver: a value sent without any would be dropped,
+    /// and a waiter that subscribes after the owner published, but before it removed the entry,
+    /// would wait forever
+    receiver: OutcomeReceiver,
+    /// Set when a waiter wants to parse the demo itself. See [`Owner::wanted`].
+    wanted: Arc<AtomicBool>,
+}
+
 pub struct GameSummaries {
     cache: ParsedDemoCache,
 
     /// The demos being loaded, by path. `Path` equality and hashing normalise, so `/a//b` and
     /// `/a/b` are the same demo, which they wouldn't be as strings.
     ///
-    /// Each entry keeps a receiver, so that its channel always has one: a value sent without any
-    /// receiver would be dropped, and a waiter that subscribes after the owner published, but
-    /// before it removed the entry, would wait forever. The lock is held only to look up, insert
-    /// or remove an entry, never across a parse, file I/O, or another lock.
-    in_progress: Mutex<HashMap<PathBuf, OutcomeReceiver>>,
+    /// The lock is held only to look up, insert or remove an entry, never across a parse, file
+    /// I/O, or another lock.
+    in_progress: Mutex<HashMap<PathBuf, InProgress>>,
 }
 
 pub enum Claim {
     /// The caller loads the demo, and publishes the result through the owner
     Owner(Owner),
-    /// Someone else is loading the demo. The receiver gets their result, or closes if they give
-    /// up without one, in which case the demo can be claimed again.
-    Wait(OutcomeReceiver),
+    /// Someone else is loading the demo
+    Wait(Waiter),
+}
+
+pub struct Waiter {
+    /// Gets the owner's result, or closes if they give up without one, in which case the demo can
+    /// be claimed again
+    receiver: OutcomeReceiver,
+    wanted: Arc<AtomicBool>,
 }
 
 /// The right to load a demo, held by one caller at a time
@@ -57,6 +84,7 @@ pub struct Owner {
     summaries: Arc<GameSummaries>,
     path: PathBuf,
     sender: watch::Sender<Option<Outcome>>,
+    wanted: Arc<AtomicBool>,
 }
 
 impl GameSummaries {
@@ -71,7 +99,7 @@ impl GameSummaries {
         &self.cache
     }
 
-    fn in_progress(&self) -> MutexGuard<'_, HashMap<PathBuf, OutcomeReceiver>> {
+    fn in_progress(&self) -> MutexGuard<'_, HashMap<PathBuf, InProgress>> {
         // The map is consistent even if a thread panicked while holding the lock, since every
         // critical section is a single map operation
         self.in_progress
@@ -87,23 +115,42 @@ impl GameSummaries {
     pub fn claim(self: &Arc<Self>, path: &Path) -> Claim {
         let mut in_progress = self.in_progress();
 
-        if let Some(receiver) = in_progress.get(path) {
-            return Claim::Wait(receiver.clone());
+        if let Some(entry) = in_progress.get(path) {
+            return Claim::Wait(Waiter {
+                receiver: entry.receiver.clone(),
+                wanted: Arc::clone(&entry.wanted),
+            });
         }
 
         let (sender, receiver) = watch::channel(None);
-        in_progress.insert(path.to_owned(), receiver);
+        let wanted = Arc::new(AtomicBool::new(false));
+        in_progress.insert(
+            path.to_owned(),
+            InProgress {
+                receiver,
+                wanted: Arc::clone(&wanted),
+            },
+        );
 
         Claim::Owner(Owner {
             summaries: Arc::clone(self),
             path: path.to_owned(),
             sender,
+            wanted,
         })
     }
 
     /// The summary of the demo at `path`: from the cache, from a load already in progress, or from
     /// a parse on the blocking pool
     pub async fn get(self: &Arc<Self>, path: PathBuf) -> Result<Arc<GameSummary>> {
+        self.get_with_takeover_delay(path, TAKEOVER_DELAY).await
+    }
+
+    async fn get_with_takeover_delay(
+        self: &Arc<Self>,
+        path: PathBuf,
+        takeover_delay: Duration,
+    ) -> Result<Arc<GameSummary>> {
         loop {
             match self.claim(&path) {
                 Claim::Owner(owner) => {
@@ -116,17 +163,22 @@ impl GameSummaries {
                     })
                     .await?;
                 }
-                Claim::Wait(mut receiver) => {
-                    let outcome = receiver
-                        .wait_for(Option::is_some)
-                        .await
-                        .map(|outcome| outcome.clone());
+                Claim::Wait(mut waiter) => {
+                    let outcome = tokio::time::timeout(takeover_delay, waiter.outcome()).await;
+
+                    let outcome = match outcome {
+                        Ok(outcome) => outcome,
+                        Err(_elapsed) => {
+                            waiter.take_over();
+                            waiter.outcome().await
+                        }
+                    };
 
                     match outcome {
-                        Ok(Some(Ok(summary))) => return Ok(summary),
-                        Ok(Some(Err(error))) => return Err(Error::Shared(error)),
+                        Some(Ok(summary)) => return Ok(summary),
+                        Some(Err(error)) => return Err(Error::Shared(error)),
                         // The owner gave up without a result: claim the demo again
-                        Ok(None) | Err(_) => {}
+                        None => {}
                     }
                 }
             }
@@ -134,7 +186,30 @@ impl GameSummaries {
     }
 }
 
+impl Waiter {
+    /// The owner's result, or `None` if they gave up without one
+    async fn outcome(&mut self) -> Option<Outcome> {
+        self.receiver
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.clone())
+    }
+
+    /// Asks the owner to give the demo up, if it's a background parse. That ends the claim
+    /// without a result, so that the waiter can claim the demo itself.
+    pub(crate) fn take_over(&self) {
+        self.wanted.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Owner {
+    /// Set when someone waiting for this demo wants to parse it at their own priority. A
+    /// background parse stops when it sees this, and a parse for the details view ignores it.
+    pub fn wanted(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.wanted)
+    }
+
     /// Reads the demo's summary from the cache, or parses the demo and stores the result, and
     /// publishes it to everyone waiting
     ///
@@ -199,6 +274,7 @@ mod tests {
         path::{Path, PathBuf},
         sync::Arc,
         thread,
+        time::Duration,
     };
 
     use tempfile::TempDir;
@@ -256,9 +332,9 @@ mod tests {
             }
         }
 
-        fn waiter(&self, path: &Path) -> super::OutcomeReceiver {
+        fn waiter(&self, path: &Path) -> super::Waiter {
             match self.summaries.claim(path) {
-                Claim::Wait(receiver) => receiver,
+                Claim::Wait(waiter) => waiter,
                 Claim::Owner(_) => panic!("expected to wait for {}", path.display()),
             }
         }
@@ -270,7 +346,7 @@ mod tests {
         let path = fixture.cached_demo("a.dem");
 
         let owner = fixture.owner(&path);
-        let receiver = fixture.waiter(&path);
+        let waiter = fixture.waiter(&path);
         // `Path` normalises, so this is the same demo
         let _same_demo = fixture.waiter(&fixture.demo_dir.path().join(".//a.dem"));
 
@@ -279,7 +355,7 @@ mod tests {
             GameSummary::default()
         );
 
-        let outcome = receiver.borrow().clone();
+        let outcome = waiter.receiver.borrow().clone();
         assert_eq!(*outcome.unwrap().unwrap(), GameSummary::default());
 
         // The claim ended
@@ -293,12 +369,10 @@ mod tests {
 
         let owner = fixture.owner(&path);
         owner.publish(GameSummary::default());
-        let mut receiver = fixture.waiter(&path);
+        let mut waiter = fixture.waiter(&path);
         drop(owner);
 
-        let outcome = tauri::async_runtime::block_on(receiver.wait_for(Option::is_some))
-            .map(|outcome| outcome.clone())
-            .unwrap();
+        let outcome = tauri::async_runtime::block_on(waiter.outcome());
         assert!(outcome.unwrap().is_ok());
     }
 
@@ -320,10 +394,10 @@ mod tests {
         let path = fixture.cached_demo("a.dem");
 
         let owner = fixture.owner(&path);
-        let mut receiver = fixture.waiter(&path);
+        let mut waiter = fixture.waiter(&path);
         drop(owner);
 
-        assert!(tauri::async_runtime::block_on(receiver.wait_for(Option::is_some)).is_err());
+        assert!(tauri::async_runtime::block_on(waiter.outcome()).is_none());
         drop(fixture.owner(&path));
     }
 
@@ -349,10 +423,10 @@ mod tests {
         let path = fixture.invalid_demo("a.dem");
 
         let owner = fixture.owner(&path);
-        let receiver = fixture.waiter(&path);
+        let waiter = fixture.waiter(&path);
 
         assert!(owner.load_or_parse(&|| false).is_err());
-        assert!(receiver.borrow().clone().unwrap().is_err());
+        assert!(waiter.receiver.borrow().clone().unwrap().is_err());
 
         drop(fixture.owner(&path));
     }
@@ -370,5 +444,32 @@ mod tests {
 
         let summary = tauri::async_runtime::block_on(get).unwrap().unwrap();
         assert_eq!(*summary, GameSummary::default());
+    }
+
+    /// A request that waits too long for a background parse takes it over: the parse stops, and
+    /// the request parses the demo itself
+    #[test]
+    fn test_waiting_request_takes_over_a_background_parse() {
+        let fixture = Fixture::new();
+        let path = fixture.demo_dir.path().join("a.dem");
+        fs::copy("src/tests/data/demos/test_demo.dem", &path).unwrap();
+
+        let owner = fixture.owner(&path);
+        let wanted = owner.wanted();
+        let background = thread::spawn(move || {
+            owner.load_or_parse(&|| wanted.load(std::sync::atomic::Ordering::Relaxed))
+        });
+
+        let summaries = Arc::clone(&fixture.summaries);
+        let summary = tauri::async_runtime::block_on(
+            summaries.get_with_takeover_delay(path.clone(), Duration::from_millis(50)),
+        );
+
+        assert!(matches!(
+            background.join().unwrap(),
+            Err(crate::demo::Error::Cancelled)
+        ));
+        assert!(summary.is_ok());
+        assert!(fixture.summaries.cache().is_fresh(&path));
     }
 }

@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use tauri::{State, async_runtime::Mutex};
 
@@ -180,7 +180,12 @@ pub async fn get_demo_details(
         }
     }
 
-    let game_summary = read_demo_details(Path::new(demo_path))?;
+    // Parsing takes seconds of CPU time, which would hold up other commands on the async runtime.
+    // Run on the blocking pool, where a panic in the analyser also becomes an error, rather than a
+    // promise that never settles.
+    let path = PathBuf::from(demo_path);
+    let game_summary =
+        tauri::async_runtime::spawn_blocking(move || read_demo_details(&path)).await??;
 
     if let Err(error) = disk_cache.insert(demo_path, &game_summary).await {
         // Log the error, but don't fail the entire operation

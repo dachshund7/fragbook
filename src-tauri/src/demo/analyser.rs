@@ -5,7 +5,9 @@ mod scoreboard;
 mod weapon_class;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+    hash::{BuildHasherDefault, Hasher},
     ops::{Index, IndexMut},
 };
 
@@ -13,6 +15,7 @@ use log::{trace, warn};
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
 use serde::{Deserialize, Serialize};
+use wyhash::WyHash;
 
 use steamid_ng::SteamID;
 use tf_demo_parser::{
@@ -34,14 +37,14 @@ use tf_demo_parser::{
             usermessage::{HudTextLocation, UserMessage},
         },
         packet::{
-            datatable::{ClassId, ParseSendTable, ServerClass, ServerClassName},
+            datatable::{ClassId, ParseSendTable, ServerClass},
             stringtable::StringTableEntry,
         },
         parser::{
             MessageHandler,
             analyser::{Class, Team, UserId},
         },
-        sendprop::{SendPropIdentifier, SendPropValue},
+        sendprop::{SendProp, SendPropIdentifier, SendPropValue},
     },
 };
 
@@ -78,6 +81,76 @@ fn entity_id_from_handle(handle: i64) -> EntityId {
 /// the SteamID3 `BOT`, so they all get 0.
 fn steam_id_from_steam3(steam3: &str) -> u64 {
     SteamID::from_steam3(steam3).map_or(0, u64::from)
+}
+
+/// The props of an entity update, as `PacketEntity::props` yields them, but without copying them.
+///
+/// An entity entering the PVS also gets the props of its baseline that the update doesn't set.
+/// Then only the first prop with each identifier is kept, the update's before the baseline's.
+/// `PacketEntity::props` clones every prop, and for an entering entity the whole baseline, and
+/// tells duplicates apart with a set using the standard (slow, DoS-resistant) hasher. That was a
+/// large part of the analysis.
+fn entity_props<'a>(
+    entity: &'a PacketEntity,
+    parser_state: &'a ParserState,
+) -> impl Iterator<Item = Cow<'a, SendProp>> {
+    let entering = entity.update_type == UpdateType::Enter;
+    let baseline = if entering {
+        entity.get_baseline_props(parser_state)
+    } else {
+        Cow::Borrowed(&[][..])
+    };
+    let mut seen = HashSet::with_capacity_and_hasher(
+        if entering {
+            entity.props.len() + baseline.len()
+        } else {
+            0
+        },
+        BuildHasherDefault::<PropIdentifierHasher>::default(),
+    );
+
+    // The baseline is borrowed from the parser state, unless it had to be decoded for this call
+    let baseline_props = (0..baseline.len()).filter_map(move |index| match &baseline {
+        Cow::Borrowed(props) => props.get(index).map(Cow::Borrowed),
+        Cow::Owned(props) => props.get(index).cloned().map(Cow::Owned),
+    });
+
+    entity
+        .props
+        .iter()
+        .map(Cow::Borrowed)
+        .chain(baseline_props)
+        .filter(move |prop| !entering || seen.insert(prop.identifier))
+}
+
+/// A map for the analyser's state, which is looked up for every entity update. The standard
+/// hasher resists collision attacks, which a demo file can't mount (the worst it can do is make its
+/// own analysis slow), and is slow for the small integer keys used here.
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<WyHash>>;
+
+/// A map keyed by `SendPropIdentifier`
+type PropIdentifierMap<V> =
+    HashMap<SendPropIdentifier, V, BuildHasherDefault<PropIdentifierHasher>>;
+
+/// A hasher for `SendPropIdentifier`s, which are hashes of the prop's name already
+#[derive(Default)]
+struct PropIdentifierHasher(u64);
+
+impl Hasher for PropIdentifierHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        // Not used by `SendPropIdentifier`, which hashes as a single `u64`
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// A per-player array of `CTFPlayerResource` that the analyser reads
@@ -476,11 +549,11 @@ pub struct PlayerSummary {
 #[derive(Default, Debug)]
 pub struct Players {
     // Indexed by user ID
-    by_user_id: HashMap<UserId, PlayerState>,
+    by_user_id: FastHashMap<UserId, PlayerState>,
 
     // The player currently occupying each entity slot. Slots are reused:
     // a player joining late often gets the slot of one who left.
-    by_entity_id: HashMap<EntityId, UserId>,
+    by_entity_id: FastHashMap<EntityId, UserId>,
 
     // Players are assigned userIDs when joining the server.
     // This ID is not reused after the player disconnects.
@@ -689,8 +762,9 @@ pub struct GameDetailsAnalyser {
     interval_per_tick: f32,
     is_stv: bool,
     players: Players,
-    class_names: Vec<ServerClassName>,
-    mediguns: HashMap<EntityId, MedigunState>,
+    /// The kind of each server class, by class ID, if the analyser reads its entities
+    entity_kinds: Vec<Option<EntityKind>>,
+    mediguns: FastHashMap<EntityId, MedigunState>,
     red_team_entity_id: EntityId,
     blue_team_entity_id: EntityId,
     red_team_score: u32,
@@ -706,11 +780,11 @@ pub struct GameDetailsAnalyser {
     demo_tick: DemoTick,
 
     /// `CTFPlayerResource` props, by identifier: which array, and the slot they belong to
-    resource_props: HashMap<SendPropIdentifier, (ResourceProp, EntityId)>,
+    resource_props: PropIdentifierMap<(ResourceProp, EntityId)>,
     /// The user in each slot, according to `CTFPlayerResource.m_iUserID`
-    resource_user_ids: HashMap<EntityId, UserId>,
+    resource_user_ids: FastHashMap<EntityId, UserId>,
     /// Whether each slot is occupied, according to `CTFPlayerResource.m_bConnected`
-    resource_connected: HashMap<EntityId, bool>,
+    resource_connected: FastHashMap<EntityId, bool>,
     /// When the game last restarted, resetting everyone's stats
     last_restart_tick: Option<u32>,
     /// Who took each team's flag from its base, if it isn't back there yet
@@ -726,8 +800,8 @@ pub struct GameDetailsAnalyser {
     map_name: String,
     match_state: MatchState,
     /// The latest medigun of each player
-    medigun_by_owner: HashMap<EntityId, EntityId>,
-    teleporters: HashMap<EntityId, TeleporterState>,
+    medigun_by_owner: FastHashMap<EntityId, EntityId>,
+    teleporters: FastHashMap<EntityId, TeleporterState>,
 }
 
 /// The number of ticks (about a second) to wait before comparing an `m_ScoreData` snapshot with
@@ -781,6 +855,32 @@ enum CountSource {
     Events,
     /// Inferred from entity props
     Props,
+}
+
+/// The entity classes the analyser reads. Every update of every entity goes through `handle_entity`,
+/// so the class names are matched once per demo, when the data tables arrive.
+#[derive(Debug, Clone, Copy)]
+enum EntityKind {
+    Player,
+    PlayerResource,
+    Team,
+    Medigun,
+    Teleporter,
+    GameRules,
+}
+
+impl EntityKind {
+    fn from_class_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "CTFPlayer" => Self::Player,
+            "CTFPlayerResource" => Self::PlayerResource,
+            "CTFTeam" => Self::Team,
+            "CWeaponMedigun" => Self::Medigun,
+            "CObjectTeleporter" => Self::Teleporter,
+            "CTFGameRulesProxy" => Self::GameRules,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -869,10 +969,9 @@ impl MessageHandler for GameDetailsAnalyser {
         server_classes: &[ServerClass],
         _parser_state: &ParserState,
     ) {
-        self.class_names = server_classes
+        self.entity_kinds = server_classes
             .iter()
-            .map(|class| &class.name)
-            .cloned()
+            .map(|class| EntityKind::from_class_name(class.name.as_str()))
             .collect();
 
         // Each per-player array of CTFPlayerResource is a table named after the array,
@@ -957,18 +1056,16 @@ impl GameDetailsAnalyser {
     }
 
     pub fn handle_entity(&mut self, entity: &PacketEntity, parser_state: &ParserState) {
-        let class_name: &str = self
-            .class_names
-            .get(usize::from(entity.server_class))
-            .map_or("", ServerClassName::as_str);
-        match class_name {
-            "CTFPlayer" => self.handle_player_entity(entity, parser_state),
-            "CTFPlayerResource" => self.handle_player_resource(entity, parser_state),
-            "CTFTeam" => self.handle_team(entity, parser_state),
-            "CWeaponMedigun" => self.handle_medigun(entity, parser_state),
-            "CObjectTeleporter" => self.handle_teleporter(entity, parser_state),
-            "CTFGameRulesProxy" => self.handle_game_rules(entity, parser_state),
-            _ => {}
+        let Some(&Some(kind)) = self.entity_kinds.get(usize::from(entity.server_class)) else {
+            return;
+        };
+        match kind {
+            EntityKind::Player => self.handle_player_entity(entity, parser_state),
+            EntityKind::PlayerResource => self.handle_player_resource(entity, parser_state),
+            EntityKind::Team => self.handle_team(entity, parser_state),
+            EntityKind::Medigun => self.handle_medigun(entity, parser_state),
+            EntityKind::Teleporter => self.handle_teleporter(entity, parser_state),
+            EntityKind::GameRules => self.handle_game_rules(entity, parser_state),
         }
     }
 
@@ -1160,8 +1257,7 @@ impl GameDetailsAnalyser {
         // The first update of the demo holds every value, including those equal to the baseline
         let is_first_update =
             entity.update_type == UpdateType::Enter && self.resource_connected.is_empty();
-        let props: Vec<_> = entity
-            .props(parser_state)
+        let props: Vec<_> = entity_props(entity, parser_state)
             .filter_map(|prop| {
                 let (field, slot) = self.resource_props.get(&prop.identifier).copied()?;
                 let value = i64::try_from(&prop.value).unwrap_or_default();
@@ -1260,7 +1356,7 @@ impl GameDetailsAnalyser {
         /// About a second, in case the update of a restart is split across packets
         const RESTART_WINDOW_TICKS: u32 = 66;
 
-        let mut updated_totals: HashMap<EntityId, [Option<i64>; 3]> = HashMap::new();
+        let mut updated_totals: FastHashMap<EntityId, [Option<i64>; 3]> = FastHashMap::default();
         for &(field, slot, value) in props {
             if let ResourceProp::Stat(stat) = field
                 && let Some(index) = TOTALS.iter().position(|total| *total == stat)
@@ -1348,7 +1444,7 @@ impl GameDetailsAnalyser {
             return;
         };
 
-        for prop in entity.props(parser_state) {
+        for prop in entity_props(entity, parser_state) {
             #[expect(
                 clippy::cast_sign_loss,
                 clippy::cast_possible_truncation,
@@ -1485,7 +1581,7 @@ impl GameDetailsAnalyser {
         const VACCINATOR_CHUNK_DROP: f32 = 0.2;
 
         let medigun_id = entity.entity_index;
-        let props: Vec<_> = entity.props(parser_state).collect();
+        let props: Vec<_> = entity_props(entity, parser_state).collect();
 
         let medigun = self.mediguns.entry(medigun_id).or_default();
         if entity.update_type == UpdateType::Enter {
@@ -1586,7 +1682,7 @@ impl GameDetailsAnalyser {
         }
 
         let mut new_uses = 0;
-        for prop in entity.props(parser_state) {
+        for prop in entity_props(entity, parser_state) {
             let value = i64::try_from(&prop.value).unwrap_or_default();
             match prop.identifier {
                 BUILDER_PROP => teleporter.builder = Some(entity_id_from_handle(value)),
@@ -1628,7 +1724,7 @@ impl GameDetailsAnalyser {
         const TEAM_NUM_PROP: SendPropIdentifier = SendPropIdentifier::new("DT_Team", "m_iTeamNum");
         const TEAM_SCORE_PROP: SendPropIdentifier = SendPropIdentifier::new("DT_Team", "m_iScore");
 
-        for prop in entity.props(parser_state) {
+        for prop in entity_props(entity, parser_state) {
             #[expect(
                 clippy::cast_sign_loss,
                 clippy::cast_possible_truncation,
@@ -1674,7 +1770,7 @@ impl GameDetailsAnalyser {
         const GR_STATE_TEAM_WIN: i64 = 5;
         const GR_STATE_STALEMATE: i64 = 7;
 
-        for prop in entity.props(parser_state) {
+        for prop in entity_props(entity, parser_state) {
             let value = i64::try_from(&prop.value).unwrap_or_default();
             match prop.identifier {
                 TEAMS_SWITCHED_PROP => self.teams_switched = value != 0,
@@ -2105,7 +2201,7 @@ fn test_demo_path() -> String {
 fn parse_demo(path: &str) -> (Header, GameSummary) {
     let file = std::fs::read(path).expect("Failed to read file");
     let demo = tf_demo_parser::Demo::new(&file);
-    let parser = tf_demo_parser::DemoParser::new_all_with_analyser(
+    let parser = tf_demo_parser::DemoParser::new_with_analyser(
         demo.get_stream(),
         GameDetailsAnalyser::default(),
     );

@@ -496,7 +496,8 @@ pub fn read_demo_details(path: &Path) -> Result<GameSummary> {
 
     let analyser = GameDetailsAnalyser::default();
 
-    let parser = tf_demo_parser::DemoParser::new_all_with_analyser(demo.get_stream(), analyser);
+    // Only the messages the analyser handles are parsed, and those the parser needs itself
+    let parser = tf_demo_parser::DemoParser::new_with_analyser(demo.get_stream(), analyser);
     let (_header, state) = parser.parse()?;
 
     Ok(state)

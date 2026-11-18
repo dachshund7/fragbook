@@ -24,6 +24,9 @@ pub enum Error {
     DemoParsing(#[from] tf_demo_parser::ParseError),
     #[error("JSON (de-)serialization failed: {0}")]
     SerdeJson(#[from] serde_json::Error),
+    /// A blocking task panicked, or the runtime shut down before it finished
+    #[error("background task failed: {0}")]
+    Task(#[from] tauri::Error),
 }
 
 impl From<disk_cache::Error> for Error {

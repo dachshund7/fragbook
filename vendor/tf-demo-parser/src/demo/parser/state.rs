@@ -343,7 +343,7 @@ impl ParserState {
 
 #[derive(Clone)]
 pub struct Baseline {
-    instances: Vec<Option<BaselineEntity>>,
+    instances: Vec<Option<std::sync::Arc<BaselineEntity>>>,
 }
 
 impl Default for Baseline {
@@ -358,12 +358,12 @@ impl Baseline {
     pub fn get(&self, index: EntityId) -> Option<&BaselineEntity> {
         self.instances
             .get(usize::from(index))
-            .and_then(|opt| opt.as_ref())
+            .and_then(|opt| opt.as_deref())
     }
 
     fn set(&mut self, entity: BaselineEntity) {
         if let Some(instance) = self.instances.get_mut(usize::from(entity.entity_id)) {
-            *instance = Some(entity);
+            *instance = Some(std::sync::Arc::new(entity));
         }
     }
 
@@ -376,7 +376,7 @@ impl Baseline {
     pub fn into_values(self) -> impl Iterator<Item = PacketEntity> {
         self.instances
             .into_iter()
-            .filter_map(|entity| entity.map(|entity| entity.into()))
+            .filter_map(|entity| entity.map(|entity| std::sync::Arc::unwrap_or_clone(entity).into()))
     }
 
     pub fn contains(&self, index: EntityId) -> bool {
@@ -384,14 +384,8 @@ impl Baseline {
     }
 
     fn copy_from(&mut self, other: &Baseline) {
-        for (ent, other_ent) in self.instances.iter_mut().zip(other.instances.iter()) {
-            match (ent, other_ent) {
-                (ent, Some(other_ent)) => *ent = Some(other_ent.clone()),
-                (ent, None) => {
-                    *ent = None;
-                }
-            }
-        }
+        // Entries are shared, so this only bumps reference counts
+        self.instances.clone_from(&other.instances);
     }
 }
 

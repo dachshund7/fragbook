@@ -170,3 +170,85 @@ fn test_demo_paths_keep_dots_in_names() {
     });
     assert_eq!(demo_paths, expected);
 }
+
+/// Filters of one kind are OR-ed, different kinds AND-ed, `Not` excludes, and case doesn't matter
+#[test]
+fn test_filters() {
+    use crate::demo::{Demo, DemoEvent, DemoEventType, Filter, filter_demos};
+
+    let demo = |name: &str, map: &str, client: &str, tags: &[&str], events: &[&str]| {
+        Arc::new(Demo {
+            name: name.into(),
+            path: format!("/demos/{name}.dem"),
+            birthtime: 0,
+            filesize: 0,
+            events: events
+                .iter()
+                .map(|&value| DemoEvent {
+                    name: DemoEventType::Bookmark,
+                    value: value.into(),
+                    tick: 0,
+                })
+                .collect(),
+            tags: tags.iter().map(|&tag| tag.into()).collect(),
+            server_name: "Uncletopia | Chicago".into(),
+            client_name: client.into(),
+            map_name: map.into(),
+            playback_time: 0.0,
+            num_ticks: 0,
+            is_stv: client == "SourceTV Demo",
+        })
+    };
+    let demos = [
+        demo("pier", "pl_pier", "Sherlock", &["good"], &["Killstreak 5"]),
+        demo("upward", "pl_upward", "SourceTV Demo", &[], &[]),
+        demo(
+            "process",
+            "cp_process_f12",
+            "Sherlock",
+            &["Good", "comp"],
+            &[],
+        ),
+    ];
+    let names = |filters: &[Filter]| -> Vec<String> {
+        filter_demos(&demos, filters)
+            .iter()
+            .map(|demo| demo.name.clone())
+            .collect()
+    };
+    let text = String::from;
+
+    assert_eq!(names(&[]), ["pier", "upward", "process"]);
+    assert_eq!(names(&[Filter::MapName(text("PL_"))]), ["pier", "upward"]);
+    assert_eq!(
+        names(&[
+            Filter::MapName(text("pier")),
+            Filter::MapName(text("process"))
+        ]),
+        ["pier", "process"]
+    );
+    assert_eq!(
+        names(&[
+            Filter::MapName(text("pl_")),
+            Filter::PlayerName(text("sherlock"))
+        ]),
+        ["pier"]
+    );
+    assert_eq!(
+        names(&[Filter::Not(Box::new(Filter::TagName(text("good"))))]),
+        ["upward"]
+    );
+    assert_eq!(names(&[Filter::DemoType(text("stv"))]), ["upward"]);
+    assert_eq!(names(&[Filter::DemoType(text("pov"))]), ["pier", "process"]);
+    assert_eq!(names(&[Filter::Event(text("killstreak"))]), ["pier"]);
+    assert_eq!(names(&[Filter::Has(text("tags"))]), ["pier", "process"]);
+    assert_eq!(names(&[Filter::Has(text("events"))]), ["pier"]);
+    assert_eq!(names(&[Filter::FileName(text("UP"))]), ["upward"]);
+    // Free text looks at the names, the server, the map, the events and the tags
+    assert_eq!(
+        names(&[Filter::FreeText(text("chicago"))]),
+        ["pier", "upward", "process"]
+    );
+    assert_eq!(names(&[Filter::FreeText(text("comp"))]), ["process"]);
+    assert_eq!(names(&[Filter::FreeText(text("streak"))]), ["pier"]);
+}

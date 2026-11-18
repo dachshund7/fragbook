@@ -255,14 +255,12 @@ pub enum SortKey {
 
 fn compare_demos_by(key: SortKey, reverse: bool, d1: &Demo, d2: &Demo) -> Ordering {
     let ordering = match key {
-        SortKey::Name => Ord::cmp(&d1.name, &d2.name),
-        SortKey::FileSize => Ord::cmp(&d1.filesize, &d2.filesize),
-        SortKey::Birthtime => Ord::cmp(&d1.birthtime, &d2.birthtime),
-        SortKey::MapName => Ord::cmp(&d1.map_name, &d2.map_name),
-        SortKey::EventCount => Ord::cmp(&d1.events.len(), &d2.events.len()),
-        SortKey::PlaybackTime => {
-            PartialOrd::partial_cmp(&d1.playback_time, &d2.playback_time).unwrap_or(Ordering::Equal)
-        }
+        SortKey::Name => d1.name.cmp(&d2.name),
+        SortKey::FileSize => d1.filesize.cmp(&d2.filesize),
+        SortKey::Birthtime => d1.birthtime.cmp(&d2.birthtime),
+        SortKey::MapName => d1.map_name.cmp(&d2.map_name),
+        SortKey::EventCount => d1.events.len().cmp(&d2.events.len()),
+        SortKey::PlaybackTime => d1.playback_time.total_cmp(&d2.playback_time),
     };
 
     if reverse {
@@ -319,57 +317,6 @@ impl Filters {
     }
 
     fn matches(&self, demo: &Demo) -> bool {
-        self.matches_type(demo)
-            && self.matches_event(demo)
-            && self.matches_name(demo)
-            && self.matches_free_text(demo)
-            && self.matches_has(demo)
-            && self.matches_map(demo)
-            && self.matches_client(demo)
-            && self.matches_tag(demo)
-            && self.not.iter().all(|filter| !filter.matches(demo))
-    }
-
-    fn matches_type(&self, demo: &Demo) -> bool {
-        if self.demo_type.is_empty() {
-            return true;
-        }
-
-        let demo_type = if demo.is_stv { "stv" } else { "pov" };
-        self.demo_type.iter().any(|query| demo_type.contains(query))
-    }
-
-    fn matches_event(&self, demo: &Demo) -> bool {
-        if self.event.is_empty() {
-            return true;
-        }
-
-        let events: Vec<_> = demo
-            .events
-            .iter()
-            .map(|event| event.value.to_lowercase())
-            .collect();
-
-        self.event
-            .iter()
-            .any(|query| events.iter().any(|event| event.contains(query)))
-    }
-
-    fn matches_name(&self, demo: &Demo) -> bool {
-        if self.file_name.is_empty() {
-            return true;
-        }
-
-        let demo_name = demo.name.to_lowercase();
-
-        self.file_name.iter().any(|query| demo_name.contains(query))
-    }
-
-    fn matches_free_text(&self, demo: &Demo) -> bool {
-        if self.free_text.is_empty() {
-            return true;
-        }
-
         let Demo {
             name,
             events,
@@ -377,19 +324,27 @@ impl Filters {
             server_name,
             client_name,
             map_name,
+            is_stv,
             ..
         } = demo;
-
-        let fields: Vec<_> = [name, server_name, client_name, map_name]
+        let events = || events.iter().map(|event| event.value.as_str());
+        let tags = || tags.iter().map(String::as_str);
+        let demo_type = if *is_stv { "stv" } else { "pov" };
+        let all_text = [name, server_name, client_name, map_name]
             .into_iter()
-            .chain(events.iter().map(|event| &event.value))
-            .chain(tags)
-            .map(|field| field.to_lowercase())
-            .collect();
+            .map(String::as_str)
+            .chain(events())
+            .chain(tags());
 
-        self.free_text
-            .iter()
-            .any(|query| fields.iter().any(|field| field.contains(query)))
+        matches_any(&self.demo_type, [demo_type])
+            && matches_any(&self.event, events())
+            && matches_any(&self.file_name, [name.as_str()])
+            && matches_any(&self.free_text, all_text)
+            && self.matches_has(demo)
+            && matches_any(&self.map_name, [map_name.as_str()])
+            && matches_any(&self.player_name, [client_name.as_str()])
+            && matches_any(&self.tag_name, tags())
+            && self.not.iter().all(|filter| !filter.matches(demo))
     }
 
     fn matches_has(&self, demo: &Demo) -> bool {
@@ -400,40 +355,16 @@ impl Filters {
                 _ => false,
             })
     }
+}
 
-    fn matches_map(&self, demo: &Demo) -> bool {
-        if self.map_name.is_empty() {
-            return true;
-        }
-
-        let map_name = demo.map_name.to_lowercase();
-
-        self.map_name.iter().any(|query| map_name.contains(query))
-    }
-
-    fn matches_client(&self, demo: &Demo) -> bool {
-        if self.player_name.is_empty() {
-            return true;
-        }
-
-        let client_name = demo.client_name.to_lowercase();
-
-        self.player_name
-            .iter()
-            .any(|query| client_name.contains(query))
-    }
-
-    fn matches_tag(&self, demo: &Demo) -> bool {
-        if self.tag_name.is_empty() {
-            return true;
-        }
-
-        let tags: Vec<_> = demo.tags.iter().map(|tag| tag.to_lowercase()).collect();
-
-        self.tag_name
-            .iter()
-            .any(|query| tags.iter().any(|tag| tag.contains(query)))
-    }
+/// Whether there are no `queries`, or one of them is part of one of `fields`, ignoring case. The
+/// queries are lowercase already.
+fn matches_any<'a>(queries: &[String], fields: impl IntoIterator<Item = &'a str>) -> bool {
+    queries.is_empty()
+        || fields.into_iter().any(|field| {
+            let field = field.to_lowercase();
+            queries.iter().any(|query| field.contains(query.as_str()))
+        })
 }
 
 impl<'a> FromIterator<&'a Filter> for Filters {

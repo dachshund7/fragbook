@@ -171,17 +171,17 @@ impl DemoMetadataCache {
 
     /// Renames the demo at `path` to `new_path`, together with its JSON file. Fails without
     /// changing anything if either would replace another file.
-    pub async fn rename(&mut self, path: &str, new_path: &str) -> Result<()> {
+    pub fn rename(&mut self, path: &str, new_path: &str) -> Result<()> {
         let json_path = Path::new(path).with_extension("json");
         let new_json_path = Path::new(new_path).with_extension("json");
 
-        ensure_free(Path::new(path), Path::new(new_path)).await?;
-        ensure_free(&json_path, &new_json_path).await?;
+        ensure_free(Path::new(path), Path::new(new_path))?;
+        ensure_free(&json_path, &new_json_path)?;
 
-        tokio::fs::rename(path, new_path).await?;
+        fs::rename(path, new_path)?;
 
         // Only logged: the demo has been renamed, which an error would tell the frontend it hadn't
-        match tokio::fs::rename(&json_path, &new_json_path).await {
+        match fs::rename(&json_path, &new_json_path) {
             Err(error) if error.kind() != ErrorKind::NotFound => log::error!(
                 "Could not rename {} to {}: {error}",
                 json_path.display(),
@@ -215,17 +215,14 @@ impl DemoMetadataCache {
 /// Both paths can name the same file: when the name stays the same, or only its case changes on a
 /// case-insensitive file system. Renaming it replaces nothing. A file that appears at `to` after
 /// this check is still replaced, but only another program could create one in that moment.
-async fn ensure_free(from: &Path, to: &Path) -> Result<()> {
-    let target = match tokio::fs::canonicalize(to).await {
+fn ensure_free(from: &Path, to: &Path) -> Result<()> {
+    let target = match fs::canonicalize(to) {
         Ok(target) => target,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
 
-    if tokio::fs::canonicalize(from)
-        .await
-        .is_ok_and(|source| source == target)
-    {
+    if fs::canonicalize(from).is_ok_and(|source| source == target) {
         return Ok(());
     }
 
@@ -243,7 +240,6 @@ mod tests {
         time::{Duration, SystemTime},
     };
 
-    use tauri::async_runtime::block_on;
     use tempfile::TempDir;
 
     use super::DemoMetadataCache;
@@ -353,7 +349,7 @@ mod tests {
             .into_string()
             .unwrap();
 
-        block_on(cache.rename(&path, &new_path)).unwrap();
+        cache.rename(&path, &new_path).unwrap();
 
         assert!(!Path::new(&path).exists());
         assert_eq!(read_events_and_tags(&json_path(&new_path)).1, ["good"]);
@@ -367,7 +363,7 @@ mod tests {
         let path = demo(&dir, "a.dem");
         cache.set_tags(&path, vec!["good".into()]).unwrap();
 
-        block_on(cache.rename(&path, &path)).unwrap();
+        cache.rename(&path, &path).unwrap();
 
         assert!(Path::new(&path).exists());
         assert_eq!(read_events_and_tags(&json_path(&path)).1, ["good"]);
@@ -381,12 +377,12 @@ mod tests {
         let path = demo(&dir, "a.dem");
 
         let other_demo = demo(&dir, "other.dem");
-        let result = block_on(cache.rename(&path, &other_demo));
+        let result = cache.rename(&path, &other_demo);
         assert!(matches!(result, Err(Error::AlreadyExists(name)) if name == "other.dem"));
 
         let leftover_demo = dir.path().join("leftover.dem");
         fs::write(leftover_demo.with_extension("json"), "{}").unwrap();
-        let result = block_on(cache.rename(&path, &leftover_demo.to_string_lossy()));
+        let result = cache.rename(&path, &leftover_demo.to_string_lossy());
         assert!(matches!(result, Err(Error::AlreadyExists(name)) if name == "leftover.json"));
 
         // Nothing moved

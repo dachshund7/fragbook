@@ -140,7 +140,7 @@ fn main() {
                 },
             )?);
             app.manage(game_summaries);
-            app.manage(Mutex::new(DemoMetadataCache::new()));
+            app.manage(Arc::new(Mutex::new(DemoMetadataCache::new())));
 
             Ok(())
         })

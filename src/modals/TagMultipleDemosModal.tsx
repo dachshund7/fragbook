@@ -12,6 +12,7 @@ import {
   type TagsState,
 } from "@/components/TagSelector";
 import type { Demo } from "@/demo";
+import { type DemoFailure, DemoFailures, runForEach } from "./DemoFailures";
 
 export async function openTagMultipleDemosModal(
   demos: Demo[],
@@ -35,10 +36,6 @@ export const TagMultipleDemosModal = ({
   id,
   innerProps: { demos, onConfirm },
 }: ContextModalProps<TagMultipleDemosModalProps>) => {
-  if (demos.length === 0) {
-    return;
-  }
-
   const [knownTags, setKnownTags] = useState<Set<string>>(new Set());
 
   useEffect(() => {
@@ -97,7 +94,10 @@ export const TagMultipleDemosModal = ({
     [tagSelectorStateDiff, initialTagState]
   );
 
-  const handleTag = () => {
+  const [saving, setSaving] = useState(false);
+  const [failures, setFailures] = useState<DemoFailure[]>([]);
+
+  const handleTag = async () => {
     const applyDiff = (oldTags: string[]) => {
       const tagSet = new Set(oldTags);
 
@@ -112,18 +112,27 @@ export const TagMultipleDemosModal = ({
       return tagSet;
     };
 
-    const demosAndNewTags = demos.map(
-      (demo) => [demo, applyDiff(demo.tags)] as const
-    );
-
-    Promise.all(
-      demosAndNewTags.map(([demo, newTags]) =>
-        setDemoTags(demo.path, [...newTags]).catch(log.error)
-      )
-    ).finally(() => {
-      context.closeModal(id);
-      onConfirm();
+    // Only the demos whose tags change, so that the others' JSON files stay as they are
+    const changed = demos.filter((demo) => {
+      const newTags = applyDiff(demo.tags);
+      return (
+        newTags.size !== demo.tags.length ||
+        demo.tags.some((tag) => !newTags.has(tag))
+      );
     });
+
+    setSaving(true);
+    const failures = await runForEach(changed, (demo) =>
+      setDemoTags(demo.path, [...applyDiff(demo.tags)])
+    );
+    // Those that didn't fail have their new tags either way
+    onConfirm();
+
+    if (failures.length === 0) {
+      context.closeModal(id);
+    } else {
+      setFailures(failures);
+    }
   };
 
   const handleChange = (tag: string, newState: boolean) => {
@@ -132,6 +141,17 @@ export const TagMultipleDemosModal = ({
     });
   };
 
+  if (failures.length > 0) {
+    return (
+      <Stack gap="xs">
+        <DemoFailures action="tag" failures={failures} />
+        <Group justify="end">
+          <Button onClick={() => context.closeModal(id)}>Close</Button>
+        </Group>
+      </Stack>
+    );
+  }
+
   return (
     <Stack gap="xs">
       <TagSelector state={tagSelectorState} onChange={handleChange} />
@@ -139,7 +159,7 @@ export const TagMultipleDemosModal = ({
         <Button variant="default" onClick={() => context.closeModal(id)}>
           Cancel
         </Button>
-        <Button onClick={handleTag} type="submit">
+        <Button onClick={handleTag} type="submit" loading={saving}>
           Apply
         </Button>
       </Group>

@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 
-import { useInterval } from "@mantine/hooks";
+import { useDebouncedValue, useInterval } from "@mantine/hooks";
 
 import { sendRconCommand, setBackgroundAnalysisPaused } from "./api";
 import useStore from "./hooks/useStore";
@@ -39,6 +39,12 @@ const FAILURES_UNTIL_CLOSED = 3;
 export const RconProvider = ({ children }: { children: ReactNode }) => {
   const [rconState, setRconState] = useState<RconState>({ status: "unknown" });
   const [rconPassword, _setRconPassword] = useStore("rconPassword");
+  // Not each keystroke of a password typed in the settings, which would each be a failed login.
+  // Source bans an address after too many (`sv_rcon_maxfailures`).
+  const [pingPassword] = useDebouncedValue(rconPassword, 1000);
+  // Set while a ping waits for its answer, which can take as long as TF2 takes to load a map. A
+  // new ping would only pile up behind it, and could answer first.
+  const pinging = useRef(false);
 
   const [analysisPause, setAnalysisPause] = useState<AnalysisPause>(
     "waiting for first ping"
@@ -48,6 +54,11 @@ export const RconProvider = ({ children }: { children: ReactNode }) => {
   const failuresInARow = useRef(FAILURES_UNTIL_CLOSED);
 
   const updateRconState = useCallback(async () => {
+    if (pinging.current) {
+      return;
+    }
+    pinging.current = true;
+
     const connectionError = (reason: string) => {
       setRconState({ status: "connection error", reason });
 
@@ -58,7 +69,7 @@ export const RconProvider = ({ children }: { children: ReactNode }) => {
     };
 
     try {
-      const response = await sendRconCommand("echo ping", rconPassword);
+      const response = await sendRconCommand("echo ping", pingPassword);
 
       if (response === "ping \n") {
         setRconState({ status: "connected" });
@@ -69,8 +80,10 @@ export const RconProvider = ({ children }: { children: ReactNode }) => {
       }
     } catch (error) {
       connectionError(error as string);
+    } finally {
+      pinging.current = false;
     }
-  }, [rconPassword]);
+  }, [pingPassword]);
 
   // The pause as the backend last confirmed it, which is what's shown, so that a call that failed
   // doesn't claim a pause or a resume that never happened. The backend runs these calls in order

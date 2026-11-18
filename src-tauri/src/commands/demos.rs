@@ -20,22 +20,44 @@ macro_rules! log_command {
     ($($arg:tt)+) => (log::trace!(target: "IPC", $($arg)+))
 }
 
+/// The demo list's cache, as Tauri manages it
+type DemoCache = Arc<Mutex<DemoMetadataCache>>;
+
+/// Runs `f` on the demo list's cache, on the blocking pool
+///
+/// Listing a folder reads every demo the cache doesn't hold yet, and most other operations read or
+/// write files, which would hold up other commands on the async runtime. The lock is Tokio's, so
+/// a command that waits for it there doesn't block a thread either.
+async fn with_demo_cache<T: Send + 'static>(
+    demo_cache: &DemoCache,
+    f: impl FnOnce(&mut DemoMetadataCache) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let demo_cache = Arc::clone(demo_cache);
+
+    tauri::async_runtime::spawn_blocking(move || f(&mut demo_cache.blocking_lock())).await?
+}
+
 #[tauri::command]
 pub async fn get_demos_in_directory(
     dir_path: &str,
     sort_key: SortKey,
     reverse: bool,
     filters: Vec<Filter>,
-    demo_list_cache: State<'_, Mutex<DemoMetadataCache>>,
+    demo_cache: State<'_, DemoCache>,
     background_analysis: State<'_, BackgroundAnalysis>,
 ) -> Result<Vec<Arc<Demo>>> {
     log_command!("get_demos_in_directory {dir_path}");
 
-    let mut demos = read_demos_in_directory(dir_path, &mut *demo_list_cache.lock().await)?;
+    let path = dir_path.to_owned();
+    let demos = with_demo_cache(&demo_cache, move |demo_cache| {
+        read_demos_in_directory(&path, demo_cache)
+    })
+    .await?;
     // Every demo of the folder, not only those the filters let through
     background_analysis.enqueue(Path::new(dir_path), &demos);
-    sort_demos(demos.as_mut_slice(), sort_key, reverse);
-    let filtered_demos = filter_demos(&demos, &filters);
+
+    let mut filtered_demos = filter_demos(&demos, &filters);
+    sort_demos(&mut filtered_demos, sort_key, reverse);
 
     Ok(filtered_demos)
 }
@@ -44,32 +66,34 @@ pub async fn get_demos_in_directory(
 pub async fn set_demo_events(
     demo_path: &str,
     new_events: Vec<DemoEvent>,
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
+    demo_cache: State<'_, DemoCache>,
 ) -> Result<()> {
     log_command!("set_demo_events {demo_path} {new_events:?}");
 
-    let mut demo_cache = demo_cache.lock().await;
-
-    demo_cache.set_events(demo_path, new_events)
+    let path = demo_path.to_owned();
+    with_demo_cache(&demo_cache, move |demo_cache| {
+        demo_cache.set_events(&path, new_events)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn set_demo_tags(
     demo_path: &str,
     new_tags: Vec<String>,
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
+    demo_cache: State<'_, DemoCache>,
 ) -> Result<()> {
     log_command!("set_demo_tags {demo_path} {new_tags:?}");
 
-    let mut demo_cache = demo_cache.lock().await;
-
-    demo_cache.set_tags(demo_path, new_tags)
+    let path = demo_path.to_owned();
+    with_demo_cache(&demo_cache, move |demo_cache| {
+        demo_cache.set_tags(&path, new_tags)
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn get_known_events(
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-) -> Result<Vec<String>> {
+pub async fn get_known_events(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
     log_command!("get_known_events");
 
     let demo_cache = demo_cache.lock().await;
@@ -78,9 +102,7 @@ pub async fn get_known_events(
 }
 
 #[tauri::command]
-pub async fn get_known_demo_names(
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-) -> Result<Vec<String>> {
+pub async fn get_known_demo_names(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
     log_command!("get_known_demo_names");
 
     let demo_cache = demo_cache.lock().await;
@@ -89,9 +111,7 @@ pub async fn get_known_demo_names(
 }
 
 #[tauri::command]
-pub async fn get_known_tags(
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-) -> Result<Vec<String>> {
+pub async fn get_known_tags(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
     log_command!("get_known_tags");
 
     let demo_cache = demo_cache.lock().await;
@@ -100,9 +120,7 @@ pub async fn get_known_tags(
 }
 
 #[tauri::command]
-pub async fn get_known_maps(
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-) -> Result<Vec<String>> {
+pub async fn get_known_maps(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
     log_command!("get_known_maps");
 
     let demo_cache = demo_cache.lock().await;
@@ -111,9 +129,7 @@ pub async fn get_known_maps(
 }
 
 #[tauri::command]
-pub async fn get_known_players(
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-) -> Result<Vec<String>> {
+pub async fn get_known_players(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
     log_command!("get_known_players");
 
     let demo_cache = demo_cache.lock().await;
@@ -125,13 +141,17 @@ pub async fn get_known_players(
 pub async fn delete_demo(
     demo_path: &str,
     trash: bool,
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
+    demo_cache: State<'_, DemoCache>,
     game_summaries: State<'_, Arc<GameSummaries>>,
     background_analysis: State<'_, BackgroundAnalysis>,
 ) -> Result<()> {
     log_command!("delete_demo {demo_path}");
 
-    demo_cache.lock().await.delete(demo_path, trash)?;
+    let path = demo_path.to_owned();
+    with_demo_cache(&demo_cache, move |demo_cache| {
+        demo_cache.delete(&path, trash)
+    })
+    .await?;
     demo_moved(demo_path, None, &game_summaries, &background_analysis).await;
 
     Ok(())
@@ -141,13 +161,17 @@ pub async fn delete_demo(
 pub async fn rename_demo(
     demo_path: &str,
     new_path: &str,
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
+    demo_cache: State<'_, DemoCache>,
     game_summaries: State<'_, Arc<GameSummaries>>,
     background_analysis: State<'_, BackgroundAnalysis>,
 ) -> Result<()> {
     log_command!("rename_demo {demo_path} {new_path}");
 
-    demo_cache.lock().await.rename(demo_path, new_path).await?;
+    let (path, renamed_path) = (demo_path.to_owned(), new_path.to_owned());
+    with_demo_cache(&demo_cache, move |demo_cache| {
+        demo_cache.rename(&path, &renamed_path)
+    })
+    .await?;
     demo_moved(
         demo_path,
         Some(new_path),
@@ -196,15 +220,11 @@ async fn demo_moved(
 }
 
 #[tauri::command]
-pub async fn get_demo(
-    demo_path: &str,
-    demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-) -> Result<Arc<Demo>> {
+pub async fn get_demo(demo_path: &str, demo_cache: State<'_, DemoCache>) -> Result<Arc<Demo>> {
     log_command!("get_demo {demo_path}");
 
-    let mut demo_cache = demo_cache.lock().await;
-
-    demo_cache.get_demo(demo_path)
+    let path = demo_path.to_owned();
+    with_demo_cache(&demo_cache, move |demo_cache| demo_cache.get_demo(&path)).await
 }
 
 #[tauri::command]
@@ -261,4 +281,27 @@ pub async fn get_background_analysis_status(
     log_command!("get_background_analysis_status");
 
     Ok(background_analysis.progress())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tauri::async_runtime::{Mutex, block_on};
+
+    use super::with_demo_cache;
+    use crate::demo_cache::DemoMetadataCache;
+
+    /// The lock is taken on the blocking pool, where Tokio allows `blocking_lock`: in async code,
+    /// it would panic
+    #[test]
+    fn test_with_demo_cache() {
+        let demo_cache = Arc::new(Mutex::new(DemoMetadataCache::new()));
+
+        let tags = block_on(with_demo_cache(&demo_cache, |demo_cache| {
+            Ok(demo_cache.get_known_tags())
+        }));
+
+        assert_eq!(tags.unwrap(), Vec::<String>::new());
+    }
 }

@@ -1,4 +1,6 @@
-import { Button, Group, Stack } from "@mantine/core";
+import { useState } from "react";
+
+import { Button, Group, Stack, Text } from "@mantine/core";
 import { type ContextModalProps, modals } from "@mantine/modals";
 
 import { deleteDemo } from "@/api";
@@ -25,12 +27,21 @@ export const DeleteDemoModal = ({
   innerProps: { demo, onConfirm },
 }: ContextModalProps<DeleteDemoModalProps>) => {
   const [skipTrash, _] = useStore("skipTrash");
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleDelete = async () => {
-    await deleteDemo(demo.path, !skipTrash);
+    setDeleting(true);
+    try {
+      await deleteDemo(demo.path, !skipTrash);
+    } catch (error) {
+      // `invoke` rejects with the backend's error message
+      setError(String(error));
+      setDeleting(false);
+      return;
+    }
 
     context.closeModal(id);
-
     onConfirm();
   };
 
@@ -39,11 +50,16 @@ export const DeleteDemoModal = ({
       <div>
         You are about to delete the demo &quot;{demo.name}&quot;. Are you sure?
       </div>
+      {error !== null && (
+        <Text c="red" size="sm">
+          Could not delete the demo: {error}
+        </Text>
+      )}
       <Group gap="xs" justify="end">
         <Button variant="default" onClick={() => context.closeModal(id)}>
           Cancel
         </Button>
-        <Button onClick={handleDelete} color="red">
+        <Button onClick={handleDelete} color="red" loading={deleting}>
           {skipTrash ? "Delete permanently" : "Move to trash"}
         </Button>
       </Group>

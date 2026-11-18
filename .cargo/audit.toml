@@ -1,0 +1,29 @@
+# Configuration for `cargo audit`.
+#
+# Advisories ignored below were reviewed and can't be fixed from this repository: no fixed release
+# is available to the crate that depends on them. Each entry says how the crate gets in and when to
+# drop the entry. Ignores are per advisory, so new advisories for the same crates are still reported.
+
+[advisories]
+ignore = [
+    # chrono is unmaintained. It comes from Tauri (tauri-utils -> serde_with) and has no known
+    # vulnerabilities. Remove once Tauri no longer depends on it.
+    "RUSTSEC-2026-0543",
+
+    # proc-macro-error is unmaintained. It is a compile-time helper for procedural macros, with no
+    # runtime code, used by Tauri's GTK3 bindings (gtk3-macros) and by rcon (err-derive).
+    # Remove once both have moved off it, or rcon is replaced.
+    "RUSTSEC-2024-0370",
+
+    # zbus_names, zvariant and zvariant_derive are unmaintained because they were merged into
+    # zbus 6. They come from tauri-plugin-opener on Linux, which still uses zbus 5.
+    # Remove once tauri-plugin-opener moves to zbus 6.
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0372",
+
+    # glib's VariantStrIter iterators are unsound. It is part of the GTK3 bindings Tauri uses on
+    # Linux, whose last release is 0.18; the fix is in glib 0.20. DemoMan doesn't use glib itself.
+    # Remove once Tauri moves to bindings based on glib 0.20 or later.
+    "RUSTSEC-2024-0429",
+]

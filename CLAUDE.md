@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 DemoMan is a desktop manager for Team Fortress 2 demo (`.dem`) files, built with Tauri 2: a Rust backend in `src-tauri/` and a React 19 + TypeScript + Mantine frontend in `src/`, bundled by Vite.
 
-The Cargo workspace root is the repo root (its only member is `src-tauri`), so `cargo` commands run from the top level and build output goes to `./target`.
+The Cargo workspace root is the repo root (its only member is `src-tauri`), so `cargo` commands run from the top level and build output goes to `./target`. The crate uses Rust 2024 with `rust-version` set to the current stable release, and modules are `foo.rs` beside a `foo/` directory, never `foo/mod.rs` (enforced by `clippy::mod_module_files`).
 
 ## Commands
 
@@ -21,7 +21,7 @@ npm run format         # biome format --write + cargo fmt
 - Release bundles land in `target/release/bundle/`. On Linux the AppImage is `target/release/bundle/appimage/demoman_<version>_amd64.AppImage`.
 - Narrower checks: `npm run check:ts`, `npm run check:rs`, `npm run typecheck`.
 - `npm run format` does not fix import order. Import grouping (defined in `biome.jsonc`) is a Biome assist that `biome check` enforces; fix it with `npx biome check --write`.
-- CI (`.github/workflows/check-pr.yml`) is stricter than `npm run check`: it runs `cargo clippy --all-features --tests -- -D warnings` and `npx biome ci`. `clippy::pedantic` is enabled workspace-wide in the root `Cargo.toml`, so pedantic lints fail CI. Existing code silences justified cases with `#[expect(clippy::...)]`.
+- CI (`.github/workflows/check-pr.yml`) is stricter than `npm run check`: it runs `cargo clippy --all-features --tests -- -D warnings` and `npx biome ci`. `clippy::pedantic` and a few `restriction` lints are enabled workspace-wide in the root `Cargo.toml`, so they fail CI. Silence a justified case with `#[expect(lint, reason = "...")]`: `#[allow]` and attributes without a reason are rejected, and CI also fails on an `expect` whose lint no longer fires. `unsafe` blocks need a `// SAFETY:` comment.
 - Plain `cargo build`/`test`/`clippy` use the default `custom-protocol` feature, under which `tauri::generate_context!()` embeds `dist/` and panics at compile time if it is missing. On a fresh checkout run `npm run build` first.
 - `[profile.dev]` sets `opt-level = 3`, so dev and test builds are optimized: slow to compile, but parsing a full demo stays fast.
 

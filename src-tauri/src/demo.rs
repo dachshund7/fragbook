@@ -1,7 +1,7 @@
 use std::{
     cmp::Ordering,
     ffi::OsStr,
-    fs::{self, read_dir, File},
+    fs::{self, File, read_dir},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -204,10 +204,10 @@ pub fn read_demo_names_in_directory(dir_path: &str) -> Result<Vec<String>> {
         .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_file()))
     {
         let path = dir_entry.path();
-        if path.extension() == Some(OsStr::new("dem")) {
-            if let Some(stem) = path.file_stem().and_then(OsStr::to_str) {
-                demos.push(stem.into());
-            }
+        if path.extension() == Some(OsStr::new("dem"))
+            && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+        {
+            demos.push(stem.into());
         }
     }
 

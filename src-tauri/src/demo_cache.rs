@@ -3,12 +3,11 @@ use std::{
     ffi::OsStr,
     fs::remove_file,
     path::Path,
-    string::String,
     sync::Arc,
 };
 
 use crate::{
-    demo::{error::Result, read_demo, write_events_and_tags, Demo, DemoEvent, Error},
+    demo::{Demo, DemoEvent, Error, error::Result, read_demo, write_events_and_tags},
     std_ext::OrTryInsertWith,
 };
 
@@ -24,7 +23,10 @@ impl DemoMetadataCache {
     }
 
     pub fn get_demo_mut(&mut self, path: &str) -> Result<&mut Demo> {
-        #[expect(unstable_name_collisions)]
+        #[expect(
+            unstable_name_collisions,
+            reason = "std's `Entry::or_try_insert_with` is unstable; remove `OrTryInsertWith` once it isn't"
+        )]
         self.cache
             .entry(path.into())
             .or_try_insert_with(|| read_demo(path).map(Arc::new))
@@ -32,7 +34,10 @@ impl DemoMetadataCache {
     }
 
     pub fn get_demo(&mut self, path: &str) -> Result<Arc<Demo>> {
-        #[expect(unstable_name_collisions)]
+        #[expect(
+            unstable_name_collisions,
+            reason = "std's `Entry::or_try_insert_with` is unstable; remove `OrTryInsertWith` once it isn't"
+        )]
         self.cache
             .entry(path.into())
             .or_try_insert_with(|| read_demo(path).map(Arc::new))

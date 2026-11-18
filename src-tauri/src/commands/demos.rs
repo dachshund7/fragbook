@@ -1,11 +1,11 @@
-use std::{path::Path, sync::Arc, vec::Vec};
+use std::{path::Path, sync::Arc};
 
-use tauri::{async_runtime::Mutex, State};
+use tauri::{State, async_runtime::Mutex};
 
 use crate::{
     demo::{
-        analyser::GameSummary, error::Result, filter_demos, read_demo_details,
-        read_demos_in_directory, sort_demos, Demo, DemoEvent, Filter, SortKey,
+        Demo, DemoEvent, Filter, SortKey, analyser::GameSummary, error::Result, filter_demos,
+        read_demo_details, read_demos_in_directory, sort_demos,
     },
     demo_cache::DemoMetadataCache,
     parsed_demo_cache::ParsedDemoCache,

@@ -57,12 +57,11 @@ impl Cache for DiskCache {
     ) -> Result<(), Self::Error> {
         let path = self.path_of_key(key);
 
-        if let Some(parent) = path.parent() {
-            if let Err(error) = tokio::fs::create_dir_all(parent).await {
-                if error.kind() != ErrorKind::AlreadyExists {
-                    return Err(error.into());
-                }
-            }
+        if let Some(parent) = path.parent()
+            && let Err(error) = tokio::fs::create_dir_all(parent).await
+            && error.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
         }
 
         tokio::fs::write(path, bytes).await?;

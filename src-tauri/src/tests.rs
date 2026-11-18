@@ -1,8 +1,8 @@
-use crate::demo::{read_demo, Demo};
+use crate::demo::{Demo, read_demo};
 
 #[test]
 fn test_demo_loading() {
-    use crate::demo::{read_demo_names_in_directory, DemoEvent, DemoEventType};
+    use crate::demo::{DemoEvent, DemoEventType, read_demo_names_in_directory};
     use std::path::Path;
 
     let demo_dir_path = Path::new("src/tests/data/demos");

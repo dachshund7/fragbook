@@ -189,7 +189,10 @@ impl Counts {
     /// Count a released Vaccinator chunk
     pub fn count_vaccinator_chunk(&mut self) {
         self.vaccinator_chunks_this_life += 1;
-        if self.vaccinator_chunks_this_life % VACCINATOR_CHUNKS_PER_UBERCHARGE == 0 {
+        if self
+            .vaccinator_chunks_this_life
+            .is_multiple_of(VACCINATOR_CHUNKS_PER_UBERCHARGE)
+        {
             self.count(EventStat::Ubercharges);
         }
     }

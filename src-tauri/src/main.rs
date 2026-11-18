@@ -3,14 +3,12 @@
     windows_subsystem = "windows"
 )]
 
-use std::env;
-
 use clap::Parser;
 use log::LevelFilter;
-use tauri::{async_runtime::Mutex, Manager};
+use tauri::{Manager, async_runtime::Mutex};
 use tauri_plugin_log::{
-    fern::colors::{Color, ColoredLevelConfig},
     Target, TargetKind,
+    fern::colors::{Color, ColoredLevelConfig},
 };
 
 use cli::Args;
@@ -66,8 +64,14 @@ fn main() {
     // To be removed once the upstream issue is resolved
     #[cfg(target_os = "linux")]
     {
-        env::set_var("__GL_THREADED_OPTIMIZATIONS", "0");
-        env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
+        use std::env;
+
+        // SAFETY: This runs first in `main`, before Tauri, its plugins or the async runtime have
+        // started any threads, so nothing can read the environment concurrently.
+        unsafe {
+            env::set_var("__GL_THREADED_OPTIMIZATIONS", "0");
+            env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
+        }
     }
 
     let args = Args::parse();

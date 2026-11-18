@@ -6,7 +6,6 @@ mod weapon_class;
 
 use std::{
     collections::{HashMap, VecDeque},
-    convert::TryFrom,
     ops::{Index, IndexMut},
 };
 
@@ -17,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use steamid_ng::SteamID;
 use tf_demo_parser::{
+    MessageType, ParserState, Stream,
     demo::{
         data::{DemoTick, ServerTick, UserInfo},
         gameevent_gen::{
@@ -28,28 +28,27 @@ use tf_demo_parser::{
         gamevent::GameEvent,
         header::Header,
         message::{
+            Message,
             gameevent::GameEventMessage,
             packetentities::{EntityId, PacketEntity, UpdateType},
             usermessage::{HudTextLocation, UserMessage},
-            Message,
         },
         packet::{
             datatable::{ClassId, ParseSendTable, ServerClass, ServerClassName},
             stringtable::StringTableEntry,
         },
         parser::{
-            analyser::{Class, Team, UserId},
             MessageHandler,
+            analyser::{Class, Team, UserId},
         },
         sendprop::{SendPropIdentifier, SendPropValue},
     },
-    MessageType, ParserState, Stream,
 };
 
 pub use custom_damage::CustomDamage;
 pub use damage_flag::DamageFlag;
 pub use player_condition::PlayerCondition;
-use scoreboard::{Counts, EventStat, ResourceStat, StatSources, StatTracker, SCORE_DATA_PROPS};
+use scoreboard::{Counts, EventStat, ResourceStat, SCORE_DATA_PROPS, StatSources, StatTracker};
 pub use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyser's output changes for the same demo,
@@ -71,7 +70,7 @@ const OBJECT_MODE_TELEPORTER_EXIT: i64 = 1;
 
 /// Entity handles carry the entity index in their low 11 bits (`MAX_EDICT_BITS`)
 fn entity_id_from_handle(handle: i64) -> EntityId {
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_sign_loss, reason = "the masked index is never negative")]
     EntityId::from((handle & 0x7FF) as u32)
 }
 
@@ -355,14 +354,14 @@ impl PlayerState {
         }
     }
 
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "debugging aid")]
     fn format_conditions(&self) -> Vec<PlayerCondition> {
         let mut conditions = Vec::new();
         for i in 0..128u32 {
-            if let Some(cond) = PlayerCondition::from_u32(i) {
-                if self.has_cond(cond) {
-                    conditions.push(cond);
-                }
+            if let Some(cond) = PlayerCondition::from_u32(i)
+                && self.has_cond(cond)
+            {
+                conditions.push(cond);
             }
         }
         conditions
@@ -522,8 +521,7 @@ impl Players {
 
     pub fn snapshot_by_entity_id(&self, entity_id: EntityId) -> HighlightPlayerSnapshot {
         self.get_by_entity_id(entity_id)
-            .map(PlayerState::snapshot)
-            .unwrap_or_default()
+            .map_or_default(PlayerState::snapshot)
     }
 
     pub fn finish(
@@ -921,8 +919,7 @@ impl MessageHandler for GameDetailsAnalyser {
 
         let local_user_id = players
             .get_by_entity_id(local_entity_id)
-            .map(|player| player.user_id)
-            .unwrap_or_default();
+            .map_or_default(|player| player.user_id);
 
         // POV demos always contain these events. Only infer from entity props for SourceTV demos
         // without them; in POV demos, the props of entities outside the PVS are not sent.
@@ -1076,10 +1073,10 @@ impl GameDetailsAnalyser {
             CAPTURE => {
                 self.count_stat_by_entity_id(player_id, EventStat::Captures);
                 // Whoever took the flag from its base gets a capture as well
-                if let Some(first_carrier) = self.flag_first_carriers.remove(&event.team) {
-                    if first_carrier != player_id {
-                        self.count_stat_by_entity_id(first_carrier, EventStat::Captures);
-                    }
+                if let Some(first_carrier) = self.flag_first_carriers.remove(&event.team)
+                    && first_carrier != player_id
+                {
+                    self.count_stat_by_entity_id(first_carrier, EventStat::Captures);
                 }
             }
             DEFEND => self.count_stat_by_entity_id(player_id, EventStat::Defenses),
@@ -1261,10 +1258,10 @@ impl GameDetailsAnalyser {
 
         let mut updated_totals: HashMap<EntityId, [Option<i64>; 3]> = HashMap::new();
         for &(field, slot, value) in props {
-            if let ResourceProp::Stat(stat) = field {
-                if let Some(index) = TOTALS.iter().position(|total| *total == stat) {
-                    updated_totals.entry(slot).or_default()[index] = Some(value);
-                }
+            if let ResourceProp::Stat(stat) = field
+                && let Some(index) = TOTALS.iter().position(|total| *total == stat)
+            {
+                updated_totals.entry(slot).or_default()[index] = Some(value);
             }
         }
         // Most updates don't touch the totals (about 97%), and then nobody's can have dropped
@@ -1348,7 +1345,11 @@ impl GameDetailsAnalyser {
         };
 
         for prop in entity.props(parser_state) {
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "the condition props are 32-bit bit fields, widened to i64 by the parser"
+            )]
             match prop.identifier {
                 LIFE_STATE_PROP => {
                     let life_state = PlayerLifeState::try_from(&prop.value).unwrap_or_default();
@@ -1516,7 +1517,11 @@ impl GameDetailsAnalyser {
         let mut vaccinator_chunks = 0;
 
         for prop in props {
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "the charge is between 0 and 1, so its percentage fits in a u8"
+            )]
             match prop.identifier {
                 CHARGE_PROP | LOCAL_CHARGE_PROP => {
                     let charge = f32::try_from(&prop.value).unwrap_or_default();
@@ -1620,7 +1625,11 @@ impl GameDetailsAnalyser {
         const TEAM_SCORE_PROP: SendPropIdentifier = SendPropIdentifier::new("DT_Team", "m_iScore");
 
         for prop in entity.props(parser_state) {
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "team numbers and scores are small and non-negative"
+            )]
             match prop.identifier {
                 TEAM_NUM_PROP => {
                     let team_num = i64::try_from(&prop.value).unwrap_or_default() as u8;
@@ -1685,9 +1694,7 @@ impl GameDetailsAnalyser {
             warn!("Index out of bounds in parse_user_info");
             return;
         };
-        if let Ok(Some(user_info)) =
-            tf_demo_parser::demo::data::UserInfo::parse_from_string_table(index, text, data)
-        {
+        if let Ok(Some(user_info)) = UserInfo::parse_from_string_table(index, text, data) {
             self.players.insert_or_update_player(user_info);
         }
     }
@@ -1751,7 +1758,10 @@ impl GameDetailsAnalyser {
     }
 
     // TODO: refactor to remove the following line
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds the kill feed entry, with a kill icon for every kind of custom kill"
+    )]
     fn handle_player_death_event(&mut self, event: &PlayerDeathEvent) {
         let killer_id = UserId::from(event.attacker);
         let maybe_assister_id = if event.assister == u16::MAX {
@@ -1884,7 +1894,7 @@ impl GameDetailsAnalyser {
             airshot,
         });
 
-        if event.kill_streak_total > 0 && event.kill_streak_total % 5 == 0 {
+        if event.kill_streak_total > 0 && event.kill_streak_total.is_multiple_of(5) {
             self.add_highlight(Highlight::KillStreak {
                 player: self.players.snapshot_or_fallback(killer_id),
                 streak: event.kill_streak_total,
@@ -1893,15 +1903,15 @@ impl GameDetailsAnalyser {
 
         // Note: kill_streak_assist is only incremented when a medic gets an assist while their
         // medigun is active (which isn't always when their heal target gets a kill!)
-        if event.kill_streak_assist > 0 && event.kill_streak_assist % 5 == 0 {
-            if let Some(assister_id) = maybe_assister_id {
-                if let Some(player) = self.players.snapshot(assister_id) {
-                    self.add_highlight(Highlight::KillStreak {
-                        player,
-                        streak: event.kill_streak_assist,
-                    });
-                }
-            }
+        if event.kill_streak_assist > 0
+            && event.kill_streak_assist.is_multiple_of(5)
+            && let Some(assister_id) = maybe_assister_id
+            && let Some(player) = self.players.snapshot(assister_id)
+        {
+            self.add_highlight(Highlight::KillStreak {
+                player,
+                streak: event.kill_streak_assist,
+            });
         }
 
         if event.kill_streak_victim >= 10 {
@@ -1929,10 +1939,10 @@ impl GameDetailsAnalyser {
 
         // The player resource still counts this kill and death; the scoreboard doesn't
         if self.match_state.stats_paused() {
-            if killer_id != victim_id {
-                if let Some(killer) = self.players.get_mut(killer_id) {
-                    killer.stats.count_uncounted(ResourceStat::Kills);
-                }
+            if killer_id != victim_id
+                && let Some(killer) = self.players.get_mut(killer_id)
+            {
+                killer.stats.count_uncounted(ResourceStat::Kills);
             }
             if let Some(victim) = self.players.get_mut(victim_id) {
                 victim.stats.count_uncounted(ResourceStat::Deaths);
@@ -1980,13 +1990,13 @@ impl GameDetailsAnalyser {
         let target_id = UserId::from(u16::from(event.target));
         let healer_id = UserId::from(u16::from(event.healer));
 
-        if let Some(target_player) = self.players.get(target_id) {
-            if target_player.has_cond(PlayerCondition::TF_COND_BLASTJUMPING) {
-                self.add_highlight(Highlight::CrossbowAirshot {
-                    healer: self.players.snapshot_or_fallback(healer_id),
-                    target: self.players.snapshot_or_fallback(target_id),
-                });
-            }
+        if let Some(target_player) = self.players.get(target_id)
+            && target_player.has_cond(PlayerCondition::TF_COND_BLASTJUMPING)
+        {
+            self.add_highlight(Highlight::CrossbowAirshot {
+                healer: self.players.snapshot_or_fallback(healer_id),
+                target: self.players.snapshot_or_fallback(target_id),
+            });
         }
     }
 

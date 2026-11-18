@@ -1,7 +1,10 @@
 use num_derive::{FromPrimitive, ToPrimitive};
 
 #[derive(Debug, Clone, Copy, FromPrimitive, ToPrimitive, PartialEq)]
-#[allow(non_camel_case_types)]
+#[expect(
+    non_camel_case_types,
+    reason = "named after the constants in the TF2 source code"
+)]
 // Indexed by the "custom" field of the player_hurt event
 pub enum CustomDamage {
     TF_DMG_CUSTOM_NONE,

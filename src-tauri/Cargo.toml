@@ -6,8 +6,8 @@ authors = ["DemoMan contributors"]
 license = "GPL-3.0-only"
 repository = "https://github.com/DemomanApp/DemoMan"
 default-run = "demoman"
-edition = "2021"
-rust-version = "1.76"
+edition = "2024"
+rust-version = "1.100"
 
 [lints]
 workspace = true
@@ -35,7 +35,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
 tf-demo-parser = "0.6"
-thiserror = "1.0"
+thiserror = "2.0"
 tokio = { version = "1.43", features = ["rt", "macros"] }
 trash = "5.0"
 wyhash = "0.5.0"

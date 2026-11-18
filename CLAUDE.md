@@ -1,0 +1,116 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+DemoMan is a desktop manager for Team Fortress 2 demo (`.dem`) files, built with Tauri 2: a Rust backend in `src-tauri/` and a React 19 + TypeScript + Mantine frontend in `src/`, bundled by Vite.
+
+The Cargo workspace root is the repo root (its only member is `src-tauri`), so `cargo` commands run from the top level and build output goes to `./target`.
+
+## Commands
+
+```sh
+npm install            # frontend dependencies (CI uses `npm clean-install`)
+npm run tauri dev      # run the app: Vite on port 5173 (strict) plus the Rust backend
+npm run tauri build    # packaged release build
+npm run check          # run before committing: tsc + biome check + clippy + cargo fmt --check
+npm run format         # biome format --write + cargo fmt
+```
+
+- Release bundles land in `target/release/bundle/`. On Linux the AppImage is `target/release/bundle/appimage/demoman_<version>_amd64.AppImage`.
+- Narrower checks: `npm run check:ts`, `npm run check:rs`, `npm run typecheck`.
+- `npm run format` does not fix import order. Import grouping (defined in `biome.jsonc`) is a Biome assist that `biome check` enforces; fix it with `npx biome check --write`.
+- CI (`.github/workflows/check-pr.yml`) is stricter than `npm run check`: it runs `cargo clippy --all-features --tests -- -D warnings` and `npx biome ci`. `clippy::pedantic` is enabled workspace-wide in the root `Cargo.toml`, so pedantic lints fail CI. Existing code silences justified cases with `#[expect(clippy::...)]`.
+- Plain `cargo build`/`test`/`clippy` use the default `custom-protocol` feature, under which `tauri::generate_context!()` embeds `dist/` and panics at compile time if it is missing. On a fresh checkout run `npm run build` first.
+- `[profile.dev]` sets `opt-level = 3`, so dev and test builds are optimized: slow to compile, but parsing a full demo stays fast.
+
+### Tests
+
+Only the Rust backend has tests; the frontend has none.
+
+```sh
+cargo test                              # all tests
+cargo test test_json_read_and_write     # a single test by name
+cargo test test_parser -- --nocapture   # dump the analyser's full output for the fixture demo
+DEMO_PATH=/path/to/x.dem cargo test test_parser -- --nocapture   # ... for any demo
+```
+
+Fixtures live in `src-tauri/src/tests/data/demos/`, and test paths are relative to `src-tauri/`. `test_demo.dem` is a real 56 MB POV demo; the other `.dem` entries are deliberately invalid (empty file, random bytes, a directory). `test_local_player_scoreboard` pins the recording player's scoreboard to the values the server kept for them.
+
+### Runtime files (Linux)
+
+- Logs: stdout and `~/.local/share/com.demomanapp.demoman/logs/logs.log`. Debug builds log at trace level, including each demo command invocation under the `IPC` target. The frontend logs through `@tauri-apps/plugin-log` rather than `console`.
+- Parsed-demo cache: `~/.cache/com.demomanapp.demoman/parsed/`.
+
+## Architecture
+
+### Frontend ↔ backend IPC
+
+All backend functionality is exposed as Tauri commands. Nothing is generated, so one command spans three hand-maintained places:
+
+1. a `#[tauri::command]` function in `src-tauri/src/commands/*.rs`
+2. the `tauri::generate_handler![...]` list in `src-tauri/src/main.rs`
+3. a typed wrapper in `src/api.ts` — the only file that calls `invoke`
+
+Rust types that cross the boundary are mirrored by hand in `src/demo.ts`. The serialization conventions differ per type and nothing checks them:
+
+- Command arguments are camelCase in JS (`demoPath`) and snake_case in Rust (`demo_path`).
+- `Demo` has `#[serde(rename_all = "camelCase")]`. `GameSummary` and everything inside it keep Rust's snake_case field names.
+- `SortKey` and `Filter` variants are snake_case. Enums are externally tagged: `{ map_name: "x" }`, `{ not: {...} }`, `{ Kill: {...} }`. The frontend unwraps highlights with `destructureHighlight()`.
+- `demo::error::Error` serializes as its display string, so a rejected `invoke` carries a plain string.
+
+### Two tiers of demo data
+
+- **`Demo`** (list view): header fields plus events and tags. `read_demo` reads only the fixed-size demo header and the sidecar JSON, so it is cheap. `DemoMetadataCache` (`demo_cache.rs`) holds these in memory by path for the life of the process, behind a `tauri::async_runtime::Mutex` in Tauri managed state. Tag, event, rename and delete operations all go through this cache to keep it in sync with disk. It never re-reads a file it already holds, so edits made outside the app are not seen until restart. The `get_known_*` autocomplete commands are computed from whatever the cache currently holds.
+- **`GameSummary`** (details view): players, scoreboards and highlights from a full parse by `GameDetailsAnalyser` (`demo/analyser/mod.rs`), a `tf_demo_parser::MessageHandler`. `ParsedDemoCache` stores the result on disk as bincode, at `parsed/<hash of parent dir>/<name>.bin` in the app cache dir. An entry is used only if its header (demo path, app version, mtime, file size) still matches.
+
+Consequences of the bincode cache:
+
+- bincode is not self-describing, so types reachable from `GameSummary` cannot use serde attributes that depend on self-description (`#[serde(tag = ...)]`, `untagged`, `flatten`, `skip_serializing_if`). This is why `Highlight` is externally tagged. `test_bincode` round-trips a real `GameSummary` to catch violations.
+- The cache header's version is the app version plus `analyser::ANALYSER_VERSION`. Bump that constant whenever the analyser's output changes for the same demo, so stale results are discarded. A cache entry that fails to decode is logged and re-parsed, but a shape change that still decodes yields garbage. When changing `GameSummary` during development, delete the `parsed/` directory.
+
+### Scoreboard reconstruction
+
+A demo holds only what the server sent the recording client, so `demo/analyser/scoreboard.rs` merges three sources per player (its module docs list which stat comes from where):
+
+- **`CTFPlayerResource` arrays**, sent to every client including SourceTV and refreshed about once a second. Kills, deaths and points are match totals; damage, healing, bonus points and the support components are per-round and are summed across resets.
+- **Game events** for assists, captures, defenses, buildings, dominations, revenges, headshots, backstabs, ubers and teleports. Some servers (Uncletopia) don't send `player_chargedeployed`/`player_teleported` to SourceTV; then ubers and teleports are inferred from medigun and teleporter props.
+- **`m_ScoreData`** on `CTFPlayer`: the server's exact totals, but absent from SourceTV demos and, in POV demos, refreshed for other players only when they enter the recorder's PVS. It only corrects event counts for what events missed (time before recording, payload escort points).
+- **Points** (`m_iTotalScore`) are a fixed formula of the other stats (`CTFGameRules::CalcPlayerScore`). On payload maps, the points the other stats don't explain are payload escort captures, which no client is told about. This only works for players whose whole match is in the demo, which only the resource's first full update can tell: later updates omit values equal to the baseline (0).
+
+The game's counting rules matter: on Valve matchmaking servers (`m_nMatchGroupType` 2–8) nothing outside a running round counts, a restart (e.g. after waiting for players) resets everyone to 0, and a reconnect resets one player on the server. Snapshots of `m_ScoreData` are compared with events about a second late, because the server value can arrive before the event that changed it.
+
+Players are keyed by user ID. Entity slots are reused by late joiners, so slot lookups must go through `Players::by_entity_id` (the current occupant), never a search over all players. The TF2 server code that defines these stats (`CTFGameStats`, `CTFGameRules::CalcPlayerScore`) is in Valve's `source-sdk-2013` repository under `src/game/{server,shared}/tf/`.
+
+STV detection: `ServerInfo.stv` during a parse; `is_stv_header` (client name `SourceTV Demo`) for the header-only list view.
+
+### Sidecar JSON
+
+Events (bookmarks, killstreaks) and tags live in `<name>.json` next to `<name>.dem`. `write_events_and_tags` reproduces the formatting TF2 uses for this file (tab indentation; `test_json_read_and_write` asserts a byte-identical round trip) and deletes the file when both lists are empty. Rename and delete must move or remove the `.json` together with the `.dem`.
+
+### Search filters
+
+Sorting and filtering run in Rust (`demo/mod.rs`): filters of the same kind are OR-ed, different kinds are AND-ed, and `Not` excludes. The query language (`type:`, `event:`, `name:`, `map:`, `player:`, `tag:`, `has:`, a `!` prefix to negate, quotes and backslash escapes, everything else free text) is tokenized in `src/routes/demos/demoDir/KeyValueQueryLanguage.tsx`.
+
+Adding a filter key touches `filterKeys` in that file, `tokenToDemoFilter` and `filterPatterns` in `demoDir/index.tsx`, `DemoFilter` in `src/demo.ts`, and `Filter`/`Filters` in `demo/mod.rs`.
+
+### RCON
+
+"Play demo" sends `playdemo` to a running TF2 over RCON. `send_rcon_command` opens a new connection to `localhost:27969` on every call. `RconContext` polls `echo ping` every 5 seconds to drive the connection indicator. The raw RCON console route (`/rcon-console`) is linked only in dev builds.
+
+### Frontend conventions
+
+- **Routing** (`src/routes/router.tsx`): a react-router data router. Filesystem paths in route params are base64-encoded: `btoa(path)` when linking, `decodeParam`/`atob` when reading. The index loader redirects to `/demos`, or straight to the details view when the app was launched with a `.dem` file argument.
+- **View state lives in history**: state that must survive back/forward navigation (search query, sort, active tab, scroll position) is kept in `location.state` through `useLocationState` (re-renders) or `useLocationRef` (does not), not `useState`. The dev-only "Enable location overlay" setting displays it for debugging.
+- **Header**: each route renders its own header content into the shell with `<HeaderPortal center={...} right={...} />` from `src/AppShell.tsx`.
+- **Settings**: `useStore(key)` over `localStorage`, typed by `StoreSchema` in `src/store.ts`. A new setting needs an entry in the schema, in `storeDefaults` and in `storeValidators`. The backend cannot read settings, so values such as the RCON password are passed as command arguments.
+- **Modals**: Mantine context modals registered in `src/modals/index.tsx`. Each modal file exports an `openXModal()` helper for callers.
+- **Refreshing after mutations**: the demo list refetches when its `revision` counter is bumped through `onDemosChanged`; the details route calls `revalidator.revalidate()`.
+- **Styling**: CSS modules beside their components (class names are exposed camelCase-only), processed by `postcss-preset-mantine`. `@/` aliases `src/`.
+- **Assets**: map thumbnails resolve by filename from `src/assets/map_thumbnails/`, dropping trailing `_suffix` segments until one matches (`cp_process_f5` → `cp_process.png`), so adding a thumbnail means adding a PNG. Kill icons are sprite sheets indexed by the coordinate table in `src/components/KillIconData.tsx`.
+- `src/globalExtensions.ts` adds `Array.prototype.intersperse`, `Array.prototype.indexOfMax` and `String.prototype.splitAt` globally.
+
+## Releases
+
+The app version is `version` in `src-tauri/Cargo.toml`; the one in `package.json` is unused. Pushing to the `release` branch runs `.github/workflows/release.yml`, which builds Linux and Windows bundles and creates a draft GitHub release tagged with that version. Release notes are grouped by PR label (`changelog:highlight`, `changelog:feature`, `changelog:fix`, `changelog:hidden`).

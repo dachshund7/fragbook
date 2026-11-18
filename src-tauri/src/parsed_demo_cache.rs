@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use wyhash::WyHash;
 
 use crate::{
-    demo::analyser::GameSummary,
+    demo::analyser::{self, GameSummary},
     disk_cache::{DiskCache, Error},
     traits::Cache,
 };
@@ -66,7 +66,12 @@ impl ParsedDemoCache {
 
         let header = Header {
             path: demo_path.to_owned(),
-            version: String::from(env!("CARGO_PKG_VERSION")),
+            // Entries written by another app or analyser version are discarded
+            version: format!(
+                "{}+analyser{}",
+                env!("CARGO_PKG_VERSION"),
+                analyser::ANALYSER_VERSION
+            ),
             modified_time: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             file_size: metadata.len(),
         };

@@ -1,14 +1,13 @@
 mod custom_damage;
 mod damage_flag;
 mod player_condition;
+mod scoreboard;
 mod weapon_class;
 
 use std::{
-    cmp::Ordering,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     convert::TryFrom,
     ops::{Index, IndexMut},
-    str::FromStr,
 };
 
 use log::{trace, warn};
@@ -21,20 +20,21 @@ use tf_demo_parser::{
     demo::{
         data::{DemoTick, ServerTick, UserInfo},
         gameevent_gen::{
-            CrossbowHealEvent, PlayerConnectClientEvent, PlayerDeathEvent, PlayerDisconnectEvent,
-            PlayerHurtEvent, PlayerSpawnEvent, PlayerTeamEvent, TeamPlayPointCapturedEvent,
+            CrossbowHealEvent, ObjectDestroyedEvent, PlayerChargeDeployedEvent,
+            PlayerConnectClientEvent, PlayerDeathEvent, PlayerDisconnectEvent, PlayerHurtEvent,
+            PlayerSpawnEvent, PlayerTeamEvent, TeamPlayFlagEventEvent, TeamPlayPointCapturedEvent,
             TeamPlayRoundStalemateEvent, TeamPlayRoundStartEvent, TeamPlayRoundWinEvent,
         },
         gamevent::GameEvent,
         header::Header,
         message::{
             gameevent::GameEventMessage,
-            packetentities::{EntityId, PacketEntity},
+            packetentities::{EntityId, PacketEntity, UpdateType},
             usermessage::{HudTextLocation, UserMessage},
             Message,
         },
         packet::{
-            datatable::{ParseSendTable, ServerClass, ServerClassName},
+            datatable::{ClassId, ParseSendTable, ServerClass, ServerClassName},
             stringtable::StringTableEntry,
         },
         parser::{
@@ -49,7 +49,41 @@ use tf_demo_parser::{
 pub use custom_damage::CustomDamage;
 pub use damage_flag::DamageFlag;
 pub use player_condition::PlayerCondition;
+use scoreboard::{Counts, EventStat, ResourceStat, StatSources, StatTracker, SCORE_DATA_PROPS};
 pub use weapon_class::WeaponClass;
+
+/// Version of the analysis. Bump it whenever the analyser's output changes for the same demo,
+/// so that results cached by an older version are discarded.
+pub const ANALYSER_VERSION: u32 = 2;
+
+// `death_flags` of the player_death event (TF_DEATH_* in tf_shareddefs.h)
+const DEATH_FLAG_DOMINATION: u16 = 0x0001;
+const DEATH_FLAG_ASSISTER_DOMINATION: u16 = 0x0002;
+const DEATH_FLAG_REVENGE: u16 = 0x0004;
+const DEATH_FLAG_ASSISTER_REVENGE: u16 = 0x0008;
+const DEATH_FLAG_FEIGN_DEATH: u16 = 0x0020;
+
+/// `object_type` of a sapper. Sappers are buildings to the game, but destroying one doesn't count.
+const OBJECT_TYPE_SAPPER: u16 = 3;
+
+/// `m_iObjectMode` of a teleporter exit
+const OBJECT_MODE_TELEPORTER_EXIT: i64 = 1;
+
+/// Entity handles carry the entity index in their low 11 bits (`MAX_EDICT_BITS`)
+fn entity_id_from_handle(handle: i64) -> EntityId {
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    EntityId::from((handle & 0x7FF) as u32)
+}
+
+/// A per-player array of `CTFPlayerResource` that the analyser reads
+#[derive(Debug, Clone, Copy)]
+enum ResourceProp {
+    UserId,
+    Connected,
+    Team,
+    PlayerClass,
+    Stat(ResourceStat),
+}
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, FromPrimitive)]
 pub enum PlayerLifeState {
@@ -264,11 +298,17 @@ pub struct PlayerState {
     user_id: UserId,
     entity_id: EntityId,
 
-    /// The scoreboard for the entire match
-    scoreboard: Scoreboard,
+    /// Scoreboard stats from every source, accumulated over the demo
+    stats: StatTracker,
 
-    /// Per-round scoreboards
-    round_scoreboards: HashMap<u32, Scoreboard>,
+    /// `stats` as they were at the end of each round the player took part in
+    round_end_stats: Vec<(u32, StatTracker)>,
+
+    /// Whether the player is currently connected
+    connected: bool,
+
+    /// Whether the player was connected at some point during the current round
+    present_this_round: bool,
 
     // Temporary state data
     class: Class,
@@ -358,6 +398,58 @@ impl PlayerState {
             team: self.team,
         }
     }
+
+    /// The server reset this player's stats. Rounds before that don't count any more either.
+    fn reset_stats(&mut self) {
+        self.stats.reset();
+        self.round_end_stats.clear();
+    }
+
+    fn handle_round_end(&mut self, round: u32) {
+        if self.present_this_round {
+            self.round_end_stats.push((round, self.stats.clone()));
+        }
+        self.present_this_round = self.connected;
+    }
+
+    fn into_summary(self, sources: StatSources, current_round: u32) -> PlayerSummary {
+        let PlayerState {
+            name,
+            steam_id,
+            user_id,
+            stats,
+            round_end_stats,
+            present_this_round,
+            time_on_class,
+            time_on_team,
+            ..
+        } = self;
+
+        let scoreboard = stats.scoreboard(sources);
+
+        // Each round's scoreboard is the difference between the totals at its end and at the end
+        // of the round before. A round still in progress when the demo ended gets one as well.
+        let mut round_scoreboards = HashMap::new();
+        let mut previous_totals = Scoreboard::default();
+        for (round, round_stats) in round_end_stats {
+            let totals = round_stats.scoreboard(sources);
+            round_scoreboards.insert(round, totals.since(&previous_totals));
+            previous_totals = totals;
+        }
+        if present_this_round {
+            round_scoreboards.insert(current_round, scoreboard.since(&previous_totals));
+        }
+
+        PlayerSummary {
+            name,
+            steam_id: steam_id.to_string(),
+            user_id,
+            time_on_class: time_on_class.into_real_classes(),
+            time_on_team: time_on_team.into_real_teams(),
+            scoreboard,
+            round_scoreboards,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -376,39 +468,14 @@ pub struct PlayerSummary {
     round_scoreboards: HashMap<u32, Scoreboard>,
 }
 
-impl From<PlayerState> for PlayerSummary {
-    fn from(state: PlayerState) -> Self {
-        let PlayerState {
-            name,
-            steam_id,
-            user_id,
-            scoreboard,
-            round_scoreboards,
-            time_on_class,
-            time_on_team,
-            ..
-        } = state;
-
-        let time_on_team = time_on_team.into_real_teams();
-        let time_on_class = time_on_class.into_real_classes();
-        let steam_id = steam_id.to_string();
-
-        Self {
-            name,
-            steam_id,
-            user_id,
-            time_on_class,
-            time_on_team,
-            scoreboard,
-            round_scoreboards,
-        }
-    }
-}
-
 #[derive(Default, Debug)]
 pub struct Players {
-    // Indexed by steam ID
-    players: HashMap<UserId, PlayerState>,
+    // Indexed by user ID
+    by_user_id: HashMap<UserId, PlayerState>,
+
+    // The player currently occupying each entity slot. Slots are reused:
+    // a player joining late often gets the slot of one who left.
+    by_entity_id: HashMap<EntityId, UserId>,
 
     // Players are assigned userIDs when joining the server.
     // This ID is not reused after the player disconnects.
@@ -422,25 +489,27 @@ pub struct Players {
 
 impl Players {
     pub fn get(&self, user_id: UserId) -> Option<&PlayerState> {
-        self.players.get(&user_id)
+        self.by_user_id.get(&user_id)
     }
 
     pub fn get_mut(&mut self, user_id: UserId) -> Option<&mut PlayerState> {
-        self.players.get_mut(&user_id)
+        self.by_user_id.get_mut(&user_id)
     }
 
-    // These getters do linear searches at the moment.
-    // TODO: Benchmark and determine if we need an index of some sort
     pub fn get_by_entity_id(&self, entity_id: EntityId) -> Option<&PlayerState> {
-        self.players
-            .values()
-            .find(|player| player.entity_id == entity_id)
+        self.by_entity_id
+            .get(&entity_id)
+            .and_then(|user_id| self.by_user_id.get(user_id))
     }
 
     pub fn get_by_entity_id_mut(&mut self, entity_id: EntityId) -> Option<&mut PlayerState> {
-        self.players
-            .values_mut()
-            .find(|player| player.entity_id == entity_id)
+        self.by_entity_id
+            .get(&entity_id)
+            .and_then(|user_id| self.by_user_id.get_mut(user_id))
+    }
+
+    pub fn user_id_by_entity_id(&self, entity_id: EntityId) -> Option<UserId> {
+        self.by_entity_id.get(&entity_id).copied()
     }
 
     pub fn snapshot(&self, user_id: UserId) -> Option<HighlightPlayerSnapshot> {
@@ -461,25 +530,41 @@ impl Players {
         mut self,
         teams_switched: bool,
         tick: DemoTick,
+        sources: StatSources,
+        current_round: u32,
     ) -> (Vec<PlayerSummary>, HashMap<UserId, UserId>) {
         for player in self.alive_players_mut() {
             player.handle_life_end(teams_switched, tick);
         }
 
-        let Self { players, aliases } = self;
-        let player_summaries = players.into_values().map(PlayerSummary::from).collect();
+        let Self {
+            by_user_id,
+            aliases,
+            ..
+        } = self;
+        let player_summaries = by_user_id
+            .into_values()
+            .map(|player| player.into_summary(sources, current_round))
+            .collect();
 
         (player_summaries, aliases)
+    }
+
+    pub fn handle_round_end(&mut self, round: u32) {
+        for player in self.by_user_id.values_mut() {
+            player.handle_round_end(round);
+        }
     }
 
     pub fn player_leave(&mut self, teams_switched: bool, user_id: UserId, tick: DemoTick) {
         if let Some(player) = self.get_mut(user_id) {
             player.handle_life_end(teams_switched, tick);
+            player.connected = false;
         }
     }
 
     pub fn alive_players_mut(&mut self) -> impl Iterator<Item = &mut PlayerState> {
-        self.players
+        self.by_user_id
             .values_mut()
             .filter(|player| player.life_state == PlayerLifeState::Alive)
     }
@@ -490,7 +575,7 @@ impl Players {
             return None;
         }
 
-        self.players
+        self.by_user_id
             .iter()
             .find_map(|(old_user_id, player)| {
                 if player.steam_id == steam_id {
@@ -503,6 +588,11 @@ impl Players {
     }
 
     pub fn insert_or_update_player(&mut self, user_info: UserInfo) {
+        // The SourceTV and replay relays occupy a player slot, but don't play
+        if user_info.player_info.is_hl_tv != 0 || user_info.player_info.is_replay != 0 {
+            return;
+        }
+
         let steam_id: u64 = SteamID::from_steam3(&user_info.player_info.steam_id)
             .unwrap_or_default()
             .into();
@@ -510,7 +600,9 @@ impl Players {
         let user_id = user_info.player_info.user_id;
         let entity_id = user_info.entity_id;
 
-        if let Some(player) = self.players.get_mut(&user_id) {
+        self.by_entity_id.insert(entity_id, user_id);
+
+        if let Some(player) = self.by_user_id.get_mut(&user_id) {
             // Not sure if these can ever change during a game.
             // I put logging in here to find cases where this happens,
             // and to enable us to investigate what best to do in these cases.
@@ -542,7 +634,7 @@ impl Players {
                 player.steam_id = steam_id;
             }
         } else if let Some(old_user_id) = self.find_previous_user_id(steam_id) {
-            let mut player = self.players.remove(&old_user_id).unwrap();
+            let mut player = self.by_user_id.remove(&old_user_id).unwrap();
 
             if player.name != name {
                 trace!(
@@ -555,8 +647,12 @@ impl Players {
             player.user_id = user_id;
             player.entity_id = entity_id;
             player.life_state = PlayerLifeState::Death;
+            player.connected = true;
+            player.present_this_round = true;
+            // The server counts the new connection's stats from 0
+            player.stats.start_new_session();
 
-            self.players.insert(user_id, player);
+            self.by_user_id.insert(user_id, player);
             self.aliases.insert(old_user_id, user_id);
 
             // In case this user already has aliases, update them
@@ -568,7 +664,7 @@ impl Players {
         } else {
             trace!("New player: {name} with {user_id:?}");
 
-            self.players.insert(
+            self.by_user_id.insert(
                 user_id,
                 PlayerState {
                     name,
@@ -576,6 +672,8 @@ impl Players {
                     user_id,
                     entity_id,
                     life_state: PlayerLifeState::Death,
+                    connected: true,
+                    present_this_round: true,
                     ..Default::default()
                 },
             );
@@ -590,7 +688,7 @@ pub struct GameDetailsAnalyser {
     is_stv: bool,
     players: Players,
     class_names: Vec<ServerClassName>,
-    mediguns: HashMap<u32, EntityId>,
+    mediguns: HashMap<EntityId, MedigunState>,
     red_team_entity_id: EntityId,
     blue_team_entity_id: EntityId,
     red_team_score: u32,
@@ -604,6 +702,90 @@ pub struct GameDetailsAnalyser {
 
     server_tick: ServerTick,
     demo_tick: DemoTick,
+
+    /// `CTFPlayerResource` props, by identifier: which array, and the slot they belong to
+    resource_props: HashMap<SendPropIdentifier, (ResourceProp, EntityId)>,
+    /// The user in each slot, according to `CTFPlayerResource.m_iUserID`
+    resource_user_ids: HashMap<EntityId, UserId>,
+    /// Whether each slot is occupied, according to `CTFPlayerResource.m_bConnected`
+    resource_connected: HashMap<EntityId, bool>,
+    /// When the game last restarted, resetting everyone's stats
+    last_restart_tick: Option<u32>,
+    /// Who took each team's flag from its base, if it isn't back there yet
+    flag_first_carriers: HashMap<u8, EntityId>,
+    /// The stat of each `m_ScoreData` prop of `CTFPlayer`, indexed like the class's flattened
+    /// props. `m_RoundScoreData` has props with identical identifiers, so the index is needed.
+    score_data_props: Option<Vec<Option<EventStat>>>,
+    /// `m_ScoreData` values not yet compared with the event counts
+    pending_score_data: VecDeque<PendingScoreData>,
+
+    /// Events that some servers don't send to SourceTV
+    seen_events: SeenEvents,
+    map_name: String,
+    match_state: MatchState,
+    /// The latest medigun of each player
+    medigun_by_owner: HashMap<EntityId, EntityId>,
+    teleporters: HashMap<EntityId, TeleporterState>,
+}
+
+/// The number of ticks (about a second) to wait before comparing an `m_ScoreData` snapshot with
+/// the event counts. The update carrying a new server value can arrive before the event that
+/// caused it, by 9 ticks for a building destroyed by a sapper; compared right away, the server
+/// would seem one ahead of the events. Waiting longer only ever understates the difference,
+/// which `StatTracker::observe_score_data` tolerates.
+const SCORE_DATA_DELAY_TICKS: u32 = 66;
+
+#[derive(Debug, Clone, Copy)]
+struct PendingScoreData {
+    tick: u32,
+    user_id: UserId,
+    stat: EventStat,
+    value: u32,
+}
+
+#[derive(Debug, Default)]
+struct MatchState {
+    /// Whether the server hosts a Valve matchmaking (casual or competitive) match
+    matchmaking: bool,
+    round_running: bool,
+}
+
+impl MatchState {
+    /// On matchmaking servers, the game only counts scoreboard stats while a round is running
+    /// (`CTFGameStats::IncrementStat`). Humiliation after a round win doesn't count, for example.
+    fn stats_paused(&self) -> bool {
+        self.matchmaking && !self.round_running
+    }
+}
+
+/// Whether the demo contains events that some servers don't send to SourceTV
+#[derive(Debug, Default)]
+struct SeenEvents {
+    charge_deployed: bool,
+    teleported: bool,
+}
+
+#[derive(Debug, Default)]
+struct MedigunState {
+    owner: Option<EntityId>,
+    is_vaccinator: bool,
+    charge: Option<f32>,
+    charge_released: bool,
+}
+
+/// Where a counted stat comes from
+#[derive(Debug, Clone, Copy)]
+enum CountSource {
+    Events,
+    /// Inferred from entity props
+    Props,
+}
+
+#[derive(Debug, Default)]
+struct TeleporterState {
+    builder: Option<EntityId>,
+    is_exit: bool,
+    times_used: Option<u32>,
 }
 
 impl MessageHandler for GameDetailsAnalyser {
@@ -623,6 +805,7 @@ impl MessageHandler for GameDetailsAnalyser {
 
     fn handle_message(&mut self, message: &Message, tick: DemoTick, parser_state: &ParserState) {
         self.demo_tick = tick;
+        self.apply_pending_score_data(Some(tick));
         match message {
             Message::NetTick(message) => {
                 self.server_tick = message.tick;
@@ -656,6 +839,7 @@ impl MessageHandler for GameDetailsAnalyser {
             Message::ServerInfo(message) => {
                 self.local_entity_id = EntityId::from(u32::from(message.player_slot) + 1);
                 self.interval_per_tick = message.interval_per_tick;
+                self.is_stv = message.stv;
             }
             _ => {}
         }
@@ -679,7 +863,7 @@ impl MessageHandler for GameDetailsAnalyser {
 
     fn handle_data_tables(
         &mut self,
-        _parse_tables: &[ParseSendTable],
+        parse_tables: &[ParseSendTable],
         server_classes: &[ServerClass],
         _parser_state: &ParserState,
     ) {
@@ -688,14 +872,38 @@ impl MessageHandler for GameDetailsAnalyser {
             .map(|class| &class.name)
             .cloned()
             .collect();
+
+        // Each per-player array of CTFPlayerResource is a table named after the array,
+        // with one prop per slot, named after the slot number.
+        for table in parse_tables {
+            let field = match table.name.as_str() {
+                "m_iUserID" => ResourceProp::UserId,
+                "m_bConnected" => ResourceProp::Connected,
+                "m_iTeam" => ResourceProp::Team,
+                "m_iPlayerClass" => ResourceProp::PlayerClass,
+                name => match ResourceStat::from_array_name(name) {
+                    Some(stat) => ResourceProp::Stat(stat),
+                    None => continue,
+                },
+            };
+            for prop in &table.props {
+                if let Ok(slot) = prop.name.as_str().parse::<u32>() {
+                    self.resource_props
+                        .insert(prop.identifier(), (field, EntityId::from(slot)));
+                }
+            }
+        }
     }
 
     fn handle_header(&mut self, header: &Header) {
-        // STV demos have an empty server field in their header
-        self.is_stv = header.server.is_empty();
+        // Overridden by the ServerInfo message, which states it explicitly
+        self.is_stv = super::is_stv_header(header);
+        self.map_name.clone_from(&header.map);
     }
 
-    fn into_output(self, _state: &ParserState) -> Self::Output {
+    fn into_output(mut self, _state: &ParserState) -> Self::Output {
+        self.apply_pending_score_data(None);
+
         let Self {
             highlights,
             interval_per_tick,
@@ -705,6 +913,9 @@ impl MessageHandler for GameDetailsAnalyser {
             local_entity_id,
             current_round,
             demo_tick,
+            is_stv,
+            seen_events,
+            map_name,
             ..
         } = self;
 
@@ -713,7 +924,17 @@ impl MessageHandler for GameDetailsAnalyser {
             .map(|player| player.user_id)
             .unwrap_or_default();
 
-        let (players, aliases) = players.finish(self.teams_switched, demo_tick);
+        // POV demos always contain these events. Only infer from entity props for SourceTV demos
+        // without them; in POV demos, the props of entities outside the PVS are not sent.
+        let sources = StatSources {
+            infer_ubercharges: is_stv && !seen_events.charge_deployed,
+            infer_teleports: is_stv && !seen_events.teleported,
+            // Payload and payload race
+            infer_escort_captures: map_name.starts_with("pl_") || map_name.starts_with("plr_"),
+        };
+
+        let (players, aliases) =
+            players.finish(self.teams_switched, demo_tick, sources, current_round);
 
         Self::Output {
             local_user_id,
@@ -724,52 +945,6 @@ impl MessageHandler for GameDetailsAnalyser {
             players,
             num_rounds: current_round,
             aliases,
-        }
-    }
-}
-
-// Macro to help with parsing scoreboard properties.  The logic is the same for each property,
-// just with a different attribute name.  This makes it easier to manage all 16+ score attributes
-macro_rules! process_score_prop {
-    ($prop: expr, $name: ident, $player: expr, $current_round: expr) => {
-        {
-            let $name = i64::try_from(&$prop.value).unwrap_or_default() as u32;
-
-            // Compare the value on the packet with the value on the match scoreboard
-            // (which is the maximum received value)
-            match $name.cmp(&$player.scoreboard.$name) {
-                Ordering::Less => {
-                    // Less than the match score
-                    // Since match scores can never decrease, this property is guaranteed to be for the current round
-                    $player.round_scoreboards.entry($current_round).or_default().$name = $name;
-                },
-                Ordering::Greater => {
-                    // More than the current value for the entire match, which guarantees it's
-                    // for the player's global scoreboard
-                    $player.scoreboard.$name = $name;
-                    if $current_round == 0 ||
-                        !$player.round_scoreboards.iter().any(|(round, scoreboard)| *round < $current_round && scoreboard.$name > 0) {
-                        // The player had no values for this property in any previous round,
-                        // which means this value is ALSO the value for the current round
-                        $player.round_scoreboards.entry($current_round).or_default().$name = $name;
-                    } else {
-                        // The player had a nonzero score for this property in at least one previous
-                        // round, which means that the score for this round MUST be less than the match score
-                    }
-                },
-                Ordering::Equal => {
-                    // Same value as the match scoreboard.  Don't bother updating it.
-                    if $current_round == 0 ||
-                        !$player.round_scoreboards.iter().any(|(round, scoreboard)| *round < $current_round && scoreboard.$name > 0) {
-                        // Same value as the match score, but the player had no values for this
-                        // property in any previous round, which means this value is the value for the current round
-                        $player.round_scoreboards.entry($current_round).or_default().$name = $name;
-                    } else {
-                        // The player had a nonzero score for this property in at least one previous
-                        // round, which means that the score for this round MUST be less than the match score
-                    }
-                }
-            }
         }
     }
 }
@@ -790,6 +965,7 @@ impl GameDetailsAnalyser {
             "CTFPlayerResource" => self.handle_player_resource(entity, parser_state),
             "CTFTeam" => self.handle_team(entity, parser_state),
             "CWeaponMedigun" => self.handle_medigun(entity, parser_state),
+            "CObjectTeleporter" => self.handle_teleporter(entity, parser_state),
             "CTFGameRulesProxy" => self.handle_game_rules(entity, parser_state),
             _ => {}
         }
@@ -830,10 +1006,134 @@ impl GameDetailsAnalyser {
             GameEvent::TeamPlayPointCaptured(event) => {
                 self.handle_point_captured_event(event);
             }
+            GameEvent::TeamPlayFlagEvent(event) => {
+                self.handle_flag_event(event);
+            }
+            GameEvent::TeamPlayCaptureBlocked(event) => {
+                self.count_stat_by_entity_id(
+                    EntityId::from(u32::from(event.blocker)),
+                    EventStat::Defenses,
+                );
+            }
+            GameEvent::ObjectDestroyed(event) => {
+                self.handle_object_destroyed_event(event);
+            }
+            GameEvent::PlayerChargeDeployed(event) => {
+                self.handle_charge_deployed_event(event);
+            }
+            GameEvent::PlayerTeleported(event) => {
+                self.seen_events.teleported = true;
+                // The game doesn't count the builder's own teleports
+                if event.builder_id != event.user_id {
+                    self.count_stat(UserId::from(event.builder_id), EventStat::Teleports);
+                }
+            }
             GameEvent::CrossbowHeal(event) => {
                 self.handle_crossbow_heal_event(event);
             }
             _ => {}
+        }
+    }
+
+    /// Where to count a player's stats, or `None` while the game doesn't count any.
+    /// All event-counted and inferred stats go through here.
+    fn counts(&mut self, user_id: UserId, source: CountSource) -> Option<&mut Counts> {
+        if self.match_state.stats_paused() {
+            return None;
+        }
+        let stats = &mut self.players.get_mut(user_id)?.stats;
+        Some(match source {
+            CountSource::Events => &mut stats.events,
+            CountSource::Props => &mut stats.inferred,
+        })
+    }
+
+    fn count_stat(&mut self, user_id: UserId, stat: EventStat) {
+        if let Some(counts) = self.counts(user_id, CountSource::Events) {
+            counts.count(stat);
+        }
+    }
+
+    fn count_stat_by_entity_id(&mut self, entity_id: EntityId, stat: EventStat) {
+        if let Some(user_id) = self.players.user_id_by_entity_id(entity_id) {
+            self.count_stat(user_id, stat);
+        }
+    }
+
+    fn handle_flag_event(&mut self, event: &TeamPlayFlagEventEvent) {
+        // TF_FLAGEVENT_* in tf_shareddefs.h
+        const PICKUP: u16 = 1;
+        const CAPTURE: u16 = 2;
+        const DEFEND: u16 = 3;
+        const RETURNED: u16 = 5;
+
+        // `team` is the flag's team, `player` an entity ID
+        let player_id = EntityId::from(u32::from(event.player));
+        match event.event_type {
+            PICKUP if event.home != 0 => {
+                self.flag_first_carriers.insert(event.team, player_id);
+            }
+            CAPTURE => {
+                self.count_stat_by_entity_id(player_id, EventStat::Captures);
+                // Whoever took the flag from its base gets a capture as well
+                if let Some(first_carrier) = self.flag_first_carriers.remove(&event.team) {
+                    if first_carrier != player_id {
+                        self.count_stat_by_entity_id(first_carrier, EventStat::Captures);
+                    }
+                }
+            }
+            DEFEND => self.count_stat_by_entity_id(player_id, EventStat::Defenses),
+            RETURNED => {
+                self.flag_first_carriers.remove(&event.team);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_object_destroyed_event(&mut self, event: &ObjectDestroyedEvent) {
+        if event.object_type == OBJECT_TYPE_SAPPER {
+            return;
+        }
+        let owner_id = UserId::from(event.user_id);
+        let attacker_id = UserId::from(event.attacker);
+
+        if attacker_id != owner_id {
+            self.count_stat(attacker_id, EventStat::BuildingsDestroyed);
+        }
+        // The assister is either the owner of a sapper on the building, who gets a kill assist,
+        // or the medic healing the attacker, who doesn't (CBaseObject::Killed). Sappers are a
+        // spy's, and the healer must be a medic.
+        let assister_id = UserId::from(event.assister);
+        if event.assister != u16::MAX
+            && assister_id != owner_id
+            && self
+                .players
+                .get(assister_id)
+                .is_some_and(|assister| assister.class == Class::Spy)
+        {
+            self.count_stat(assister_id, EventStat::Assists);
+        }
+    }
+
+    fn handle_charge_deployed_event(&mut self, event: &PlayerChargeDeployedEvent) {
+        self.seen_events.charge_deployed = true;
+
+        let user_id = UserId::from(event.user_id);
+        let Some(medic) = self.players.get(user_id) else {
+            return;
+        };
+        let uses_vaccinator = self
+            .medigun_by_owner
+            .get(&medic.entity_id)
+            .and_then(|medigun_id| self.mediguns.get(medigun_id))
+            .is_some_and(|medigun| medigun.is_vaccinator);
+
+        if let Some(counts) = self.counts(user_id, CountSource::Events) {
+            if uses_vaccinator {
+                counts.count_vaccinator_chunk();
+            } else {
+                counts.count(EventStat::Ubercharges);
+            }
         }
     }
 
@@ -856,205 +1156,312 @@ impl GameDetailsAnalyser {
 
     pub fn handle_player_resource(&mut self, entity: &PacketEntity, parser_state: &ParserState) {
         let tick = self.demo_tick;
+        // The first update of the demo holds every value, including those equal to the baseline
+        let is_first_update =
+            entity.update_type == UpdateType::Enter && self.resource_connected.is_empty();
+        let props: Vec<_> = entity
+            .props(parser_state)
+            .filter_map(|prop| {
+                let (field, slot) = self.resource_props.get(&prop.identifier).copied()?;
+                let value = i64::try_from(&prop.value).unwrap_or_default();
+                Some((field, slot, value))
+            })
+            .collect();
 
-        for prop in entity.props(parser_state) {
-            if let Some((table_name, prop_name)) = prop.identifier.names() {
-                if let Ok(entity_id) = u32::from_str(prop_name.as_str()) {
-                    if let Some(player) =
-                        self.players.get_by_entity_id_mut(EntityId::from(entity_id))
-                    {
-                        match table_name.as_str() {
-                            "m_iTeam" => {
-                                let new_team =
-                                    Team::new(i64::try_from(&prop.value).unwrap_or_default());
-
-                                if player.team == Team::Other {
-                                    if player.last_spawn_tick.is_none() {
-                                        player.last_spawn_tick = Some(tick);
-                                    }
-                                    player.team = new_team;
-                                }
-                            }
-                            // We only use the player resource to determine the player class
-                            // initially, right after the start of the demo (when player.class == Class::Other).
-                            // After that, we only consider player spawn events.
-                            "m_iPlayerClass" => {
-                                let new_class =
-                                    Class::new(i64::try_from(&prop.value).unwrap_or_default());
-
-                                if player.class == Class::Other {
-                                    // Not quite accurate, but it's the best we can do.
-                                    // This player was already alive when we started recording the demo.
-                                    if player.last_spawn_tick.is_none() {
-                                        player.last_spawn_tick = Some(tick);
-                                    }
-                                    player.class = new_class;
-                                }
-                            }
-                            _ => {}
-                        }
+        // Apply user ID changes first, so the other values in this update
+        // are attributed to the slot's new occupant.
+        for &(field, slot, value) in &props {
+            match field {
+                ResourceProp::UserId => {
+                    if let Ok(user_id @ 1..) = u16::try_from(value) {
+                        self.resource_user_ids.insert(slot, UserId::from(user_id));
                     }
+                }
+                ResourceProp::Connected => {
+                    self.resource_connected.insert(slot, value != 0);
+                }
+                _ => {}
+            }
+        }
+
+        self.detect_restart(&props);
+
+        for (field, slot, value) in props {
+            // A slot keeps the values of the player who left it until someone else takes it
+            if matches!(field, ResourceProp::Stat(_))
+                && self.resource_connected.get(&slot) == Some(&false)
+            {
+                continue;
+            }
+
+            let Some(player) = self
+                .resource_user_id(slot)
+                .and_then(|user_id| self.players.get_mut(user_id))
+            else {
+                continue;
+            };
+
+            match field {
+                ResourceProp::UserId | ResourceProp::Connected => {}
+                ResourceProp::Team => {
+                    if player.team == Team::Other {
+                        if player.last_spawn_tick.is_none() {
+                            player.last_spawn_tick = Some(tick);
+                        }
+                        player.team = Team::new(value);
+                    }
+                }
+                // We only use the player resource to determine the player class
+                // initially, right after the start of the demo (when player.class == Class::Other).
+                // After that, we only consider player spawn events.
+                ResourceProp::PlayerClass => {
+                    if player.class == Class::Other {
+                        // Not quite accurate, but it's the best we can do.
+                        // This player was already alive when we started recording the demo.
+                        if player.last_spawn_tick.is_none() {
+                            player.last_spawn_tick = Some(tick);
+                        }
+                        player.class = Class::new(value);
+                    }
+                }
+                ResourceProp::Stat(stat) => {
+                    let value = u32::try_from(value).unwrap_or_default();
+                    if is_first_update && stat == ResourceStat::Points {
+                        player.stats.observe_points_at_start(value);
+                    }
+                    player.stats.observe_resource(stat, value);
                 }
             }
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    pub fn handle_player_entity(&mut self, entity: &PacketEntity, parser_state: &ParserState) {
-        let current_round = self.current_round;
+    /// The user in a slot, as far as `CTFPlayerResource` is concerned
+    fn resource_user_id(&self, slot: EntityId) -> Option<UserId> {
+        self.resource_user_ids
+            .get(&slot)
+            .copied()
+            .or_else(|| self.players.user_id_by_entity_id(slot))
+    }
 
-        if let Some(player) = self.players.get_by_entity_id_mut(entity.entity_index) {
-            const LIFE_STATE_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_BasePlayer", "m_lifeState");
+    /// Find a restart of the game in an update of `CTFPlayerResource`, and discard what the
+    /// players had before it, as the game does.
+    ///
+    /// A restart (e.g. when waiting for players ends) sets the kills, deaths and points of every
+    /// connected player to 0 at once. One player's totals can also drop to 0 by themselves (a
+    /// kill credited on a teammate takes a frag away), so it takes two players at once, or one
+    /// shortly after another restart was seen.
+    fn detect_restart(&mut self, props: &[(ResourceProp, EntityId, i64)]) {
+        const TOTALS: [ResourceStat; 3] = [
+            ResourceStat::Kills,
+            ResourceStat::Deaths,
+            ResourceStat::Points,
+        ];
+        /// About a second, in case the update of a restart is split across packets
+        const RESTART_WINDOW_TICKS: u32 = 66;
 
-            // Player conditions
-            const PLAYER_COND_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerShared", "m_nPlayerCond");
-            const PLAYER_COND_EX_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerShared", "m_nPlayerCondEx");
-            const PLAYER_COND_EX2_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerShared", "m_nPlayerCondEx2");
-            const PLAYER_COND_EX3_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerShared", "m_nPlayerCondEx3");
-            const PLAYER_CONDITION_BITS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerConditionListExclusive", "_condition_bits");
-
-            // Properties for tracking per-player scoreboard information.
-            // NOTE: These tables are actually called m_ScoreData and m_RoundScoreData, encoded
-            // as DT_TFPlayerScoringDataExclusive structures.  The parser uses the data struct name
-            // instead of the table name in the props it gives us (it may be encoded that way in
-            // the raw packet, which would be unfortunate).  This makes it tricky to determine which
-            // props correspond to m_ScoreData table and which correspond to the m_RoundScoreData
-            // table.  The current implementation compares the values with the currently tracked
-            // scoreboard information, and if it's a larger value it's probably the match-specific
-            // data.  If it's less than the currently known match data, it'll be for the round
-            // because scoreboard data can never decrease
-            //
-            // NOTE: some game modes DO subtract deaths from the points total,
-            // but I don't care enough about that to bother checking for it
-            const CAPTURES_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iCaptures");
-            const DEFENSES_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iDefenses");
-            const KILLS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iKills");
-            const DEATHS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iDeaths");
-            const DOMINATIONS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iDominations");
-            const REVENGE_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iRevenge");
-            const BUILDINGS_DESTROYED_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iBuildingsDestroyed");
-            const HEADSHOTS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iHeadshots");
-            const BACKSTABS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iBackstabs");
-            const HEAL_POINTS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iHealPoints");
-            const INVULNS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iInvulns");
-            const TELEPORTS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iTeleports");
-            const DAMAGE_DONE_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iDamageDone");
-            const KILL_ASSISTS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iKillAssists");
-            const BONUS_POINTS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iBonusPoints");
-            const POINTS_PROP: SendPropIdentifier =
-                SendPropIdentifier::new("DT_TFPlayerScoringDataExclusive", "m_iPoints");
-
-            for prop in entity.props(parser_state) {
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                match prop.identifier {
-                    LIFE_STATE_PROP => {
-                        let life_state = PlayerLifeState::try_from(&prop.value).unwrap_or_default();
-
-                        if player.life_state != life_state {
-                            if life_state == PlayerLifeState::Alive {
-                                player.last_spawn_tick = Some(self.demo_tick);
-                            }
-
-                            player.life_state = life_state;
-                        }
-                    }
-                    PLAYER_COND_PROP => {
-                        player.player_cond = i64::try_from(&prop.value).unwrap_or_default() as u32;
-                    }
-                    PLAYER_COND_EX_PROP => {
-                        player.player_cond_ex =
-                            i64::try_from(&prop.value).unwrap_or_default() as u32;
-                    }
-                    PLAYER_COND_EX2_PROP => {
-                        player.player_cond_ex2 =
-                            i64::try_from(&prop.value).unwrap_or_default() as u32;
-                    }
-                    PLAYER_COND_EX3_PROP => {
-                        player.player_cond_ex3 =
-                            i64::try_from(&prop.value).unwrap_or_default() as u32;
-                    }
-                    PLAYER_CONDITION_BITS_PROP => {
-                        player.condition_bits =
-                            i64::try_from(&prop.value).unwrap_or_default() as u32;
-                    }
-                    CAPTURES_PROP => {
-                        process_score_prop!(prop, captures, player, current_round);
-                    }
-                    DEFENSES_PROP => {
-                        process_score_prop!(prop, defenses, player, current_round);
-                    }
-                    KILLS_PROP => {
-                        process_score_prop!(prop, kills, player, current_round);
-                    }
-                    DEATHS_PROP => {
-                        process_score_prop!(prop, deaths, player, current_round);
-                    }
-                    DOMINATIONS_PROP => {
-                        process_score_prop!(prop, dominations, player, current_round);
-                    }
-                    REVENGE_PROP => {
-                        process_score_prop!(prop, revenges, player, current_round);
-                    }
-                    BUILDINGS_DESTROYED_PROP => {
-                        process_score_prop!(prop, buildings_destroyed, player, current_round);
-                    }
-                    HEADSHOTS_PROP => {
-                        process_score_prop!(prop, headshots, player, current_round);
-                    }
-                    BACKSTABS_PROP => {
-                        process_score_prop!(prop, backstabs, player, current_round);
-                    }
-                    HEAL_POINTS_PROP => {
-                        process_score_prop!(prop, healing, player, current_round);
-                    }
-                    INVULNS_PROP => {
-                        process_score_prop!(prop, ubercharges, player, current_round);
-                    }
-                    TELEPORTS_PROP => {
-                        process_score_prop!(prop, teleports, player, current_round);
-                    }
-                    DAMAGE_DONE_PROP => {
-                        process_score_prop!(prop, damage_dealt, player, current_round);
-                    }
-                    KILL_ASSISTS_PROP => {
-                        process_score_prop!(prop, assists, player, current_round);
-                    }
-                    BONUS_POINTS_PROP => {
-                        process_score_prop!(prop, bonus_points, player, current_round);
-                    }
-                    POINTS_PROP => {
-                        process_score_prop!(prop, points, player, current_round);
-                    }
-                    _ => {}
+        let mut updated_totals: HashMap<EntityId, [Option<i64>; 3]> = HashMap::new();
+        for &(field, slot, value) in props {
+            if let ResourceProp::Stat(stat) = field {
+                if let Some(index) = TOTALS.iter().position(|total| *total == stat) {
+                    updated_totals.entry(slot).or_default()[index] = Some(value);
                 }
             }
-        } else {
+        }
+        // Most updates don't touch the totals (about 97%), and then nobody's can have dropped
+        if updated_totals.is_empty() {
+            return;
+        }
+
+        // The connected players whose totals are 0 after this update,
+        // and how many of them had any before
+        let mut zeroed = Vec::new();
+        let mut players_reset = 0;
+        for (&slot, &connected) in &self.resource_connected {
+            let Some(player) = self
+                .resource_user_id(slot)
+                .and_then(|user_id| self.players.get(user_id))
+            else {
+                continue;
+            };
+            if !connected || !player.connected {
+                continue;
+            }
+            let before = TOTALS.map(|stat| i64::from(player.stats.current_resource(stat)));
+            let updated = updated_totals.get(&slot).copied().unwrap_or_default();
+            let all_zero = updated
+                .iter()
+                .zip(before)
+                .all(|(updated, before)| updated.unwrap_or(before) == 0);
+
+            if all_zero {
+                zeroed.push(player.user_id);
+                if before.iter().any(|value| *value > 0) {
+                    players_reset += 1;
+                }
+            }
+        }
+
+        let now = u32::from(self.demo_tick);
+        let restarted_recently = self
+            .last_restart_tick
+            .is_some_and(|tick| now.saturating_sub(tick) <= RESTART_WINDOW_TICKS);
+        if players_reset >= 2 || (players_reset == 1 && restarted_recently) {
+            self.last_restart_tick = Some(now);
+
+            // Also those without kills, deaths or points: they may have healed, or assisted
+            for user_id in zeroed {
+                if let Some(player) = self.players.get_mut(user_id) {
+                    trace!("stats of {} were reset", player.name);
+                    player.reset_stats();
+                }
+                // Snapshots taken before the reset no longer apply
+                self.pending_score_data
+                    .retain(|snapshot| snapshot.user_id != user_id);
+            }
+        }
+    }
+
+    pub fn handle_player_entity(&mut self, entity: &PacketEntity, parser_state: &ParserState) {
+        const LIFE_STATE_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_BasePlayer", "m_lifeState");
+
+        // Player conditions
+        const PLAYER_COND_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_TFPlayerShared", "m_nPlayerCond");
+        const PLAYER_COND_EX_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_TFPlayerShared", "m_nPlayerCondEx");
+        const PLAYER_COND_EX2_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_TFPlayerShared", "m_nPlayerCondEx2");
+        const PLAYER_COND_EX3_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_TFPlayerShared", "m_nPlayerCondEx3");
+        const PLAYER_CONDITION_BITS_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_TFPlayerConditionListExclusive", "_condition_bits");
+
+        self.handle_score_data(entity, parser_state);
+
+        let Some(player) = self.players.get_by_entity_id_mut(entity.entity_index) else {
             trace!(
                 "player for entity ID {} not known in handle_player_entity",
                 u32::from(entity.entity_index)
             );
+            return;
+        };
+
+        for prop in entity.props(parser_state) {
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            match prop.identifier {
+                LIFE_STATE_PROP => {
+                    let life_state = PlayerLifeState::try_from(&prop.value).unwrap_or_default();
+
+                    if player.life_state != life_state {
+                        if life_state == PlayerLifeState::Alive {
+                            player.last_spawn_tick = Some(self.demo_tick);
+                        }
+
+                        player.life_state = life_state;
+                    }
+                }
+                PLAYER_COND_PROP => {
+                    player.player_cond = i64::try_from(&prop.value).unwrap_or_default() as u32;
+                }
+                PLAYER_COND_EX_PROP => {
+                    player.player_cond_ex = i64::try_from(&prop.value).unwrap_or_default() as u32;
+                }
+                PLAYER_COND_EX2_PROP => {
+                    player.player_cond_ex2 = i64::try_from(&prop.value).unwrap_or_default() as u32;
+                }
+                PLAYER_COND_EX3_PROP => {
+                    player.player_cond_ex3 = i64::try_from(&prop.value).unwrap_or_default() as u32;
+                }
+                PLAYER_CONDITION_BITS_PROP => {
+                    player.condition_bits = i64::try_from(&prop.value).unwrap_or_default() as u32;
+                }
+                _ => {}
+            }
         }
+    }
+
+    /// Record the `m_ScoreData` values in an update of a `CTFPlayer` entity.
+    ///
+    /// Reads the props of the update itself: `PacketEntity::props` merges in baseline props by
+    /// identifier, which would mix up `m_ScoreData` and `m_RoundScoreData`.
+    fn handle_score_data(&mut self, entity: &PacketEntity, parser_state: &ParserState) {
+        // Rare in SourceTV demos, but sometimes there, and then just as exact
+        let score_data_props = self
+            .score_data_props
+            .get_or_insert_with(|| Self::find_score_data_props(entity.server_class, parser_state));
+
+        for prop in &entity.props {
+            let Some(&Some(stat)) = usize::try_from(prop.index)
+                .ok()
+                .and_then(|index| score_data_props.get(index))
+            else {
+                continue;
+            };
+            let Some(user_id) = self.players.user_id_by_entity_id(entity.entity_index) else {
+                return;
+            };
+            let value = i64::try_from(&prop.value).unwrap_or_default();
+            self.pending_score_data.push_back(PendingScoreData {
+                tick: u32::from(self.demo_tick),
+                user_id,
+                stat,
+                value: u32::try_from(value).unwrap_or_default(),
+            });
+        }
+    }
+
+    /// Compare the `m_ScoreData` snapshots that are old enough with the event counts.
+    /// Pass `None` to compare all of them.
+    fn apply_pending_score_data(&mut self, now: Option<DemoTick>) {
+        while let Some(snapshot) = self.pending_score_data.front() {
+            if now.is_some_and(|now| snapshot.tick + SCORE_DATA_DELAY_TICKS > u32::from(now)) {
+                break;
+            }
+            let PendingScoreData {
+                user_id,
+                stat,
+                value,
+                ..
+            } = *snapshot;
+            self.pending_score_data.pop_front();
+
+            if let Some(player) = self.players.get_mut(user_id) {
+                player.stats.observe_score_data(stat, value);
+            }
+        }
+    }
+
+    /// Find the `m_ScoreData` props among the flattened props of the `CTFPlayer` class.
+    ///
+    /// `m_ScoreData` (match totals) and `m_RoundScoreData` (current round) are both
+    /// `DT_TFPlayerScoringDataExclusive` tables, so their props share identifiers. `m_ScoreData` is
+    /// declared first, so it holds the first occurrence of each prop. If a future layout broke
+    /// that, the round values would be read instead, which are never larger: the correction they
+    /// feed into would only get weaker.
+    fn find_score_data_props(
+        class_id: ClassId,
+        parser_state: &ParserState,
+    ) -> Vec<Option<EventStat>> {
+        let Some(send_table) = parser_state.send_tables.get(usize::from(class_id)) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+
+        send_table
+            .flattened_props
+            .iter()
+            .map(|definition| {
+                let (_, stat) = SCORE_DATA_PROPS
+                    .iter()
+                    .find(|(identifier, _)| *identifier == definition.identifier)?;
+                if found.contains(stat) {
+                    return None;
+                }
+                found.push(*stat);
+                Some(*stat)
+            })
+            .collect()
     }
 
     fn handle_medigun(&mut self, entity: &PacketEntity, parser_state: &ParserState) {
@@ -1064,27 +1471,147 @@ impl GameDetailsAnalyser {
             SendPropIdentifier::new("DT_LocalTFWeaponMedigunData", "m_flChargeLevel");
         const OWNER_PROP: SendPropIdentifier =
             SendPropIdentifier::new("DT_BaseCombatWeapon", "m_hOwner");
+        const CHARGE_RELEASE_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_WeaponMedigun", "m_bChargeRelease");
+        const ITEM_DEFINITION_INDEX_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_ScriptCreatedItem", "m_iItemDefinitionIndex");
+        const VACCINATOR_ITEM_DEFINITION_INDEX: i64 = 998;
+        // A Vaccinator chunk is 0.25 of a full charge; the margin allows for healing in between
+        const VACCINATOR_CHUNK_DROP: f32 = 0.2;
 
-        for prop in entity.props(parser_state) {
+        let medigun_id = entity.entity_index;
+        let props: Vec<_> = entity.props(parser_state).collect();
+
+        let medigun = self.mediguns.entry(medigun_id).or_default();
+        if entity.update_type == UpdateType::Enter {
+            // Possibly a new medigun reusing the entity ID of another
+            *medigun = MedigunState::default();
+        }
+
+        // Owner and item first: a medigun picked up from a dead medic arrives as a new entity,
+        // whose charge must be credited to its new owner.
+        for prop in &props {
+            match prop.identifier {
+                OWNER_PROP => {
+                    let owner_id =
+                        entity_id_from_handle(i64::try_from(&prop.value).unwrap_or_default());
+                    medigun.owner = Some(owner_id);
+                    self.medigun_by_owner.insert(owner_id, medigun_id);
+                }
+                ITEM_DEFINITION_INDEX_PROP => {
+                    medigun.is_vaccinator = i64::try_from(&prop.value).unwrap_or_default()
+                        == VACCINATOR_ITEM_DEFINITION_INDEX;
+                }
+                _ => {}
+            }
+        }
+        // A medic's previous medigun can linger with a charge of its own,
+        // so only the latest one decides the medic's charge.
+        let mut owner = medigun.owner.and_then(|owner_id| {
+            let is_current = self.medigun_by_owner.get(&owner_id) == Some(&medigun_id);
+            let owner = self.players.get_by_entity_id_mut(owner_id)?;
+            Some((owner, is_current))
+        });
+        let mut deploys = 0;
+        let mut vaccinator_chunks = 0;
+
+        for prop in props {
             #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             match prop.identifier {
                 CHARGE_PROP | LOCAL_CHARGE_PROP => {
                     let charge = f32::try_from(&prop.value).unwrap_or_default();
-                    if let Some(owner_id) = self.mediguns.get(&entity.entity_index.into()).copied()
-                    {
-                        if let Some(owner) = self.players.get_by_entity_id_mut(owner_id) {
-                            owner.charge = (charge * 100.0).round() as u8;
-                        }
+                    let previous_charge = medigun.charge.replace(charge);
+                    let Some((owner, true)) = owner.as_mut() else {
+                        continue;
+                    };
+                    owner.charge = (charge * 100.0).round() as u8;
+
+                    // The Vaccinator sets m_bChargeRelease and clears it again within the same
+                    // frame, so its deploys only show as its charge dropping by a chunk (25%) at
+                    // once. Other mediguns drain theirs over seconds.
+                    // The charge is also lost when the medic dies or respawns.
+                    let dropped_a_chunk = previous_charge
+                        .is_some_and(|previous| previous - charge >= VACCINATOR_CHUNK_DROP);
+                    let in_use = owner.life_state == PlayerLifeState::Alive
+                        && owner.last_spawn_tick != Some(self.demo_tick);
+                    if medigun.is_vaccinator && dropped_a_chunk && in_use {
+                        vaccinator_chunks += 1;
                     }
                 }
-                OWNER_PROP => {
-                    let owner_id = u32::from(i64::try_from(&prop.value).unwrap_or_default() as u8);
-                    self.mediguns
-                        .entry(entity.entity_index.into())
-                        .or_insert_with(|| EntityId::from(owner_id));
+                CHARGE_RELEASE_PROP => {
+                    let released = bool::try_from(&prop.value).unwrap_or_default();
+                    let was_released = std::mem::replace(&mut medigun.charge_released, released);
+
+                    // Only count deploys, not mediguns entering the PVS mid-charge
+                    if released && !was_released && entity.update_type != UpdateType::Enter {
+                        deploys += 1;
+                    }
                 }
                 _ => {}
             }
+        }
+
+        let Some(owner_user_id) = owner.map(|(owner, _)| owner.user_id) else {
+            return;
+        };
+        if let Some(counts) = self.counts(owner_user_id, CountSource::Props) {
+            counts.add(EventStat::Ubercharges, deploys);
+            for _ in 0..vaccinator_chunks {
+                counts.count_vaccinator_chunk();
+            }
+        }
+    }
+
+    fn handle_teleporter(&mut self, entity: &PacketEntity, parser_state: &ParserState) {
+        const BUILDER_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_BaseObject", "m_hBuilder");
+        const OBJECT_MODE_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_BaseObject", "m_iObjectMode");
+        const TIMES_USED_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_ObjectTeleporter", "m_iTimesUsed");
+
+        let teleporter = self.teleporters.entry(entity.entity_index).or_default();
+        if entity.update_type == UpdateType::Enter {
+            // Possibly a new building reusing the entity ID of a destroyed one
+            *teleporter = TeleporterState::default();
+        }
+
+        let mut new_uses = 0;
+        for prop in entity.props(parser_state) {
+            let value = i64::try_from(&prop.value).unwrap_or_default();
+            match prop.identifier {
+                BUILDER_PROP => teleporter.builder = Some(entity_id_from_handle(value)),
+                OBJECT_MODE_PROP => teleporter.is_exit = value == OBJECT_MODE_TELEPORTER_EXIT,
+                TIMES_USED_PROP => {
+                    let times_used = u32::try_from(value).unwrap_or_default();
+                    if let Some(previous) = teleporter.times_used {
+                        new_uses += times_used.saturating_sub(previous);
+                    }
+                    teleporter.times_used = Some(times_used);
+                }
+                _ => {}
+            }
+        }
+
+        // Both ends of a teleporter count each use, so only count exits.
+        if new_uses == 0 || !teleporter.is_exit {
+            return;
+        }
+        let Some(builder) = teleporter
+            .builder
+            .and_then(|builder_id| self.players.get_by_entity_id(builder_id))
+        else {
+            return;
+        };
+        // The game doesn't count the builder's own teleports. The teleported player has
+        // TF_COND_SELECTED_TO_TELEPORT from stepping on the entrance until after the exit
+        // counted the use.
+        if builder.has_cond(PlayerCondition::TF_COND_SELECTED_TO_TELEPORT) {
+            return;
+        }
+        let builder_id = builder.user_id;
+        if let Some(counts) = self.counts(builder_id, CountSource::Props) {
+            counts.add(EventStat::Teleports, new_uses);
         }
     }
 
@@ -1125,9 +1652,30 @@ impl GameDetailsAnalyser {
         const TEAMS_SWITCHED_PROP: SendPropIdentifier =
             SendPropIdentifier::new("DT_TFGameRules", "m_bTeamsSwitched");
 
+        const MATCH_GROUP_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_TFGameRules", "m_nMatchGroupType");
+        const ROUND_STATE_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_TeamplayRoundBasedRules", "m_iRoundState");
+        // gamerules_roundstate_t
+        const GR_STATE_RND_RUNNING: i64 = 4;
+        const GR_STATE_TEAM_WIN: i64 = 5;
+        const GR_STATE_STALEMATE: i64 = 7;
+
         for prop in entity.props(parser_state) {
-            if prop.identifier == TEAMS_SWITCHED_PROP {
-                self.teams_switched = i64::try_from(&prop.value).unwrap_or_default() != 0;
+            let value = i64::try_from(&prop.value).unwrap_or_default();
+            match prop.identifier {
+                TEAMS_SWITCHED_PROP => self.teams_switched = value != 0,
+                // ETFMatchGroup: ladder (2-4), casual (5-7) and event (8) matches are the ones for
+                // which CTFGameRules::IsCompetitiveMode() holds. -1 means no matchmaking.
+                MATCH_GROUP_PROP => self.match_state.matchmaking = (2..=8).contains(&value),
+                // A won or stalemated round ends with its event instead (see `handle_round_end`):
+                // within a tick, this update can come before the events of the round's last kill.
+                ROUND_STATE_PROP => match value {
+                    GR_STATE_RND_RUNNING => self.match_state.round_running = true,
+                    GR_STATE_TEAM_WIN | GR_STATE_STALEMATE => {}
+                    _ => self.match_state.round_running = false,
+                },
+                _ => {}
             }
         }
     }
@@ -1212,6 +1760,8 @@ impl GameDetailsAnalyser {
             Some(UserId::from(event.assister))
         };
         let victim_id = UserId::from(event.user_id);
+
+        self.count_death_stats(event, killer_id, maybe_assister_id, victim_id);
 
         let victim = self.players.get_mut(victim_id);
 
@@ -1363,6 +1913,63 @@ impl GameDetailsAnalyser {
         }
     }
 
+    /// Count the scoreboard stats of a kill. Kills and deaths themselves come from the player
+    /// resource, which also covers the time before recording started.
+    fn count_death_stats(
+        &mut self,
+        event: &PlayerDeathEvent,
+        killer_id: UserId,
+        assister_id: Option<UserId>,
+        victim_id: UserId,
+    ) {
+        // Dead Ringer feign deaths show up in the kill feed, but aren't kills
+        if event.death_flags & DEATH_FLAG_FEIGN_DEATH != 0 {
+            return;
+        }
+
+        // The player resource still counts this kill and death; the scoreboard doesn't
+        if self.match_state.stats_paused() {
+            if killer_id != victim_id {
+                if let Some(killer) = self.players.get_mut(killer_id) {
+                    killer.stats.count_uncounted(ResourceStat::Kills);
+                }
+            }
+            if let Some(victim) = self.players.get_mut(victim_id) {
+                victim.stats.count_uncounted(ResourceStat::Deaths);
+            }
+            return;
+        }
+
+        if killer_id != victim_id {
+            match CustomDamage::from_u16(event.custom_kill) {
+                Some(
+                    CustomDamage::TF_DMG_CUSTOM_HEADSHOT
+                    | CustomDamage::TF_DMG_CUSTOM_HEADSHOT_DECAPITATION,
+                ) => self.count_stat(killer_id, EventStat::Headshots),
+                Some(CustomDamage::TF_DMG_CUSTOM_BACKSTAB) => {
+                    self.count_stat(killer_id, EventStat::Backstabs);
+                }
+                _ => {}
+            }
+            if event.death_flags & DEATH_FLAG_DOMINATION != 0 {
+                self.count_stat(killer_id, EventStat::Dominations);
+            }
+            if event.death_flags & DEATH_FLAG_REVENGE != 0 {
+                self.count_stat(killer_id, EventStat::Revenges);
+            }
+        }
+
+        if let Some(assister_id) = assister_id.filter(|assister_id| *assister_id != victim_id) {
+            self.count_stat(assister_id, EventStat::Assists);
+            if event.death_flags & DEATH_FLAG_ASSISTER_DOMINATION != 0 {
+                self.count_stat(assister_id, EventStat::Dominations);
+            }
+            if event.death_flags & DEATH_FLAG_ASSISTER_REVENGE != 0 {
+                self.count_stat(assister_id, EventStat::Revenges);
+            }
+        }
+    }
+
     fn handle_crossbow_heal_event(&mut self, event: &CrossbowHealEvent) {
         // This event seems to only be present in STV demos.
         // Also, the UserIds in the event use u8s instead of u16s,
@@ -1388,6 +1995,7 @@ impl GameDetailsAnalyser {
             player.class = Class::new(event.class);
             player.team = Team::new(event.team);
             player.last_spawn_tick = Some(self.demo_tick);
+            player.stats.handle_spawn();
         } else {
             trace!("Unknown player with user id {} spawned", event.user_id);
         }
@@ -1420,6 +2028,8 @@ impl GameDetailsAnalyser {
     }
 
     fn handle_round_end(&mut self) {
+        self.match_state.round_running = false;
+        self.players.handle_round_end(self.current_round);
         self.current_round += 1;
         for player in self.players.alive_players_mut() {
             player.handle_life_end(self.teams_switched, self.demo_tick);
@@ -1433,6 +2043,7 @@ impl GameDetailsAnalyser {
 
         for capper_entity_id in event.cappers.as_bytes() {
             let capper_entity_id = EntityId::from(*capper_entity_id as usize);
+            self.count_stat_by_entity_id(capper_entity_id, EventStat::Captures);
             if let Some(capper) = self.players.get_by_entity_id(capper_entity_id) {
                 cappers.push(capper.snapshot());
             }
@@ -1468,46 +2079,103 @@ impl GameDetailsAnalyser {
     }
 }
 
-#[test]
-fn test_parser() {
-    let fallback_path: String = "src/tests/data/demos/test_demo.dem".into();
-    let args: Vec<String> = std::env::args().collect();
-    let path = args
-        .iter()
-        .enumerate()
-        .find(|(_index, arg)| *arg == "--path")
-        .and_then(|(index, _arg)| args.get(index + 1))
-        .unwrap_or(&fallback_path);
+/// The demo analysed by `test_parser` and `test_bincode`.
+/// Set `DEMO_PATH` to analyse a different demo, e.g.
+/// `DEMO_PATH=/path/to/demo.dem cargo test test_parser -- --nocapture`
+#[cfg(test)]
+fn test_demo_path() -> String {
+    std::env::var("DEMO_PATH").unwrap_or_else(|_| "src/tests/data/demos/test_demo.dem".into())
+}
+
+#[cfg(test)]
+fn parse_demo(path: &str) -> (Header, GameSummary) {
     let file = std::fs::read(path).expect("Failed to read file");
     let demo = tf_demo_parser::Demo::new(&file);
     let parser = tf_demo_parser::DemoParser::new_all_with_analyser(
         demo.get_stream(),
         GameDetailsAnalyser::default(),
     );
-    let (header, state) = parser.parse().expect("Parsing failed");
+    parser.parse().expect("Parsing failed")
+}
+
+#[test]
+fn test_parser() {
+    let (header, state) = parse_demo(&test_demo_path());
     println!("HEADER: {header:#?}\nSTATE: {state:#?}");
 }
 
 #[test]
 fn test_bincode() {
-    let fallback_path: String = "src/tests/data/demos/test_demo.dem".into();
-    let args: Vec<String> = std::env::args().collect();
-    let path = args
-        .iter()
-        .enumerate()
-        .find(|(_index, arg)| *arg == "--path")
-        .and_then(|(index, _arg)| args.get(index + 1))
-        .unwrap_or(&fallback_path);
-    let file = std::fs::read(path).expect("Failed to read file");
-    let demo = tf_demo_parser::Demo::new(&file);
-    let parser = tf_demo_parser::DemoParser::new_all_with_analyser(
-        demo.get_stream(),
-        GameDetailsAnalyser::default(),
-    );
-    let (_header, state) = parser.parse().expect("Parsing failed");
+    let (_header, state) = parse_demo(&test_demo_path());
 
     let bytes = bincode::serialize(&state).unwrap();
     let decoded: GameSummary = bincode::deserialize(&bytes).unwrap();
 
     assert_eq!(decoded, state);
+}
+
+/// The scoreboard of the recording player must match the one the server kept.
+/// The expected values are that player's final `m_ScoreData` in the fixture demo.
+#[test]
+fn test_local_player_scoreboard() {
+    let (_header, summary) = parse_demo("src/tests/data/demos/test_demo.dem");
+
+    let local_player = summary
+        .players
+        .iter()
+        .find(|player| player.user_id == summary.local_user_id)
+        .expect("The recording player is missing");
+    let scoreboard = &local_player.scoreboard;
+
+    assert_eq!(local_player.name, "Narcha");
+    assert_eq!(scoreboard.points, 28);
+    assert_eq!(scoreboard.kills, 10);
+    assert_eq!(scoreboard.deaths, 27);
+    assert_eq!(scoreboard.assists, 10);
+    assert_eq!(scoreboard.defenses, 1);
+    assert_eq!(scoreboard.revenges, 1);
+    assert_eq!(scoreboard.damage_dealt, 7160);
+    assert_eq!(scoreboard.captures, 0);
+    assert_eq!(scoreboard.ubercharges, 0);
+}
+
+#[test]
+fn test_reused_entity_slot_belongs_to_new_player() {
+    fn user_info(name: &str, user_id: u16, entity_id: u32) -> UserInfo {
+        UserInfo {
+            entity_id: EntityId::from(entity_id),
+            player_info: tf_demo_parser::demo::data::userinfo::PlayerInfo {
+                name: name.into(),
+                user_id: UserId::from(user_id),
+                steam_id: format!("[U:1:{user_id}]"),
+                ..Default::default()
+            },
+        }
+    }
+
+    let mut players = Players::default();
+    players.insert_or_update_player(user_info("left early", 2, 5));
+    players.insert_or_update_player(user_info("joined late", 7, 5));
+
+    let in_slot = players
+        .get_by_entity_id(EntityId::from(5u32))
+        .expect("Slot 5 is occupied");
+    assert_eq!(in_slot.name, "joined late");
+    assert!(players.get(UserId::from(2u16)).is_some());
+}
+
+#[test]
+fn test_sourcetv_relay_is_not_a_player() {
+    let mut players = Players::default();
+    players.insert_or_update_player(UserInfo {
+        entity_id: EntityId::from(1u32),
+        player_info: tf_demo_parser::demo::data::userinfo::PlayerInfo {
+            name: "SourceTV".into(),
+            user_id: UserId::from(2u16),
+            is_hl_tv: 1,
+            ..Default::default()
+        },
+    });
+
+    assert!(players.get(UserId::from(2u16)).is_none());
 }

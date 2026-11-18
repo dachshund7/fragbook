@@ -67,7 +67,7 @@ impl Demo {
         tags: Vec<String>,
         metadata: &fs::Metadata,
     ) -> Self {
-        let is_stv = header.server.is_empty();
+        let is_stv = is_stv_header(&header);
 
         Self {
             name,
@@ -112,6 +112,14 @@ pub struct DemoJsonFileSer<'a> {
 pub struct DemoJsonFileDe {
     pub events: Option<Vec<DemoEvent>>,
     pub tags: Option<Vec<String>>,
+}
+
+/// Whether a demo was recorded by SourceTV, judging by its header.
+///
+/// SourceTV writes the fixed client name "SourceTV Demo". Its server field holds the server's
+/// name, which is empty only in some older demos.
+pub fn is_stv_header(header: &tf_demo_parser::demo::header::Header) -> bool {
+    header.nick == "SourceTV Demo" || header.server.is_empty()
 }
 
 /// Read the header of the demo file at `path`.

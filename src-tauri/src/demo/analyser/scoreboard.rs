@@ -141,6 +141,12 @@ pub struct StatSources {
 
 /// A `CTFPlayerResource` value, continued across the player's reconnects.
 ///
+/// The sum of `terms`, which stops at `u32::MAX` rather than overflowing: the values come from the
+/// demo, and a damaged one can hold anything
+fn saturating_sum(terms: impl IntoIterator<Item = u32>) -> u32 {
+    terms.into_iter().fold(0, u32::saturating_add)
+}
+
 /// Per-round arrays drop to 0 when a round starts; each drop closes a segment whose last value
 /// is kept. Match totals are taken as they are, as they can legitimately decrease: the frag count
 /// goes down by one for a kill credited on a teammate (`CTeamplayRules::IPointsForKill`).
@@ -153,18 +159,18 @@ struct ResourceCounter {
 impl ResourceCounter {
     fn observe(&mut self, value: u32, sum_across_drops: bool) {
         if sum_across_drops && value < self.current {
-            self.closed += self.current;
+            self.closed = self.closed.saturating_add(self.current);
         }
         self.current = value;
     }
 
     fn total(self) -> u32 {
-        self.closed + self.current
+        self.closed.saturating_add(self.current)
     }
 
     /// Keep the current value, and count the next ones from 0
     fn close_segment(&mut self) {
-        self.closed += self.current;
+        self.closed = self.closed.saturating_add(self.current);
         self.current = 0;
     }
 }
@@ -183,7 +189,8 @@ impl Counts {
     }
 
     pub fn add(&mut self, stat: EventStat, amount: u32) {
-        self.stats[stat as usize] += amount;
+        let count = &mut self.stats[stat as usize];
+        *count = count.saturating_add(amount);
     }
 
     /// Count a released Vaccinator chunk
@@ -307,22 +314,24 @@ impl StatTracker {
     /// the player's stats were recorded; points from before the demo would count as captures.
     fn escort_captures(&self, scoreboard: &Scoreboard) -> u32 {
         let per_600 = |stat| self.resource(stat) / 600;
-        let explained = scoreboard.kills
-            + 2 * scoreboard.captures
-            + scoreboard.defenses
-            + scoreboard.buildings_destroyed
-            + scoreboard.headshots / 2
-            + scoreboard.backstabs
-            + scoreboard.assists / 2
-            + scoreboard.teleports / 2
-            + scoreboard.ubercharges
-            + scoreboard.revenges
-            + scoreboard.bonus_points
-            + per_600(ResourceStat::Healing)
-            + per_600(ResourceStat::Damage)
-            + per_600(ResourceStat::DamageAssist)
-            + per_600(ResourceStat::HealingAssist)
-            + per_600(ResourceStat::DamageBlocked);
+        let explained = saturating_sum([
+            scoreboard.kills,
+            scoreboard.captures.saturating_mul(2),
+            scoreboard.defenses,
+            scoreboard.buildings_destroyed,
+            scoreboard.headshots / 2,
+            scoreboard.backstabs,
+            scoreboard.assists / 2,
+            scoreboard.teleports / 2,
+            scoreboard.ubercharges,
+            scoreboard.revenges,
+            scoreboard.bonus_points,
+            per_600(ResourceStat::Healing),
+            per_600(ResourceStat::Damage),
+            per_600(ResourceStat::DamageAssist),
+            per_600(ResourceStat::HealingAssist),
+            per_600(ResourceStat::DamageBlocked),
+        ]);
 
         scoreboard.points.saturating_sub(explained) / 2
     }
@@ -331,7 +340,9 @@ impl StatTracker {
         let mut scoreboard = self.counted_scoreboard(sources);
 
         if sources.infer_escort_captures && !self.missed_stats_before_recording {
-            scoreboard.captures += self.escort_captures(&scoreboard);
+            scoreboard.captures = scoreboard
+                .captures
+                .saturating_add(self.escort_captures(&scoreboard));
         }
 
         scoreboard
@@ -359,10 +370,12 @@ impl StatTracker {
             // The scoreboard shows bonus points divided by TF_SCORE_BONUS_POINT_DIVISOR,
             // and support is CTFGameRules::CalcPlayerSupportScore.
             bonus_points: bonus / 10,
-            support: self.resource(ResourceStat::DamageAssist)
-                + self.resource(ResourceStat::HealingAssist)
-                + self.resource(ResourceStat::DamageBlocked)
-                + bonus * 25,
+            support: saturating_sum([
+                self.resource(ResourceStat::DamageAssist),
+                self.resource(ResourceStat::HealingAssist),
+                self.resource(ResourceStat::DamageBlocked),
+                bonus.saturating_mul(25),
+            ]),
             damage_dealt: self.resource(ResourceStat::Damage),
         }
     }

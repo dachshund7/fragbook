@@ -1,6 +1,6 @@
-use num_derive::{FromPrimitive, ToPrimitive};
+use num_derive::FromPrimitive;
 
-#[derive(Debug, Clone, Copy, FromPrimitive, ToPrimitive, PartialEq)]
+#[derive(Debug, Clone, Copy, FromPrimitive, PartialEq)]
 #[expect(
     non_camel_case_types,
     reason = "named after the constants in the TF2 source code"

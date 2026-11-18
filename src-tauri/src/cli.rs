@@ -1,10 +1,8 @@
 use std::sync::Arc;
 
 use clap::Parser;
-use serde::Serialize;
 
-#[derive(Parser, Serialize)]
+#[derive(Parser)]
 pub(crate) struct Args {
-    #[arg()]
     pub file: Option<Arc<str>>,
 }

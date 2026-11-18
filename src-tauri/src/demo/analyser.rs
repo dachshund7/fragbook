@@ -221,7 +221,7 @@ enum ResourceProp {
     Stat(ResourceStat),
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, FromPrimitive)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, FromPrimitive)]
 pub enum PlayerLifeState {
     #[default]
     Alive = 0,
@@ -536,7 +536,8 @@ impl PlayerState {
 
     fn handle_life_end(&mut self, teams_switched: bool, tick: DemoTick) {
         if let Some(last_spawn_tick) = self.last_spawn_tick {
-            let life_duration = u32::from(tick - last_spawn_tick) as usize;
+            // Saturating, should a damaged demo's ticks run backwards
+            let life_duration = u32::from(tick).saturating_sub(u32::from(last_spawn_tick)) as usize;
 
             let team = if teams_switched {
                 match self.team {
@@ -777,14 +778,6 @@ impl Players {
             if player.name != name {
                 trace!("{user_id:?}: name changed from {} to {name}", player.name);
                 player.name = name;
-            }
-            if player.user_id != user_id {
-                trace!(
-                    "{user_id:?}: user_id changed from {:?} to {user_id:?}",
-                    player.user_id
-                );
-                self.aliases.insert(user_id, player.user_id);
-                player.user_id = user_id;
             }
             if player.entity_id != entity_id {
                 trace!(
@@ -1647,7 +1640,9 @@ impl GameDetailsAnalyser {
     /// Pass `None` to compare all of them.
     fn apply_pending_score_data(&mut self, now: Option<DemoTick>) {
         while let Some(snapshot) = self.pending_score_data.front() {
-            if now.is_some_and(|now| snapshot.tick + SCORE_DATA_DELAY_TICKS > u32::from(now)) {
+            if now.is_some_and(|now| {
+                snapshot.tick.saturating_add(SCORE_DATA_DELAY_TICKS) > u32::from(now)
+            }) {
                 break;
             }
             let PendingScoreData {
@@ -1807,7 +1802,7 @@ impl GameDetailsAnalyser {
             *teleporter = TeleporterState::default();
         }
 
-        let mut new_uses = 0;
+        let mut new_uses: u32 = 0;
         for prop in entity_props(entity, parser_state) {
             let value = i64::try_from(&prop.value).unwrap_or_default();
             match prop.identifier {
@@ -1816,7 +1811,7 @@ impl GameDetailsAnalyser {
                 TIMES_USED_PROP => {
                     let times_used = u32::try_from(value).unwrap_or_default();
                     if let Some(previous) = teleporter.times_used {
-                        new_uses += times_used.saturating_sub(previous);
+                        new_uses = new_uses.saturating_add(times_used.saturating_sub(previous));
                     }
                     teleporter.times_used = Some(times_used);
                 }
@@ -1851,27 +1846,15 @@ impl GameDetailsAnalyser {
         const TEAM_SCORE_PROP: SendPropIdentifier = SendPropIdentifier::new("DT_Team", "m_iScore");
 
         for prop in entity_props(entity, parser_state) {
-            #[expect(
-                clippy::cast_sign_loss,
-                clippy::cast_possible_truncation,
-                reason = "team numbers and scores are small and non-negative"
-            )]
+            let value = i64::try_from(&prop.value).unwrap_or_default();
             match prop.identifier {
-                TEAM_NUM_PROP => {
-                    let team_num = i64::try_from(&prop.value).unwrap_or_default() as u8;
-
-                    match Team::try_from(team_num).unwrap_or(Team::Other) {
-                        Team::Red => {
-                            self.red_team_entity_id = entity.entity_index;
-                        }
-                        Team::Blue => {
-                            self.blue_team_entity_id = entity.entity_index;
-                        }
-                        _ => {}
-                    }
-                }
+                TEAM_NUM_PROP => match Team::new(value) {
+                    Team::Red => self.red_team_entity_id = entity.entity_index,
+                    Team::Blue => self.blue_team_entity_id = entity.entity_index,
+                    _ => {}
+                },
                 TEAM_SCORE_PROP => {
-                    let score = i64::try_from(&prop.value).unwrap_or_default() as u32;
+                    let score = u32::try_from(value).unwrap_or_default();
                     if entity.entity_index == self.red_team_entity_id {
                         self.red_team_score = score;
                     } else if entity.entity_index == self.blue_team_entity_id {

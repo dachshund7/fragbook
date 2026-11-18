@@ -41,7 +41,7 @@ pub struct DemoEvent {
     pub tick: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Demo {
     pub name: String,

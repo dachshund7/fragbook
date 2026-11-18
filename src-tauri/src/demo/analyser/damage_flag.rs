@@ -1,9 +1,12 @@
-use num_derive::{FromPrimitive, ToPrimitive};
-
-#[derive(Debug, Clone, Copy, FromPrimitive, ToPrimitive, PartialEq)]
+/// The bits of `player_death`'s `damage_bits`, in order, so that a variant's position is its bit
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[expect(
     non_camel_case_types,
     reason = "named after the constants in the TF2 source code"
+)]
+#[expect(
+    dead_code,
+    reason = "the whole table of the game's bits, of which the analyser reads only a few"
 )]
 pub enum DamageFlag {
     DMG_CRUSH,

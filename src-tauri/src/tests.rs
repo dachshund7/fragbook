@@ -2,25 +2,18 @@ use crate::demo::{Demo, read_demo};
 
 #[test]
 fn test_demo_loading() {
-    use crate::demo::{DemoEvent, DemoEventType, read_demo_names_in_directory};
-    use std::path::Path;
+    use crate::demo::{DemoEvent, DemoEventType, read_demo_paths_in_directory};
 
-    let demo_dir_path = Path::new("src/tests/data/demos");
-
-    let demo_names = read_demo_names_in_directory(demo_dir_path.to_str().unwrap())
-        .expect("Failed to read directory");
+    let demo_paths =
+        read_demo_paths_in_directory("src/tests/data/demos").expect("Failed to read directory");
 
     // Out of the four directory entries with the `.dem` extension,
     // one is a directory and should be ignored.
-    assert_eq!(demo_names.len(), 3);
+    assert_eq!(demo_paths.len(), 3);
 
-    let demos = demo_names
+    let demos = demo_paths
         .iter()
-        .filter_map(|demo_name| {
-            let demo_path = demo_dir_path.join(demo_name).with_extension("dem");
-
-            read_demo(demo_path.to_str().unwrap()).ok()
-        })
+        .filter_map(|demo_path| read_demo(demo_path).ok())
         .collect::<Vec<Demo>>();
 
     // Only one of the four entries in the directory is a valid demo.
@@ -65,4 +58,24 @@ fn test_json_read_and_write() {
     assert_eq!(old_file_content, new_file_content);
 
     std::fs::remove_file(json_path_new).unwrap();
+}
+
+#[test]
+fn test_demo_paths_keep_dots_in_names() {
+    use crate::demo::read_demo_paths_in_directory;
+
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["match v1.2.dem", "plain.dem", "notes.txt"] {
+        std::fs::write(dir.path().join(name), b"").unwrap();
+    }
+    std::fs::create_dir(dir.path().join("folder.dem")).unwrap();
+
+    let mut demo_paths = read_demo_paths_in_directory(dir.path().to_str().unwrap()).unwrap();
+    demo_paths.sort();
+
+    let expected = ["match v1.2.dem", "plain.dem"].map(|name| {
+        let path = dir.path().join(name);
+        path.into_os_string().into_string().unwrap()
+    });
+    assert_eq!(demo_paths, expected);
 }

@@ -192,9 +192,12 @@ pub fn read_demo(path: &str) -> Result<Demo> {
     ))
 }
 
-/// Find all .dem files in the directory at `dir_path`
-/// and return their file stem (name without extension)
-pub fn read_demo_names_in_directory(dir_path: &str) -> Result<Vec<String>> {
+/// Find all .dem files in the directory at `dir_path` and return their paths, leaving out paths
+/// that aren't valid UTF-8
+///
+/// The paths are the directory entries' own. Rebuilding one from the file stem would cut a name
+/// like `match v1.2.dem` at its last dot.
+pub fn read_demo_paths_in_directory(dir_path: &str) -> Result<Vec<String>> {
     let dir_iterator = read_dir(dir_path)?;
 
     let mut demos = Vec::new();
@@ -205,9 +208,9 @@ pub fn read_demo_names_in_directory(dir_path: &str) -> Result<Vec<String>> {
     {
         let path = dir_entry.path();
         if path.extension() == Some(OsStr::new("dem"))
-            && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+            && let Ok(path) = path.into_os_string().into_string()
         {
-            demos.push(stem.into());
+            demos.push(path);
         }
     }
 
@@ -218,25 +221,15 @@ pub fn read_demos_in_directory(
     dir_path: &str,
     demo_cache: &mut DemoMetadataCache,
 ) -> Result<Vec<Arc<Demo>>> {
-    read_demo_names_in_directory(dir_path).map(|demos| {
-        demos
+    read_demo_paths_in_directory(dir_path).map(|demo_paths| {
+        demo_paths
             .iter()
-            .filter_map(|demo_name| {
-                let demo_path = PathBuf::from(dir_path)
-                    .join(demo_name)
-                    .with_extension("dem");
+            .filter_map(|demo_path| match demo_cache.get_demo(demo_path) {
+                Ok(demo) => Some(demo),
+                Err(error) => {
+                    log::warn!("Could not load demo at {demo_path}: {error}");
 
-                // Safety: The PathBuf is constructed only from valid UTF-8 strings,
-                // thus as_str will always succeed
-                let demo_path_str = demo_path.to_str().unwrap();
-
-                match demo_cache.get_demo(demo_path_str) {
-                    Ok(demo) => Some(demo),
-                    Err(error) => {
-                        log::warn!("Could not load demo at {demo_path_str}: {error}");
-
-                        None
-                    }
+                    None
                 }
             })
             .collect()

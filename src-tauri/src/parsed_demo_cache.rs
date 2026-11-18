@@ -47,14 +47,17 @@ impl ParsedDemoCache {
             hasher.finish()
         };
 
-        let name = demo_path
+        // Appended rather than set with `set_extension`, which would replace whatever follows
+        // the stem's last dot, giving `match v1.2.dem` and `match v1.3.dem` the same key
+        let mut name = demo_path
             .as_ref()
             .file_stem()
-            .ok_or_else(|| Error::InvalidFilename(demo_path.as_ref().to_owned()))?;
+            .ok_or_else(|| Error::InvalidFilename(demo_path.as_ref().to_owned()))?
+            .to_owned();
+        name.push(".bin");
 
         let mut key = PathBuf::from(format!("{parent_dir_hash:x}"));
         key.push(name);
-        key.set_extension("bin");
 
         Ok(key)
     }
@@ -187,5 +190,14 @@ mod tests {
         let key = ParsedDemoCache::cache_key("demos/2024-01-01_20-00-00.dem").unwrap();
 
         assert_eq!(Path::new("d0f4dd6d9352e6a6/2024-01-01_20-00-00.bin"), key);
+    }
+
+    #[test]
+    fn test_cache_key_keeps_dots_in_names() {
+        let key = |path| ParsedDemoCache::cache_key(path).unwrap();
+
+        assert_ne!(key("demos/match v1.2.dem"), key("demos/match v1.3.dem"));
+        assert!(key("demos/match v1.2.dem").ends_with("match v1.2.bin"));
+        assert!(key("demos/.dem").ends_with(".dem.bin"));
     }
 }

@@ -9,7 +9,7 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "src"),
+      "@": path.resolve(import.meta.dirname, "src"),
     },
   },
   css: {
@@ -37,5 +37,9 @@ export default defineConfig({
     minify: !process.env.TAURI_ENV_DEBUG ? "oxc" : false,
     // produce sourcemaps for debug builds
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
+    // The bundle is loaded from disk by the Tauri webview, not over a network,
+    // so a single large chunk costs nothing. The limit still catches a sudden
+    // jump in size (the bundle is ~1 MB today).
+    chunkSizeWarningLimit: 1500,
   },
 });

@@ -12,6 +12,7 @@ use tauri_plugin_log::{
     Target, TargetKind,
     fern::colors::{Color, ColoredLevelConfig},
 };
+use tauri_plugin_window_state::StateFlags;
 
 use background_analysis::BackgroundAnalysis;
 use cli::Args;
@@ -106,6 +107,11 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(build_log_plugin())
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED)
+                .build(),
+        )
         .manage(args)
         .setup(|app| {
             let cache_path = app

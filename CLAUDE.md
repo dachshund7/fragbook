@@ -44,6 +44,7 @@ Fixtures live in `src-tauri/src/tests/data/demos/`, and test paths are relative 
 
 - Logs: stdout and `~/.local/share/com.demomanapp.demoman/logs/logs.log`. Debug builds log at trace level, including each demo command invocation under the `IPC` target. The frontend logs through `@tauri-apps/plugin-log` rather than `console`.
 - Parsed-demo cache: `~/.cache/com.demomanapp.demoman/parsed/`, or `parsed-dev/` for debug builds, so that a dev build and an installed release don't delete each other's entries.
+- Window size, position and maximized state: `~/.config/com.demomanapp.demoman/.window-state.json`, written by `tauri-plugin-window-state` on a normal exit and shared by dev and release builds. Delete it to get the default size from `tauri.conf.json` back.
 
 ## Architecture
 

@@ -63,7 +63,7 @@ Rust types that cross the boundary are mirrored by hand in `src/demo.ts`. The se
 ### Two tiers of demo data
 
 - **`Demo`** (list view): header fields plus events and tags. `read_demo` reads only the fixed-size demo header and the sidecar JSON, so it is cheap. `DemoMetadataCache` (`demo_cache.rs`) holds these in memory by path for the life of the process, behind a `tauri::async_runtime::Mutex` in Tauri managed state. Tag, event, rename and delete operations all go through this cache to keep it in sync with disk. It never re-reads a file it already holds, so edits made outside the app are not seen until restart. The `get_known_*` autocomplete commands are computed from whatever the cache currently holds.
-- **`GameSummary`** (details view): players, scoreboards and highlights from a full parse by `GameDetailsAnalyser` (`demo/analyser/mod.rs`), a `tf_demo_parser::MessageHandler`. `ParsedDemoCache` stores the result on disk as bincode, at `parsed/<hash of parent dir>/<name>.bin` in the app cache dir. An entry is used only if its header (demo path, app version, mtime, file size) still matches.
+- **`GameSummary`** (details view): players, scoreboards and highlights from a full parse by `GameDetailsAnalyser` (`demo/analyser.rs`), a `tf_demo_parser::MessageHandler`. `ParsedDemoCache` stores the result on disk as bincode, at `parsed/<hash of parent dir>/<name>.bin` in the app cache dir. An entry is used only if its header (demo path, app version, mtime, file size) still matches.
 
 Consequences of the bincode cache:
 
@@ -91,9 +91,9 @@ Events (bookmarks, killstreaks) and tags live in `<name>.json` next to `<name>.d
 
 ### Search filters
 
-Sorting and filtering run in Rust (`demo/mod.rs`): filters of the same kind are OR-ed, different kinds are AND-ed, and `Not` excludes. The query language (`type:`, `event:`, `name:`, `map:`, `player:`, `tag:`, `has:`, a `!` prefix to negate, quotes and backslash escapes, everything else free text) is tokenized in `src/routes/demos/demoDir/KeyValueQueryLanguage.tsx`.
+Sorting and filtering run in Rust (`demo.rs`): filters of the same kind are OR-ed, different kinds are AND-ed, and `Not` excludes. The query language (`type:`, `event:`, `name:`, `map:`, `player:`, `tag:`, `has:`, a `!` prefix to negate, quotes and backslash escapes, everything else free text) is tokenized in `src/routes/demos/demoDir/KeyValueQueryLanguage.tsx`.
 
-Adding a filter key touches `filterKeys` in that file, `tokenToDemoFilter` and `filterPatterns` in `demoDir/index.tsx`, `DemoFilter` in `src/demo.ts`, and `Filter`/`Filters` in `demo/mod.rs`.
+Adding a filter key touches `filterKeys` in that file, `tokenToDemoFilter` and `filterPatterns` in `demoDir/index.tsx`, `DemoFilter` in `src/demo.ts`, and `Filter`/`Filters` in `demo.rs`.
 
 ### RCON
 

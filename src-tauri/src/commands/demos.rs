@@ -1,17 +1,14 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use tauri::{State, async_runtime::Mutex};
 
 use crate::{
     demo::{
         Demo, DemoEvent, Filter, SortKey, analyser::GameSummary, error::Result, filter_demos,
-        read_demo_details, read_demos_in_directory, sort_demos,
+        read_demos_in_directory, sort_demos,
     },
     demo_cache::DemoMetadataCache,
-    parsed_demo_cache::ParsedDemoCache,
+    game_summaries::GameSummaries,
 };
 
 /// Log the invocation of a tauri command
@@ -124,14 +121,14 @@ pub async fn delete_demo(
     demo_path: &str,
     trash: bool,
     demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-    disk_cache: State<'_, Arc<ParsedDemoCache>>,
+    game_summaries: State<'_, Arc<GameSummaries>>,
 ) -> Result<()> {
     log_command!("delete_demo {demo_path}");
 
     let mut demo_cache = demo_cache.lock().await;
 
     demo_cache.delete(demo_path, trash)?;
-    remove_parsed_demo(&disk_cache, demo_path).await;
+    remove_parsed_demo(&game_summaries, demo_path).await;
 
     Ok(())
 }
@@ -141,14 +138,14 @@ pub async fn rename_demo(
     demo_path: &str,
     new_path: &str,
     demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-    disk_cache: State<'_, Arc<ParsedDemoCache>>,
+    game_summaries: State<'_, Arc<GameSummaries>>,
 ) -> Result<()> {
     log_command!("rename_demo {demo_path} {new_path}");
 
     let mut demo_cache = demo_cache.lock().await;
 
     demo_cache.rename(demo_path, new_path).await?;
-    remove_parsed_demo(&disk_cache, demo_path).await;
+    remove_parsed_demo(&game_summaries, demo_path).await;
 
     Ok(())
 }
@@ -156,11 +153,11 @@ pub async fn rename_demo(
 /// Removes the cache entry of a demo that was renamed or deleted. A failure is only logged: the
 /// command has already changed the demo itself, and a stale entry is never used, since its header
 /// names the old path.
-async fn remove_parsed_demo(disk_cache: &Arc<ParsedDemoCache>, demo_path: &str) {
-    let disk_cache = Arc::clone(disk_cache);
+async fn remove_parsed_demo(game_summaries: &Arc<GameSummaries>, demo_path: &str) {
+    let game_summaries = Arc::clone(game_summaries);
     let path = PathBuf::from(demo_path);
 
-    match tauri::async_runtime::spawn_blocking(move || disk_cache.remove(&path)).await {
+    match tauri::async_runtime::spawn_blocking(move || game_summaries.cache().remove(&path)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => log::error!("Could not remove the cache entry of {demo_path}: {error}"),
         Err(error) => log::error!("Could not remove the cache entry of {demo_path}: {error}"),
@@ -182,43 +179,9 @@ pub async fn get_demo(
 #[tauri::command]
 pub async fn get_demo_details(
     demo_path: &str,
-    disk_cache: State<'_, Arc<ParsedDemoCache>>,
-) -> Result<GameSummary> {
+    game_summaries: State<'_, Arc<GameSummaries>>,
+) -> Result<Arc<GameSummary>> {
     log_command!("get_demo_details {}", demo_path);
 
-    // Parsing takes seconds of CPU time, which would hold up other commands on the async runtime.
-    // Run on the blocking pool, where a panic in the analyser also becomes an error, rather than a
-    // promise that never settles.
-    let disk_cache = Arc::clone(&disk_cache);
-    let path = PathBuf::from(demo_path);
-
-    tauri::async_runtime::spawn_blocking(move || load_or_parse(&disk_cache, &path)).await?
-}
-
-/// Reads the demo's summary from the cache, or parses the demo and stores the result
-fn load_or_parse(disk_cache: &ParsedDemoCache, demo_path: &Path) -> Result<GameSummary> {
-    let display_path = demo_path.display();
-
-    match disk_cache.get(demo_path) {
-        Ok(Some(game_summary)) => {
-            log::trace!("cache hit for {display_path}");
-
-            return Ok(game_summary);
-        }
-        Ok(None) => {
-            log::trace!("cache miss for {display_path}");
-        }
-        Err(error) => {
-            log::warn!("could not read demo cache entry for {display_path}: {error}");
-        }
-    }
-
-    let (game_summary, stamp) = read_demo_details(demo_path)?;
-
-    if let Err(error) = disk_cache.insert(demo_path, stamp, &game_summary) {
-        // Log the error, but don't fail the entire operation
-        log::error!("Could not insert cache entry: {error}");
-    }
-
-    Ok(game_summary)
+    game_summaries.get(PathBuf::from(demo_path)).await
 }

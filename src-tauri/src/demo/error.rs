@@ -27,6 +27,9 @@ pub enum Error {
     /// A blocking task panicked, or the runtime shut down before it finished
     #[error("background task failed: {0}")]
     Task(#[from] tauri::Error),
+    /// The error that another caller's parse of the same demo ended with
+    #[error("{0}")]
+    Shared(String),
 }
 
 impl From<disk_cache::Error> for Error {

@@ -15,6 +15,7 @@ use tauri_plugin_log::{
 
 use cli::Args;
 use demo_cache::DemoMetadataCache;
+use game_summaries::GameSummaries;
 use parsed_demo_cache::ParsedDemoCache;
 
 mod cli;
@@ -22,6 +23,7 @@ mod commands;
 mod demo;
 mod demo_cache;
 mod disk_cache;
+mod game_summaries;
 mod parsed_demo_cache;
 mod std_ext;
 mod thread_priority;
@@ -63,13 +65,13 @@ fn build_log_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 }
 
 /// Removes stale parsed-demo cache entries, on a thread of its own at a low priority
-fn clean_up_in_background(parsed_demo_cache: Arc<ParsedDemoCache>) -> std::io::Result<()> {
+fn clean_up_in_background(game_summaries: Arc<GameSummaries>) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("cache-cleanup".into())
         .spawn(move || {
             thread_priority::lower_for_background_work();
 
-            match parsed_demo_cache.clean_up() {
+            match game_summaries.cache().clean_up() {
                 Ok(counts) => log::info!(
                     "Cleaned up the parsed-demo cache: kept {}, removed {}",
                     counts.kept,
@@ -120,10 +122,12 @@ fn main() {
             } else {
                 "parsed"
             };
-            let parsed_demo_cache = Arc::new(ParsedDemoCache::new(cache_path.join(parsed_dir)));
-            clean_up_in_background(Arc::clone(&parsed_demo_cache))?;
+            let game_summaries = Arc::new(GameSummaries::new(ParsedDemoCache::new(
+                cache_path.join(parsed_dir),
+            )));
+            clean_up_in_background(Arc::clone(&game_summaries))?;
 
-            app.manage(parsed_demo_cache);
+            app.manage(game_summaries);
             app.manage(Mutex::new(DemoMetadataCache::new()));
 
             Ok(())

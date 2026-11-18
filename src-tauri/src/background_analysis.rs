@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use serde::Serialize;
+
 use crate::{
     demo::{Demo, Error},
     game_summaries::{Claim, GameSummaries},
@@ -33,6 +35,18 @@ use crate::{
 /// How long after its last change a demo is left alone. TF2 may still be recording it, and writes
 /// the header last.
 const MIN_AGE: Duration = Duration::from_mins(1);
+
+/// How often progress is reported at most
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What the demo list's bottom bar shows
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Progress {
+    /// Demos queued or being analysed. Demos found in the cache count as done once checked.
+    pub left: usize,
+    /// Whether analysis is paused while TF2 is running
+    pub paused: bool,
+}
 
 pub struct BackgroundAnalysis {
     shared: Arc<Shared>,
@@ -51,6 +65,9 @@ struct Shared {
     /// so no wakeup is lost.
     wake: Condvar,
 
+    /// Notified whenever the [`Progress`] may have changed
+    progress_changed: Condvar,
+
     /// Whether analysis is enabled and not paused, mirrored from `state` for the check after each
     /// packet of a parse. Written only while holding the `state` lock.
     running: AtomicBool,
@@ -68,6 +85,9 @@ struct State {
     /// The demos left to analyse, by folder, the folder listed last first. A folder stays when it
     /// has no demos left, which keeps its place for demos put back into it.
     folders: VecDeque<Folder>,
+
+    /// Demos taken by workers that haven't finished with them
+    in_progress: usize,
 }
 
 struct Folder {
@@ -109,11 +129,18 @@ enum Analysed {
 impl BackgroundAnalysis {
     /// Starts the workers. They wait until [`Self::set_enabled`] turns analysis on, so that it
     /// never runs for a user who turned it off, even before the frontend has said so.
-    pub fn start(summaries: Arc<GameSummaries>) -> std::io::Result<Self> {
+    ///
+    /// `on_progress` is called on a thread of its own whenever the progress changes, at most every
+    /// [`PROGRESS_INTERVAL`]. The last state is always reported.
+    pub fn start(
+        summaries: Arc<GameSummaries>,
+        on_progress: impl Fn(Progress) + Send + 'static,
+    ) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
             summaries,
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
+            progress_changed: Condvar::new(),
             running: AtomicBool::new(false),
         });
 
@@ -125,7 +152,16 @@ impl BackgroundAnalysis {
                 .spawn(move || shared.work())?;
         }
 
+        let reporter = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("background-analysis-progress".into())
+            .spawn(move || reporter.report_progress(on_progress))?;
+
         Ok(Self { shared })
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.shared.state().progress()
     }
 
     /// Queues the demos of the folder at `dir_path` that weren't queued before this session, and
@@ -149,6 +185,7 @@ impl BackgroundAnalysis {
 
         if added {
             self.shared.wake.notify_all();
+            self.shared.progress_changed.notify_all();
         }
     }
 
@@ -192,6 +229,7 @@ impl Shared {
         drop(state);
 
         self.wake.notify_all();
+        self.progress_changed.notify_all();
     }
 
     fn work(&self) {
@@ -204,11 +242,34 @@ impl Shared {
             log::trace!(target: "BACKGROUND", "{}: {analysed:?}", path.display());
 
             let mut state = self.state();
+            state.in_progress -= 1;
             match analysed {
                 Analysed::Done | Analysed::Failed => {}
                 Analysed::Abandoned => state.put_back(path, None),
                 Analysed::TooNew(not_before) => state.put_back(path, Some(not_before)),
             }
+            drop(state);
+
+            self.progress_changed.notify_all();
+        }
+    }
+
+    fn report_progress(&self, on_progress: impl Fn(Progress)) {
+        // Nothing is queued at the start, so there's nothing to report until something is
+        let mut reported = Progress::default();
+
+        loop {
+            let progress = self
+                .progress_changed
+                .wait_while(self.state(), |state| state.progress() == reported)
+                .unwrap_or_else(PoisonError::into_inner)
+                .progress();
+
+            on_progress(progress);
+            reported = progress;
+
+            // Changes in the meantime are reported after this, so the last state always is
+            thread::sleep(PROGRESS_INTERVAL);
         }
     }
 
@@ -224,7 +285,10 @@ impl Shared {
             };
 
             state = match next {
-                Next::Analyse(path) => return path,
+                Next::Analyse(path) => {
+                    state.in_progress += 1;
+                    return path;
+                }
                 Next::WaitUntil(when) => {
                     let timeout = when.saturating_duration_since(Instant::now());
 
@@ -382,9 +446,15 @@ impl State {
     }
 
     /// The number of demos queued
-    #[cfg(test)]
     fn queued(&self) -> usize {
         self.folders.iter().map(|folder| folder.demos.len()).sum()
+    }
+
+    fn progress(&self) -> Progress {
+        Progress {
+            left: self.queued() + self.in_progress,
+            paused: self.paused,
+        }
     }
 }
 
@@ -398,7 +468,9 @@ mod tests {
         time::{Duration, Instant, SystemTime},
     };
 
-    use super::{Analysed, BackgroundAnalysis, Next, State};
+    use std::sync::Mutex;
+
+    use super::{Analysed, BackgroundAnalysis, Next, Progress, State};
     use crate::{
         demo::{FileStamp, analyser::GameSummary},
         game_summaries::{Claim, GameSummaries},
@@ -532,7 +604,20 @@ mod tests {
         }
 
         fn analysis(&self) -> BackgroundAnalysis {
-            BackgroundAnalysis::start(Arc::clone(&self.summaries)).unwrap()
+            BackgroundAnalysis::start(Arc::clone(&self.summaries), |_| {}).unwrap()
+        }
+
+        /// A file an hour old that isn't a demo, with an empty summary in the cache
+        fn cached(&self, name: &str) -> PathBuf {
+            let path = self.not_a_demo(name);
+            let stamp = FileStamp::of(&fs::metadata(&path).unwrap());
+
+            self.summaries
+                .cache()
+                .insert(&path, stamp, &GameSummary::default())
+                .unwrap();
+
+            path
         }
 
         /// A copy of the test demo, an hour old
@@ -620,13 +705,7 @@ mod tests {
         let analysis = fixture.analysis();
 
         // Not a demo, so only the cache can make it count as done
-        let path = fixture.not_a_demo("cached.dem");
-        let stamp = FileStamp::of(&fs::metadata(&path).unwrap());
-        fixture
-            .summaries
-            .cache()
-            .insert(&path, stamp, &GameSummary::default())
-            .unwrap();
+        let path = fixture.cached("cached.dem");
 
         assert_eq!(analysis.shared.analyse(&path), Analysed::Done);
     }
@@ -675,5 +754,44 @@ mod tests {
         assert!(eventually(|| analysis.shared.state().queued() == 0));
         fixture.enqueue(&analysis, &[&path]);
         assert_eq!(analysis.shared.state().queued(), 0);
+    }
+
+    #[test]
+    fn test_progress() {
+        let fixture = Fixture::new();
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let analysis = {
+            let reports = Arc::clone(&reports);
+            BackgroundAnalysis::start(Arc::clone(&fixture.summaries), move |progress| {
+                reports.lock().unwrap().push(progress);
+            })
+            .unwrap()
+        };
+        let last_report = || reports.lock().unwrap().last().copied();
+
+        let first = fixture.cached("first.dem");
+        let second = fixture.cached("second.dem");
+        fixture.enqueue(&analysis, &[&first, &second]);
+        analysis.shared.progress_changed.notify_all();
+
+        let queued = Progress {
+            left: 2,
+            paused: false,
+        };
+        assert_eq!(analysis.progress(), queued);
+        assert!(eventually(|| last_report() == Some(queued)));
+
+        // Demos in the cache count as done once checked, and the last state is reported
+        analysis.set_enabled(true);
+        assert!(eventually(|| last_report() == Some(Progress::default())));
+        assert_eq!(analysis.progress(), Progress::default());
+
+        analysis.set_paused(true);
+        let paused = Progress {
+            left: 0,
+            paused: true,
+        };
+        assert!(eventually(|| last_report() == Some(paused)));
+        assert_eq!(analysis.progress(), paused);
     }
 }

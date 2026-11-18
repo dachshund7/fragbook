@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use log::LevelFilter;
-use tauri::{Manager, async_runtime::Mutex};
+use tauri::{Emitter, Manager, async_runtime::Mutex};
 use tauri_plugin_log::{
     Target, TargetKind,
     fern::colors::{Color, ColoredLevelConfig},
@@ -129,7 +129,15 @@ fn main() {
             )));
             clean_up_in_background(Arc::clone(&game_summaries))?;
 
-            app.manage(BackgroundAnalysis::start(Arc::clone(&game_summaries))?);
+            let app_handle = app.handle().clone();
+            app.manage(BackgroundAnalysis::start(
+                Arc::clone(&game_summaries),
+                move |progress| {
+                    if let Err(error) = app_handle.emit("background-analysis-progress", progress) {
+                        log::warn!("Could not report background analysis progress: {error}");
+                    }
+                },
+            )?);
             app.manage(game_summaries);
             app.manage(Mutex::new(DemoMetadataCache::new()));
 
@@ -138,6 +146,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::cli::get_file_argument,
             commands::demos::delete_demo,
+            commands::demos::get_background_analysis_status,
             commands::demos::get_demo,
             commands::demos::get_demo_details,
             commands::demos::get_demos_in_directory,

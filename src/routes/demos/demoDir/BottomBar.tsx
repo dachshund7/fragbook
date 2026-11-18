@@ -1,6 +1,17 @@
+import * as log from "@tauri-apps/plugin-log";
+
+import { useEffect, useState } from "react";
+
 import { Button, Text } from "@mantine/core";
+import { useDebouncedValue } from "@mantine/hooks";
 import { IconChecks, IconTag, IconTrash, IconX } from "@tabler/icons-react";
 
+import {
+  getBackgroundAnalysisStatus,
+  onBackgroundAnalysisProgress,
+} from "@/api";
+import type { BackgroundAnalysisProgress } from "@/demo";
+import useStore from "@/hooks/useStore";
 import { formatFileSize } from "@/util";
 
 import classes from "./BottomBar.module.css";
@@ -17,6 +28,64 @@ export type Props = {
   handleDeleteSelected(): void;
   handleTagSelected(): void;
 };
+
+/**
+ * How long demos must be left before the progress shows. Checking the demos of a folder that
+ * was analysed before takes a moment, which would only flash the progress.
+ */
+const PROGRESS_DELAY_MS = 1000;
+
+/** How many demos background analysis has left, or that it's paused */
+function AnalysisProgress() {
+  const [enabled] = useStore("backgroundAnalysis");
+  const [progress, setProgress] = useState<BackgroundAnalysisProgress>({
+    left: 0,
+    paused: false,
+  });
+
+  useEffect(() => {
+    let mounted = true;
+    let eventReceived = false;
+
+    const unlisten = onBackgroundAnalysisProgress((progress) => {
+      eventReceived = true;
+      setProgress(progress);
+    });
+
+    // The status covers what happened before the bar was shown. It's fetched once subscribed,
+    // so that no change falls in between. An event that arrives first is at least as recent.
+    unlisten
+      .then(() => getBackgroundAnalysisStatus())
+      .then((status) => {
+        if (mounted && !eventReceived) {
+          setProgress(status);
+        }
+      })
+      .catch((error) =>
+        log.error(`Could not get the background analysis status: ${error}`)
+      );
+
+    return () => {
+      mounted = false;
+      unlisten.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  const busy = enabled && progress.left > 0;
+  const [busyForAWhile] = useDebouncedValue(busy, PROGRESS_DELAY_MS);
+
+  if (!busy || !busyForAWhile) {
+    return null;
+  }
+
+  return (
+    <Text inline ml="sm" c="dimmed">
+      {progress.paused
+        ? "Analysis paused while TF2 is running"
+        : `Analysing demos: ${progress.left} left`}
+    </Text>
+  );
+}
 
 export default function BottomBar({
   totalDemoCount,
@@ -35,6 +104,7 @@ export default function BottomBar({
       <Text inline ml="sm">
         {totalDemoCount} Demos ({formatFileSize(totalFileSize)})
       </Text>
+      <AnalysisProgress />
       {(selectionMode || totalDemoCount > 0) && (
         <>
           {selectionMode && (

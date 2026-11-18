@@ -53,7 +53,7 @@ All backend functionality is exposed as Tauri commands. Nothing is generated, so
 
 1. a `#[tauri::command]` function in `src-tauri/src/commands/*.rs`
 2. the `tauri::generate_handler![...]` list in `src-tauri/src/main.rs`
-3. a typed wrapper in `src/api.ts` — the only file that calls `invoke`
+3. a typed wrapper in `src/api.ts` — the only file that calls `invoke` (or `listen`, for events)
 
 Rust types that cross the boundary are mirrored by hand in `src/demo.ts`. The serialization conventions differ per type and nothing checks them:
 
@@ -87,6 +87,7 @@ The cache's lifecycle (`disk_cache.rs`, `parsed_demo_cache.rs`):
 - **What:** `get_demos_in_directory` passes every demo of the folder it lists (before filtering) to `BackgroundAnalysis::enqueue`. Each demo is queued once per session, newest first, the folder listed last first. Demos modified in the last minute wait until they're a minute old, since TF2 may still be recording them; demos that fail to parse aren't retried that session.
 - **Workers:** `clamp(available_parallelism / 4, 1, 2)` dedicated threads, at a lowered priority through `thread_priority::lower_for_background_work` (nice 10 on Linux, below normal on Windows). Never lower a tokio blocking-pool thread: on Linux it can't raise its priority again. Workers load through `GameSummaries` and skip demos the details view is loading.
 - **Control:** the backend starts disabled. The `backgroundAnalysis` setting reaches it through `set_background_analysis_enabled` (sent by `BackgroundAnalysisSetting` in `AppShell.tsx`), and `RconProvider` pauses it with `set_background_analysis_paused` before the first ping answers, and from a successful ping until three in a row fail. Both take effect within one packet: `read_demo_details` checks a cancel flag after each, and an abandoned demo caches nothing and goes back into the queue.
+- **Progress:** a reporter thread emits the `background-analysis-progress` event (`{ left, paused }`) at most every 500 ms and always sends the last state; `get_background_analysis_status` returns the same for a view that missed it. These are the app's only Tauri events, and `listen` lives in `src/api.ts` like `invoke`. The demo list's `BottomBar` subscribes before fetching the status, and shows the count only after it has been non-zero for a second, since re-checking a folder that's already cached takes a moment.
 - **Locks:** the queue's `Mutex` and `Condvar` hold every condition a worker waits for; the `running` atomic only mirrors them for the per-packet check. Never hold the queue lock or the `GameSummaries` lock across a parse, file I/O or an `emit`, nor both together: `enqueue` runs under the `DemoMetadataCache` lock.
 
 ### Scoreboard reconstruction

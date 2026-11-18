@@ -6,7 +6,7 @@ use std::{
 use tauri::{State, async_runtime::Mutex};
 
 use crate::{
-    background_analysis::BackgroundAnalysis,
+    background_analysis::{BackgroundAnalysis, Progress},
     demo::{
         Demo, DemoEvent, Filter, SortKey, analyser::GameSummary, error::Result, filter_demos,
         read_demos_in_directory, sort_demos,
@@ -217,4 +217,15 @@ pub async fn set_background_analysis_paused(
     background_analysis.set_paused(paused);
 
     Ok(())
+}
+
+/// The progress of background analysis, as last reported by the `background-analysis-progress`
+/// event, for a view that may have missed it
+#[tauri::command]
+pub async fn get_background_analysis_status(
+    background_analysis: State<'_, BackgroundAnalysis>,
+) -> Result<Progress> {
+    log_command!("get_background_analysis_status");
+
+    Ok(background_analysis.progress())
 }

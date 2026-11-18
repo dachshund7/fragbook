@@ -1,6 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-import type { Demo, DemoEvent, DemoFilter, GameSummary, SortKey } from "./demo";
+import type {
+  BackgroundAnalysisProgress,
+  Demo,
+  DemoEvent,
+  DemoFilter,
+  GameSummary,
+  SortKey,
+} from "./demo";
 
 export async function getDemosInDirectory(
   dirPath: string,
@@ -90,6 +98,20 @@ export async function setBackgroundAnalysisEnabled(enabled: boolean) {
 
 export async function setBackgroundAnalysisPaused(paused: boolean) {
   return invoke<void>("set_background_analysis_paused", { paused });
+}
+
+export async function getBackgroundAnalysisStatus() {
+  return invoke<BackgroundAnalysisProgress>("get_background_analysis_status");
+}
+
+/** Calls `handler` whenever the progress of background analysis changes */
+export async function onBackgroundAnalysisProgress(
+  handler: (progress: BackgroundAnalysisProgress) => void
+): Promise<UnlistenFn> {
+  return listen<BackgroundAnalysisProgress>(
+    "background-analysis-progress",
+    (event) => handler(event.payload)
+  );
 }
 
 export async function getFileArgument() {

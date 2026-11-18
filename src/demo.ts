@@ -273,3 +273,11 @@ export type DemoFilter =
   | { not: DemoFilter }
   | { player_name: string }
   | { tag_name: string };
+
+/** Payload of the `background-analysis-progress` event, and of `get_background_analysis_status` */
+export type BackgroundAnalysisProgress = {
+  /** Demos queued or being analysed */
+  left: number;
+  /** Whether analysis is paused while TF2 is running */
+  paused: boolean;
+};

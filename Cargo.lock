@@ -977,7 +977,7 @@ dependencies = [
  "rcon",
  "serde",
  "serde_json",
- "steamid-ng",
+ "steamid-ng 3.0.0",
  "steamlocate",
  "tauri",
  "tauri-build",
@@ -2854,13 +2854,13 @@ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "num-derive"
-version = "0.4.2"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
+checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4481,6 +4481,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "steamid-ng"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3ed9aa559d0d2d286dfe34f728d00232281da08f2c6a2eaf09f67f4899cfdb3"
+
+[[package]]
 name = "steamlocate"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5193,7 +5199,7 @@ dependencies = [
  "serde_json",
  "serde_repr",
  "snap",
- "steamid-ng",
+ "steamid-ng 1.0.0",
  "thiserror 2.0.21",
 ]
 

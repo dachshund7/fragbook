@@ -74,6 +74,12 @@ fn entity_id_from_handle(handle: i64) -> EntityId {
     EntityId::from((handle & 0x7FF) as u32)
 }
 
+/// The 64-bit ID of a SteamID3 such as `[U:1:12345]`, or 0 for one that doesn't parse. Bots have
+/// the SteamID3 `BOT`, so they all get 0.
+fn steam_id_from_steam3(steam3: &str) -> u64 {
+    SteamID::from_steam3(steam3).map_or(0, u64::from)
+}
+
 /// A per-player array of `CTFPlayerResource` that the analyser reads
 #[derive(Debug, Clone, Copy)]
 enum ResourceProp {
@@ -591,9 +597,7 @@ impl Players {
             return;
         }
 
-        let steam_id: u64 = SteamID::from_steam3(&user_info.player_info.steam_id)
-            .unwrap_or_default()
-            .into();
+        let steam_id = steam_id_from_steam3(&user_info.player_info.steam_id);
         let name = user_info.player_info.name;
         let user_id = user_info.player_info.user_id;
         let entity_id = user_info.entity_id;
@@ -2147,6 +2151,16 @@ fn test_local_player_scoreboard() {
     assert_eq!(scoreboard.damage_dealt, 7160);
     assert_eq!(scoreboard.captures, 0);
     assert_eq!(scoreboard.ubercharges, 0);
+}
+
+#[test]
+fn test_steam_id_from_steam3() {
+    assert_eq!(steam_id_from_steam3("[U:1:12345]"), 76_561_197_960_278_073);
+    // Bots share the steamID 0, which `find_previous_user_id` relies on
+    assert_eq!(steam_id_from_steam3("BOT"), 0);
+    assert_eq!(steam_id_from_steam3(""), 0);
+    // Too large for an account ID, which steamid-ng 1.0 panicked on
+    assert_eq!(steam_id_from_steam3("[U:1:9999999999]"), 0);
 }
 
 #[test]

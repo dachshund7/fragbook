@@ -69,11 +69,13 @@ impl Cache for DiskCache {
         Ok(())
     }
 
+    /// Removes the entry at `key`. An entry that doesn't exist counts as removed.
     async fn remove(&self, key: impl AsRef<Self::Key>) -> Result<(), Self::Error> {
         let path = self.path_of_key(key);
 
-        tokio::fs::remove_file(path).await?;
-
-        Ok(())
+        match tokio::fs::remove_file(path).await {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
     }
 }

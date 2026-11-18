@@ -122,12 +122,16 @@ pub async fn delete_demo(
     demo_path: &str,
     trash: bool,
     demo_cache: State<'_, Mutex<DemoMetadataCache>>,
+    disk_cache: State<'_, ParsedDemoCache>,
 ) -> Result<()> {
     log_command!("delete_demo {demo_path}");
 
     let mut demo_cache = demo_cache.lock().await;
 
-    demo_cache.delete(demo_path, trash)
+    demo_cache.delete(demo_path, trash)?;
+    remove_parsed_demo(&disk_cache, demo_path).await;
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -142,9 +146,18 @@ pub async fn rename_demo(
     let mut demo_cache = demo_cache.lock().await;
 
     demo_cache.rename(demo_path, new_path).await?;
-    disk_cache.remove(demo_path).await?;
+    remove_parsed_demo(&disk_cache, demo_path).await;
 
     Ok(())
+}
+
+/// Removes the cache entry of a demo that was renamed or deleted. A failure is only logged: the
+/// command has already changed the demo itself, and a stale entry is never used, since its header
+/// names the old path.
+async fn remove_parsed_demo(disk_cache: &ParsedDemoCache, demo_path: &str) {
+    if let Err(error) = disk_cache.remove(demo_path).await {
+        log::error!("Could not remove the cache entry of {demo_path}: {error}");
+    }
 }
 
 #[tauri::command]

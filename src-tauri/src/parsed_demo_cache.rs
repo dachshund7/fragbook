@@ -192,6 +192,14 @@ mod tests {
         assert_eq!(Path::new("d0f4dd6d9352e6a6/2024-01-01_20-00-00.bin"), key);
     }
 
+    #[tokio::test]
+    async fn test_removing_a_missing_entry_succeeds() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = ParsedDemoCache::new(cache_dir.path().to_owned());
+
+        cache.remove("demos/never parsed.dem").await.unwrap();
+    }
+
     #[test]
     fn test_cache_key_keeps_dots_in_names() {
         let key = |path| ParsedDemoCache::cache_key(path).unwrap();

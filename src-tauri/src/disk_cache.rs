@@ -1,7 +1,11 @@
 use std::{
-    fs,
-    io::ErrorKind,
+    ffi::OsStr,
+    fs::{self, File},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -17,11 +21,26 @@ pub enum Error {
 }
 
 /// Files under a directory, each holding the bytes stored under a relative path
+///
+/// Several processes can use the same directory: double-clicking a demo while the app is running
+/// starts a second instance. Writes are atomic, through a temporary file of a name no other writer
+/// uses, so a reader never sees a partial entry, and concurrent writers to one key don't corrupt
+/// it.
 pub struct DiskCache {
     path: PathBuf,
 }
 
+/// What [`DiskCache::retain`] did
+#[derive(Debug, Default, PartialEq)]
+pub struct RetainCounts {
+    pub kept: usize,
+    pub removed: usize,
+}
+
 impl DiskCache {
+    /// The extension of entries being written
+    const TEMPORARY_EXTENSION: &str = "tmp";
+
     pub fn new(path: PathBuf) -> Self {
         Self { path }
     }
@@ -38,6 +57,22 @@ impl DiskCache {
         }
     }
 
+    /// Reads at most the first `len` bytes of the entry at `key`
+    pub fn get_prefix(&self, key: &Path, len: usize) -> Result<Option<Vec<u8>>, Error> {
+        let file = match File::open(self.path_of_key(key)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+
+        let mut bytes = Vec::with_capacity(len);
+        file.take(u64::try_from(len).unwrap_or(u64::MAX))
+            .read_to_end(&mut bytes)?;
+
+        Ok(Some(bytes))
+    }
+
+    /// Stores `bytes` at `key`, replacing the entry there atomically
     pub fn insert(&self, key: &Path, bytes: &[u8]) -> Result<(), Error> {
         let path = self.path_of_key(key);
 
@@ -45,9 +80,37 @@ impl DiskCache {
             fs::create_dir_all(parent)?;
         }
 
-        fs::write(path, bytes)?;
+        let temporary_path = Self::temporary_path(&path);
+        let result =
+            fs::write(&temporary_path, bytes).and_then(|()| fs::rename(&temporary_path, &path));
 
-        Ok(())
+        if result.is_err()
+            && let Err(error) = fs::remove_file(&temporary_path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            log::warn!(
+                "Could not remove the temporary file {}: {error}",
+                temporary_path.display()
+            );
+        }
+
+        Ok(result?)
+    }
+
+    /// A path next to `path` that no other write uses, in this process or another
+    fn temporary_path(path: &Path) -> PathBuf {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
+
+        let write = WRITES.fetch_add(1, Ordering::Relaxed);
+
+        let mut file_name = path.file_name().unwrap_or_default().to_owned();
+        file_name.push(format!(
+            ".{}-{write}.{}",
+            process::id(),
+            Self::TEMPORARY_EXTENSION
+        ));
+
+        path.with_file_name(file_name)
     }
 
     /// Removes the entry at `key`. An entry that doesn't exist counts as removed.
@@ -56,5 +119,157 @@ impl DiskCache {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         }
+    }
+
+    /// Removes the entries with the extension `extension` for which `is_stale` returns true, and
+    /// the temporary files older than `max_temporary_age`
+    ///
+    /// Only files one directory down are looked at, since that's where keys of the form
+    /// `<directory>/<file>` are stored. A younger temporary file may be a write in progress, in
+    /// this process or another. Empty directories are left alone: removing one could race a writer
+    /// that has just created it.
+    pub fn retain(
+        &self,
+        extension: &str,
+        max_temporary_age: Duration,
+        mut is_stale: impl FnMut(&Path) -> bool,
+    ) -> Result<RetainCounts, Error> {
+        let mut counts = RetainCounts::default();
+
+        let directories = match fs::read_dir(&self.path) {
+            Ok(directories) => directories,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(counts),
+            Err(error) => return Err(error.into()),
+        };
+
+        for directory in directories.flatten() {
+            if !directory
+                .file_type()
+                .is_ok_and(|file_type| file_type.is_dir())
+            {
+                continue;
+            }
+
+            let Ok(files) = fs::read_dir(directory.path()) else {
+                continue;
+            };
+
+            for file in files.flatten() {
+                if !file.file_type().is_ok_and(|file_type| file_type.is_file()) {
+                    continue;
+                }
+
+                let path = file.path();
+                let file_extension = path.extension();
+
+                let stale = if file_extension == Some(OsStr::new(Self::TEMPORARY_EXTENSION)) {
+                    file.metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                        .is_some_and(|age| age > max_temporary_age)
+                } else if file_extension == Some(OsStr::new(extension)) {
+                    let key = Path::new(&directory.file_name()).join(file.file_name());
+
+                    is_stale(&key)
+                } else {
+                    continue;
+                };
+
+                if !stale {
+                    counts.kept += 1;
+                    continue;
+                }
+
+                match fs::remove_file(&path) {
+                    Ok(()) => counts.removed += 1,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        log::warn!("Could not remove {}: {error}", path.display());
+                        counts.kept += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(counts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::Path,
+        time::{Duration, SystemTime},
+    };
+
+    use super::{DiskCache, RetainCounts};
+
+    #[test]
+    fn test_insert_replaces_the_entry_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().to_owned());
+        let key = Path::new("a/b.bin");
+
+        cache.insert(key, b"first").unwrap();
+        cache.insert(key, b"second").unwrap();
+
+        assert_eq!(cache.get(key).unwrap().as_deref(), Some(&b"second"[..]));
+        assert_eq!(
+            cache.get_prefix(key, 3).unwrap().as_deref(),
+            Some(&b"sec"[..])
+        );
+
+        let files: Vec<_> = fs::read_dir(dir.path().join("a")).unwrap().collect();
+        assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn test_temporary_paths_are_unique() {
+        let path = Path::new("/cache/a/b.bin");
+
+        let first = DiskCache::temporary_path(path);
+        let second = DiskCache::temporary_path(path);
+
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), path.parent());
+        assert_eq!(first.extension().unwrap(), "tmp");
+    }
+
+    #[test]
+    fn test_retain_removes_stale_entries_and_old_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().to_owned());
+
+        let hour = Duration::from_hours(1);
+
+        cache.insert(Path::new("a/keep.bin"), b"").unwrap();
+        cache.insert(Path::new("a/stale.bin"), b"").unwrap();
+        fs::write(dir.path().join("a/young.bin.1-1.tmp"), b"").unwrap();
+        let old_temporary_file = fs::File::create(dir.path().join("a/old.bin.1-2.tmp")).unwrap();
+        old_temporary_file
+            .set_modified(SystemTime::now() - 2 * hour)
+            .unwrap();
+        fs::write(dir.path().join("a/other.txt"), b"").unwrap();
+        fs::write(dir.path().join("top-level.bin"), b"").unwrap();
+
+        let counts = cache
+            .retain("bin", hour, |key| key == Path::new("a/stale.bin"))
+            .unwrap();
+
+        assert_eq!(
+            counts,
+            RetainCounts {
+                kept: 2,
+                removed: 2
+            }
+        );
+        assert!(dir.path().join("a/keep.bin").exists());
+        assert!(!dir.path().join("a/stale.bin").exists());
+        assert!(dir.path().join("a/young.bin.1-1.tmp").exists());
+        assert!(!dir.path().join("a/old.bin.1-2.tmp").exists());
+        assert!(dir.path().join("a/other.txt").exists());
+        assert!(dir.path().join("top-level.bin").exists());
     }
 }

@@ -976,6 +976,7 @@ version = "2.2.0"
 dependencies = [
  "bitbuffer",
  "clap",
+ "libc",
  "log",
  "num-derive",
  "num-traits",
@@ -998,6 +999,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "trash",
+ "windows-sys 0.61.2",
  "wyhash",
 ]
 

@@ -213,9 +213,9 @@ fn load_or_parse(disk_cache: &ParsedDemoCache, demo_path: &Path) -> Result<GameS
         }
     }
 
-    let game_summary = read_demo_details(demo_path)?;
+    let (game_summary, stamp) = read_demo_details(demo_path)?;
 
-    if let Err(error) = disk_cache.insert(demo_path, &game_summary) {
+    if let Err(error) = disk_cache.insert(demo_path, stamp, &game_summary) {
         // Log the error, but don't fail the entire operation
         log::error!("Could not insert cache entry: {error}");
     }

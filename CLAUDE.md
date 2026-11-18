@@ -43,7 +43,7 @@ Fixtures live in `src-tauri/src/tests/data/demos/`, and test paths are relative 
 ### Runtime files (Linux)
 
 - Logs: stdout and `~/.local/share/com.demomanapp.demoman/logs/logs.log`. Debug builds log at trace level, including each demo command invocation under the `IPC` target. The frontend logs through `@tauri-apps/plugin-log` rather than `console`.
-- Parsed-demo cache: `~/.cache/com.demomanapp.demoman/parsed/`.
+- Parsed-demo cache: `~/.cache/com.demomanapp.demoman/parsed/`, or `parsed-dev/` for debug builds, so that a dev build and an installed release don't delete each other's entries.
 
 ## Architecture
 
@@ -65,12 +65,18 @@ Rust types that cross the boundary are mirrored by hand in `src/demo.ts`. The se
 ### Two tiers of demo data
 
 - **`Demo`** (list view): header fields plus events and tags. `read_demo` reads only the fixed-size demo header and the sidecar JSON, so it is cheap. `DemoMetadataCache` (`demo_cache.rs`) holds these in memory by path for the life of the process, behind a `tauri::async_runtime::Mutex` in Tauri managed state. Tag, event, rename and delete operations all go through this cache to keep it in sync with disk. It never re-reads a file it already holds, so edits made outside the app are not seen until restart. The `get_known_*` autocomplete commands are computed from whatever the cache currently holds.
-- **`GameSummary`** (details view): players, scoreboards and highlights from a full parse by `GameDetailsAnalyser` (`demo/analyser.rs`), a `tf_demo_parser::MessageHandler`. It sees millions of entity updates per demo, so its handlers read props through `entity_props`, never `PacketEntity::props` (which clones every prop, and the whole baseline of an entity entering the PVS), and its per-update maps use `FastHashMap`. `ParsedDemoCache` stores the result on disk as [postcard](https://docs.rs/postcard), at `parsed/<hash of parent dir>/<name>.bin` in the app cache dir. An entry is used only if its header (demo path, app version, mtime, file size) still matches.
+- **`GameSummary`** (details view): players, scoreboards and highlights from a full parse by `GameDetailsAnalyser` (`demo/analyser.rs`), a `tf_demo_parser::MessageHandler`. It sees millions of entity updates per demo, so its handlers read props through `entity_props`, never `PacketEntity::props` (which clones every prop, and the whole baseline of an entity entering the PVS), and its per-update maps use `FastHashMap`. `ParsedDemoCache` stores the result on disk as [postcard](https://docs.rs/postcard), at `parsed/<hash of parent dir>/<file stem>.bin` in the app cache dir. An entry is used only if its header (demo path, app version, mtime, file size) still matches. The mtime and size are taken from the open file before the parse reads it (`read_demo_details` returns them as a `FileStamp`), so a demo that changes while it's parsed gets an entry that's already stale.
 
 Consequences of the postcard cache:
 
 - postcard is not self-describing, so types reachable from `GameSummary` cannot use serde attributes that depend on self-description (`#[serde(tag = ...)]`, `untagged`, `flatten`, `skip_serializing_if`). This is why `Highlight` is externally tagged. `test_postcard` round-trips a real `GameSummary` to catch violations.
-- The cache header's version is the app version plus `analyser::ANALYSER_VERSION`. Bump that constant whenever the analyser's output changes for the same demo, so stale results are discarded. A cache entry that fails to decode is logged and re-parsed, but a shape change that still decodes yields garbage. When changing `GameSummary` during development, delete the `parsed/` directory.
+- The cache header's version is the app version plus `analyser::ANALYSER_VERSION`. Bump that constant whenever the analyser's output changes for the same demo, so stale results are discarded. A cache entry that fails to decode is logged and re-parsed, but a shape change that still decodes yields garbage. When changing `GameSummary` during development, delete the `parsed-dev/` directory.
+
+The cache's lifecycle (`disk_cache.rs`, `parsed_demo_cache.rs`):
+
+- Several app instances can share the directory: `.dem` is a file association and there is no single-instance plugin. Writes go to a temporary file named by process ID and a counter, then are renamed over the entry.
+- At startup, `ParsedDemoCache::clean_up` runs on a low-priority thread and removes entries whose header doesn't decode or has another version, entries not stored under their demo's current key, entries whose demo changed, and temporary files older than an hour. A demo counts as gone only if stat says `NotFound` and its folder still exists, so a library on an unmounted drive isn't wiped. Renaming or deleting a demo removes its entry; a missing entry counts as removed.
+- `test_cache_key_is_stable` pins one key. If a toolchain or `wyhash` update breaks it, the change is harmless (the cleanup removes entries under old keys): update the constant.
 
 ### Scoreboard reconstruction
 

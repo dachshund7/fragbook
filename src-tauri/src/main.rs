@@ -15,6 +15,7 @@ use tauri_plugin_log::{
 
 use cli::Args;
 use demo_cache::DemoMetadataCache;
+use parsed_demo_cache::ParsedDemoCache;
 
 mod cli;
 mod commands;
@@ -23,6 +24,7 @@ mod demo_cache;
 mod disk_cache;
 mod parsed_demo_cache;
 mod std_ext;
+mod thread_priority;
 
 #[cfg(test)]
 mod tests;
@@ -60,6 +62,26 @@ fn build_log_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+/// Removes stale parsed-demo cache entries, on a thread of its own at a low priority
+fn clean_up_in_background(parsed_demo_cache: Arc<ParsedDemoCache>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("cache-cleanup".into())
+        .spawn(move || {
+            thread_priority::lower_for_background_work();
+
+            match parsed_demo_cache.clean_up() {
+                Ok(counts) => log::info!(
+                    "Cleaned up the parsed-demo cache: kept {}, removed {}",
+                    counts.kept,
+                    counts.removed
+                ),
+                Err(error) => log::error!("Could not clean up the parsed-demo cache: {error}"),
+            }
+        })?;
+
+    Ok(())
+}
+
 fn main() {
     // https://github.com/tauri-apps/tauri/issues/10702#issuecomment-2934968558
     // To be removed once the upstream issue is resolved
@@ -91,9 +113,17 @@ fn main() {
                 .app_cache_dir()
                 .map_err(|error| format!("Failed to resolve cache directory: {error}"))?;
 
-            app.manage(Arc::new(parsed_demo_cache::ParsedDemoCache::new(
-                cache_path.join("parsed"),
-            )));
+            // Debug builds keep their own entries. Their version differs from an installed
+            // release's, so each would otherwise delete the other's entries as stale.
+            let parsed_dir = if cfg!(debug_assertions) {
+                "parsed-dev"
+            } else {
+                "parsed"
+            };
+            let parsed_demo_cache = Arc::new(ParsedDemoCache::new(cache_path.join(parsed_dir)));
+            clean_up_in_background(Arc::clone(&parsed_demo_cache))?;
+
+            app.manage(parsed_demo_cache);
             app.manage(Mutex::new(DemoMetadataCache::new()));
 
             Ok(())

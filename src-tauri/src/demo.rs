@@ -5,7 +5,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use bitbuffer::BitRead;
@@ -483,9 +483,37 @@ pub fn write_events_and_tags(
     Ok(())
 }
 
-pub fn read_demo_details(path: &Path) -> Result<GameSummary> {
-    let file = fs::read(path)?;
-    let demo = tf_demo_parser::Demo::new(&file);
+/// A demo file's modification time and size, which tell whether a parsed-demo cache entry still
+/// describes it
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub modified_time: SystemTime,
+    pub file_size: u64,
+}
+
+impl FileStamp {
+    pub fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            modified_time: metadata.modified().unwrap_or(UNIX_EPOCH),
+            file_size: metadata.len(),
+        }
+    }
+}
+
+/// Parses the demo at `path`, and returns its summary with the stamp of the file as it was read
+///
+/// The stamp is taken from the open file before reading it. A demo that TF2 is still writing, or
+/// that is still being copied, can change during the parse, and the parser treats a truncated demo
+/// as a complete one. With a stamp taken afterwards, the summary of the partial demo would pass
+/// for the summary of the finished one.
+pub fn read_demo_details(path: &Path) -> Result<(GameSummary, FileStamp)> {
+    let mut file = File::open(path)?;
+    let stamp = FileStamp::of(&file.metadata()?);
+
+    let mut bytes = Vec::with_capacity(usize::try_from(stamp.file_size).unwrap_or_default());
+    file.read_to_end(&mut bytes)?;
+
+    let demo = tf_demo_parser::Demo::new(&bytes);
 
     let analyser = GameDetailsAnalyser::default();
 
@@ -493,5 +521,5 @@ pub fn read_demo_details(path: &Path) -> Result<GameSummary> {
     let parser = tf_demo_parser::DemoParser::new_with_analyser(demo.get_stream(), analyser);
     let (_header, state) = parser.parse()?;
 
-    Ok(state)
+    Ok((state, stamp))
 }

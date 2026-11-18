@@ -269,7 +269,8 @@ mod tests {
         let cache = ParsedDemoCache::new(cache_dir.path().to_owned());
         let demo_path = Path::new("src/tests/data/demos/test_demo.dem");
 
-        let (original, stamp) = read_demo_details(demo_path).expect("failed to parse test demo");
+        let (original, stamp) =
+            read_demo_details(demo_path, &|| false).expect("failed to parse test demo");
 
         cache.insert(demo_path, stamp, &original).unwrap();
         let read_back = cache.get(demo_path).expect("get failed");

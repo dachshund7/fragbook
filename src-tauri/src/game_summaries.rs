@@ -111,8 +111,10 @@ impl GameSummaries {
                     // async runtime. On the blocking pool, a panic in the analyser also becomes an
                     // error rather than a promise that never settles, and drops the owner, which
                     // releases the claim.
-                    return tauri::async_runtime::spawn_blocking(move || owner.load_or_parse())
-                        .await?;
+                    return tauri::async_runtime::spawn_blocking(move || {
+                        owner.load_or_parse(&|| false)
+                    })
+                    .await?;
                 }
                 Claim::Wait(mut receiver) => {
                     let outcome = receiver
@@ -135,7 +137,10 @@ impl GameSummaries {
 impl Owner {
     /// Reads the demo's summary from the cache, or parses the demo and stores the result, and
     /// publishes it to everyone waiting
-    pub fn load_or_parse(self) -> Result<Arc<GameSummary>> {
+    ///
+    /// A parse stopped by `cancelled` (see [`read_demo_details`]) publishes nothing and caches
+    /// nothing. The claim ends when this returns, and anyone waiting claims the demo again.
+    pub fn load_or_parse(self, cancelled: &dyn Fn() -> bool) -> Result<Arc<GameSummary>> {
         let path = &self.path;
         let cache = &self.summaries.cache;
         let display_path = path.display();
@@ -150,7 +155,7 @@ impl Owner {
             Err(error) => log::warn!("could not read demo cache entry for {display_path}: {error}"),
         }
 
-        match read_demo_details(path) {
+        match read_demo_details(path, cancelled) {
             Ok((summary, stamp)) => {
                 if let Err(error) = cache.insert(path, stamp, &summary) {
                     // Log the error, but don't fail the entire operation
@@ -159,6 +164,7 @@ impl Owner {
 
                 Ok(self.publish(summary))
             }
+            Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(error) => {
                 // A failed parse is published like a successful one. The claim then ends, so
                 // asking again parses the demo again.
@@ -268,7 +274,10 @@ mod tests {
         // `Path` normalises, so this is the same demo
         let _same_demo = fixture.waiter(&fixture.demo_dir.path().join(".//a.dem"));
 
-        assert_eq!(*owner.load_or_parse().unwrap(), GameSummary::default());
+        assert_eq!(
+            *owner.load_or_parse(&|| false).unwrap(),
+            GameSummary::default()
+        );
 
         let outcome = receiver.borrow().clone();
         assert_eq!(*outcome.unwrap().unwrap(), GameSummary::default());
@@ -299,10 +308,10 @@ mod tests {
         let fixture = Fixture::new();
         let path = fixture.cached_demo("a.dem");
 
-        fixture.owner(&path).load_or_parse().unwrap();
+        fixture.owner(&path).load_or_parse(&|| false).unwrap();
 
         // The file isn't a demo, so only the cache can give a summary
-        assert!(fixture.owner(&path).load_or_parse().is_ok());
+        assert!(fixture.owner(&path).load_or_parse(&|| false).is_ok());
     }
 
     #[test]
@@ -342,7 +351,7 @@ mod tests {
         let owner = fixture.owner(&path);
         let receiver = fixture.waiter(&path);
 
-        assert!(owner.load_or_parse().is_err());
+        assert!(owner.load_or_parse(&|| false).is_err());
         assert!(receiver.borrow().clone().unwrap().is_err());
 
         drop(fixture.owner(&path));
@@ -357,7 +366,7 @@ mod tests {
         let summaries = Arc::clone(&fixture.summaries);
         let get = tauri::async_runtime::spawn(async move { summaries.get(path).await });
 
-        owner.load_or_parse().unwrap();
+        owner.load_or_parse(&|| false).unwrap();
 
         let summary = tauri::async_runtime::block_on(get).unwrap().unwrap();
         assert_eq!(*summary, GameSummary::default());

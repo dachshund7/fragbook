@@ -502,11 +502,17 @@ impl FileStamp {
 
 /// Parses the demo at `path`, and returns its summary with the stamp of the file as it was read
 ///
+/// `cancelled` is checked after each packet; once it returns true, the parse stops with
+/// [`Error::Cancelled`]. It's a cheap check, such as an atomic load.
+///
 /// The stamp is taken from the open file before reading it. A demo that TF2 is still writing, or
 /// that is still being copied, can change during the parse, and the parser treats a truncated demo
 /// as a complete one. With a stamp taken afterwards, the summary of the partial demo would pass
 /// for the summary of the finished one.
-pub fn read_demo_details(path: &Path) -> Result<(GameSummary, FileStamp)> {
+pub fn read_demo_details(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(GameSummary, FileStamp)> {
     let mut file = File::open(path)?;
     let stamp = FileStamp::of(&file.metadata()?);
 
@@ -519,7 +525,13 @@ pub fn read_demo_details(path: &Path) -> Result<(GameSummary, FileStamp)> {
 
     // Only the messages the analyser handles are parsed, and those the parser needs itself
     let parser = tf_demo_parser::DemoParser::new_with_analyser(demo.get_stream(), analyser);
-    let (_header, state) = parser.parse()?;
+    let (_header, mut ticker) = parser.ticker()?;
 
-    Ok((state, stamp))
+    while ticker.tick()? {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+    }
+
+    Ok((ticker.into_state(), stamp))
 }

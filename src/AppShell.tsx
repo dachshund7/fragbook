@@ -1,4 +1,6 @@
-import { type ReactNode, useContext } from "react";
+import * as log from "@tauri-apps/plugin-log";
+
+import { type ReactNode, useContext, useEffect } from "react";
 
 import { Link, Outlet, useNavigate } from "react-router";
 
@@ -19,7 +21,9 @@ import {
   IconTerminal,
 } from "@tabler/icons-react";
 
+import { setBackgroundAnalysisEnabled } from "@/api";
 import { HeaderButton, RconIndicator } from "@/components";
+import useStore from "@/hooks/useStore";
 import { openUpdateModal } from "./modals/UpdateModal";
 import { UpdateStateContext } from "./UpdateStateContext";
 
@@ -91,12 +95,26 @@ function UpdateIndicator() {
   }
 }
 
+/** Tells the backend whether background analysis is enabled, which it can't read itself */
+function BackgroundAnalysisSetting() {
+  const [enabled] = useStore("backgroundAnalysis");
+
+  useEffect(() => {
+    setBackgroundAnalysisEnabled(enabled).catch((error) =>
+      log.error(`Could not set background analysis: ${error}`)
+    );
+  }, [enabled]);
+
+  return null;
+}
+
 export function AppShell() {
   return (
     <MantineAppShell
       header={{ height: 50 }}
       navbar={{ width: 50, breakpoint: 0 }}
     >
+      <BackgroundAnalysisSetting />
       <MantineAppShell.Header>
         <HeaderBar />
       </MantineAppShell.Header>

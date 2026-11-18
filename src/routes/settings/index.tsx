@@ -67,6 +67,11 @@ export default function SettingsView() {
               description="Delete demos permanently instead of moving them to trash"
               storeKey="skipTrash"
             />
+            <BooleanSetting
+              name="Analyse demos in the background"
+              description="Parse the demos of each folder you open ahead of time, newest first, so that their details open instantly. Pauses while TF2 is connected over RCON."
+              storeKey="backgroundAnalysis"
+            />
             <Divider mt="md" />
             <DemoDirsSetting />
             {import.meta.env.DEV && (

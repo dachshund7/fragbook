@@ -80,6 +80,15 @@ The cache's lifecycle (`disk_cache.rs`, `parsed_demo_cache.rs`):
 - At startup, `ParsedDemoCache::clean_up` runs on a low-priority thread and removes entries whose header doesn't decode or has another version, entries not stored under their demo's current key, entries whose demo changed, and temporary files older than an hour. A demo counts as gone only if stat says `NotFound` and its folder still exists, so a library on an unmounted drive isn't wiped. Renaming or deleting a demo removes its entry; a missing entry counts as removed.
 - `test_cache_key_is_stable` pins one key. If a toolchain or `wyhash` update breaks it, the change is harmless (the cleanup removes entries under old keys): update the constant.
 
+### Background analysis
+
+`background_analysis.rs` parses demos before they're opened, so the details view finds them in the cache.
+
+- **What:** `get_demos_in_directory` passes every demo of the folder it lists (before filtering) to `BackgroundAnalysis::enqueue`. Each demo is queued once per session, newest first, the folder listed last first. Demos modified in the last minute wait until they're a minute old, since TF2 may still be recording them; demos that fail to parse aren't retried that session.
+- **Workers:** `clamp(available_parallelism / 4, 1, 2)` dedicated threads, at a lowered priority through `thread_priority::lower_for_background_work` (nice 10 on Linux, below normal on Windows). Never lower a tokio blocking-pool thread: on Linux it can't raise its priority again. Workers load through `GameSummaries` and skip demos the details view is loading.
+- **Control:** the backend starts disabled. The `backgroundAnalysis` setting reaches it through `set_background_analysis_enabled` (sent by `BackgroundAnalysisSetting` in `AppShell.tsx`), and `RconProvider` pauses it with `set_background_analysis_paused` before the first ping answers, and from a successful ping until three in a row fail. Both take effect within one packet: `read_demo_details` checks a cancel flag after each, and an abandoned demo caches nothing and goes back into the queue.
+- **Locks:** the queue's `Mutex` and `Condvar` hold every condition a worker waits for; the `running` atomic only mirrors them for the per-packet check. Never hold the queue lock or the `GameSummaries` lock across a parse, file I/O or an `emit`, nor both together: `enqueue` runs under the `DemoMetadataCache` lock.
+
 ### Scoreboard reconstruction
 
 A demo holds only what the server sent the recording client, so `demo/analyser/scoreboard.rs` merges three sources per player (its module docs list which stat comes from where):

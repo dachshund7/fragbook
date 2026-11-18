@@ -1,0 +1,679 @@
+//! Parsing the demos of the folders the user opens ahead of time, so that their details open at
+//! once
+//!
+//! The demo list passes every demo of a folder it lists to [`BackgroundAnalysis::enqueue`]. A few
+//! worker threads at a lowered priority then load each one through [`GameSummaries`], which skips
+//! demos already in the cache and demos the details view is loading itself.
+//!
+//! The frontend turns analysis on and off (a setting the backend can't read), and pauses it while
+//! TF2 is connected over RCON. Both take effect within a packet of the parses in progress: an
+//! abandoned demo caches nothing and goes back into the queue.
+
+use std::{
+    collections::{HashSet, VecDeque},
+    fs,
+    io::ErrorKind,
+    num::NonZero,
+    panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crate::{
+    demo::{Demo, Error},
+    game_summaries::{Claim, GameSummaries},
+    thread_priority,
+};
+
+/// How long after its last change a demo is left alone. TF2 may still be recording it, and writes
+/// the header last.
+const MIN_AGE: Duration = Duration::from_mins(1);
+
+pub struct BackgroundAnalysis {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    summaries: Arc<GameSummaries>,
+
+    /// Held only to change the queue or the flags: never across a parse, file I/O, or another
+    /// lock. `enqueue` runs under the demo list's lock, so holding this one longer would hold up
+    /// every list and tag command.
+    state: Mutex<State>,
+
+    /// Notified whenever a worker might be able to start: a demo was queued, or analysis was
+    /// enabled or resumed. Every condition a worker waits for is in `state`, behind the same lock,
+    /// so no wakeup is lost.
+    wake: Condvar,
+
+    /// Whether analysis is enabled and not paused, mirrored from `state` for the check after each
+    /// packet of a parse. Written only while holding the `state` lock.
+    running: AtomicBool,
+}
+
+#[derive(Default)]
+struct State {
+    enabled: bool,
+    paused: bool,
+
+    /// Every demo queued this session. A demo that failed to parse stays here and isn't queued
+    /// again, so a corrupt demo isn't retried on every listing.
+    seen: HashSet<PathBuf>,
+
+    /// The demos left to analyse, by folder, the folder listed last first. A folder stays when it
+    /// has no demos left, which keeps its place for demos put back into it.
+    folders: VecDeque<Folder>,
+}
+
+struct Folder {
+    path: PathBuf,
+    /// Oldest first, since the newest demo is taken first
+    demos: Vec<Queued>,
+}
+
+struct Queued {
+    path: PathBuf,
+    modified: SystemTime,
+    /// Before this, the demo was modified less than [`MIN_AGE`] ago
+    not_before: Option<Instant>,
+}
+
+/// What a worker should do next
+#[derive(Debug, PartialEq)]
+enum Next {
+    Analyse(PathBuf),
+    /// Wait until then, when a demo that's too new now becomes old enough
+    WaitUntil(Instant),
+    /// Wait until something is queued
+    WaitForDemos,
+}
+
+/// How analysing a demo ended
+#[derive(Debug, PartialEq)]
+enum Analysed {
+    /// Parsed, or skipped because it's in the cache, the details view is loading it, or it's gone
+    Done,
+    /// It can't be parsed. It isn't tried again this session.
+    Failed,
+    /// Analysis was turned off or paused during the parse
+    Abandoned,
+    /// Modified too recently. It's tried again then.
+    TooNew(Instant),
+}
+
+impl BackgroundAnalysis {
+    /// Starts the workers. They wait until [`Self::set_enabled`] turns analysis on, so that it
+    /// never runs for a user who turned it off, even before the frontend has said so.
+    pub fn start(summaries: Arc<GameSummaries>) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared {
+            summaries,
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            running: AtomicBool::new(false),
+        });
+
+        for worker in 0..worker_count() {
+            let shared = Arc::clone(&shared);
+
+            thread::Builder::new()
+                .name(format!("background-analysis-{worker}"))
+                .spawn(move || shared.work())?;
+        }
+
+        Ok(Self { shared })
+    }
+
+    /// Queues the demos of the folder at `dir_path` that weren't queued before this session, and
+    /// makes the folder the first to be analysed
+    ///
+    /// The demo list calls this for every listing, including each change of sort or filter, so
+    /// it does one set lookup for each demo already seen.
+    pub fn enqueue(&self, dir_path: &Path, demos: &[Arc<Demo>]) {
+        let demos = demos.iter().map(|demo| {
+            (
+                Path::new(&demo.path),
+                // `Demo::birthtime` is, despite its name, the file's mtime in seconds
+                UNIX_EPOCH + Duration::from_secs(demo.birthtime),
+            )
+        });
+
+        let added = self
+            .shared
+            .state()
+            .enqueue(dir_path, demos, SystemTime::now(), Instant::now());
+
+        if added {
+            self.shared.wake.notify_all();
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.shared.update(|state| state.enabled = enabled);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.update(|state| state.paused = paused);
+    }
+}
+
+/// One worker on machines with up to 4 hardware threads, so that background analysis takes at
+/// most a single parse from them, and two on 8 or more
+fn worker_count() -> usize {
+    (thread::available_parallelism().map_or(1, NonZero::get) / 4).clamp(1, 2)
+}
+
+/// When a demo modified at `modified` is old enough to be analysed, if it isn't yet
+fn not_before(modified: SystemTime, now: SystemTime, now_instant: Instant) -> Option<Instant> {
+    // A modification time in the future counts as now
+    let age = now.duration_since(modified).unwrap_or_default();
+
+    MIN_AGE
+        .checked_sub(age)
+        .filter(|remaining| !remaining.is_zero())
+        .map(|remaining| now_instant + remaining)
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        // Every critical section leaves the state consistent, so a panic in one doesn't matter
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn update(&self, change: impl FnOnce(&mut State)) {
+        let mut state = self.state();
+        change(&mut state);
+        self.running
+            .store(state.enabled && !state.paused, Ordering::Relaxed);
+        drop(state);
+
+        self.wake.notify_all();
+    }
+
+    fn work(&self) {
+        thread_priority::lower_for_background_work();
+
+        loop {
+            let path = self.next_demo();
+            let analysed = self.analyse(&path);
+
+            log::trace!(target: "BACKGROUND", "{}: {analysed:?}", path.display());
+
+            let mut state = self.state();
+            match analysed {
+                Analysed::Done | Analysed::Failed => {}
+                Analysed::Abandoned => state.put_back(path, None),
+                Analysed::TooNew(not_before) => state.put_back(path, Some(not_before)),
+            }
+        }
+    }
+
+    /// Waits until analysis runs and a demo is ready, and takes it from the queue
+    fn next_demo(&self) -> PathBuf {
+        let mut state = self.state();
+
+        loop {
+            let next = if state.enabled && !state.paused {
+                state.next(Instant::now())
+            } else {
+                Next::WaitForDemos
+            };
+
+            state = match next {
+                Next::Analyse(path) => return path,
+                Next::WaitUntil(when) => {
+                    let timeout = when.saturating_duration_since(Instant::now());
+
+                    self.wake
+                        .wait_timeout(state, timeout)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                Next::WaitForDemos => self
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+
+    fn analyse(&self, path: &Path) -> Analysed {
+        // The file's own mtime, rather than the demo list's: `DemoMetadataCache` never re-reads a
+        // demo it holds, so its value can be out of date
+        let modified = match fs::metadata(path).and_then(|metadata| metadata.modified()) {
+            Ok(modified) => modified,
+            // Deleted or renamed since it was queued
+            Err(error) if error.kind() == ErrorKind::NotFound => return Analysed::Done,
+            Err(error) => {
+                log::warn!("Could not read {}: {error}", path.display());
+                return Analysed::Failed;
+            }
+        };
+
+        if let Some(not_before) = not_before(modified, SystemTime::now(), Instant::now()) {
+            return Analysed::TooNew(not_before);
+        }
+
+        if self.summaries.cache().is_fresh(path) {
+            return Analysed::Done;
+        }
+
+        let owner = match self.summaries.claim(path) {
+            Claim::Owner(owner) => owner,
+            // The details view is loading it
+            Claim::Wait(_) => return Analysed::Done,
+        };
+
+        // The owner reads the cache again before parsing, since another parse may have finished
+        // since `is_fresh`
+        let cancelled = || !self.running.load(Ordering::Relaxed);
+        let result = panic::catch_unwind(AssertUnwindSafe(|| owner.load_or_parse(&cancelled)));
+
+        match result {
+            Ok(Ok(_summary)) => Analysed::Done,
+            // The claim ended when the owner was dropped, before the demo goes back into the
+            // queue. In the other order, another worker could take it, find it claimed, and skip
+            // it as done.
+            Ok(Err(Error::Cancelled)) => Analysed::Abandoned,
+            Ok(Err(error)) => {
+                log::warn!("Could not analyse {}: {error}", path.display());
+                Analysed::Failed
+            }
+            Err(_panic) => {
+                log::error!("The analyser panicked on {}", path.display());
+                Analysed::Failed
+            }
+        }
+    }
+}
+
+impl State {
+    /// Queues the demos that weren't queued before, and moves the folder to the front. Returns
+    /// whether any demo was queued.
+    fn enqueue<'a>(
+        &mut self,
+        dir_path: &Path,
+        demos: impl Iterator<Item = (&'a Path, SystemTime)>,
+        now: SystemTime,
+        now_instant: Instant,
+    ) -> bool {
+        let mut folder = self
+            .folders
+            .iter()
+            .position(|folder| folder.path == dir_path)
+            .and_then(|index| self.folders.remove(index))
+            .unwrap_or_else(|| Folder {
+                path: dir_path.to_owned(),
+                demos: Vec::new(),
+            });
+
+        let mut added = false;
+
+        for (path, modified) in demos {
+            if self.seen.contains(path) {
+                continue;
+            }
+
+            self.seen.insert(path.to_owned());
+            folder.demos.push(Queued {
+                path: path.to_owned(),
+                modified,
+                not_before: not_before(modified, now, now_instant),
+            });
+            added = true;
+        }
+
+        if added {
+            folder.demos.sort_by_key(|demo| demo.modified);
+        }
+
+        self.folders.push_front(folder);
+
+        added
+    }
+
+    /// Takes the newest demo of the first folder that has one ready
+    fn next(&mut self, now: Instant) -> Next {
+        for folder in &mut self.folders {
+            let ready = folder
+                .demos
+                .iter()
+                .rposition(|demo| demo.not_before.is_none_or(|not_before| not_before <= now));
+
+            if let Some(index) = ready {
+                return Next::Analyse(folder.demos.remove(index).path);
+            }
+        }
+
+        // Every demo left is too new
+        self.folders
+            .iter()
+            .flat_map(|folder| &folder.demos)
+            .filter_map(|demo| demo.not_before)
+            .min()
+            .map_or(Next::WaitForDemos, Next::WaitUntil)
+    }
+
+    /// Puts a demo back into its folder, to be taken next once `not_before` has passed
+    fn put_back(&mut self, path: PathBuf, not_before: Option<Instant>) {
+        let parent = path.parent().unwrap_or(Path::new(""));
+
+        let index =
+            if let Some(index) = self.folders.iter().position(|folder| folder.path == parent) {
+                index
+            } else {
+                self.folders.push_back(Folder {
+                    path: parent.to_owned(),
+                    demos: Vec::new(),
+                });
+                self.folders.len() - 1
+            };
+
+        self.folders[index].demos.push(Queued {
+            path,
+            // Only its place among the demos queued with it matters, which `push` gives it
+            modified: SystemTime::now(),
+            not_before,
+        });
+    }
+
+    /// The number of demos queued
+    #[cfg(test)]
+    fn queued(&self) -> usize {
+        self.folders.iter().map(|folder| folder.demos.len()).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::Arc,
+        thread,
+        time::{Duration, Instant, SystemTime},
+    };
+
+    use super::{Analysed, BackgroundAnalysis, Next, State};
+    use crate::{
+        demo::{FileStamp, analyser::GameSummary},
+        game_summaries::{Claim, GameSummaries},
+        parsed_demo_cache::ParsedDemoCache,
+    };
+
+    const OLD: Duration = Duration::from_hours(1);
+
+    fn enqueue(state: &mut State, dir: &str, demos: &[(&str, Duration)], now: SystemTime) -> bool {
+        let demos: Vec<_> = demos
+            .iter()
+            .map(|(name, age)| (Path::new(dir).join(name), now - *age))
+            .collect();
+
+        state.enqueue(
+            Path::new(dir),
+            demos
+                .iter()
+                .map(|(path, modified)| (path.as_path(), *modified)),
+            now,
+            Instant::now(),
+        )
+    }
+
+    /// Takes every ready demo, by file name
+    fn drain(state: &mut State) -> Vec<String> {
+        let mut names = Vec::new();
+
+        while let Next::Analyse(path) = state.next(Instant::now()) {
+            names.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+
+        names
+    }
+
+    #[test]
+    fn test_a_demo_is_queued_once() {
+        let mut state = State::default();
+        let now = SystemTime::now();
+
+        assert!(enqueue(&mut state, "/a", &[("1.dem", OLD)], now));
+        assert!(!enqueue(&mut state, "/a", &[("1.dem", OLD)], now));
+        assert_eq!(state.queued(), 1);
+
+        assert_eq!(drain(&mut state), ["1.dem"]);
+        assert!(!enqueue(&mut state, "/a", &[("1.dem", OLD)], now));
+        assert_eq!(state.queued(), 0);
+    }
+
+    #[test]
+    fn test_folder_listed_last_goes_first_newest_demo_first() {
+        let mut state = State::default();
+        let now = SystemTime::now();
+
+        enqueue(
+            &mut state,
+            "/a",
+            &[("a2.dem", OLD * 2), ("a1.dem", OLD), ("a3.dem", OLD * 3)],
+            now,
+        );
+        enqueue(
+            &mut state,
+            "/b",
+            &[("b1.dem", OLD), ("b2.dem", OLD * 2)],
+            now,
+        );
+        // Going back to a folder listed earlier puts it first again
+        enqueue(&mut state, "/a", &[("a1.dem", OLD)], now);
+
+        assert_eq!(
+            drain(&mut state),
+            ["a1.dem", "a2.dem", "a3.dem", "b1.dem", "b2.dem"]
+        );
+    }
+
+    #[test]
+    fn test_a_new_demo_waits_until_it_is_old_enough() {
+        let mut state = State::default();
+        let now = SystemTime::now();
+
+        enqueue(
+            &mut state,
+            "/a",
+            &[("new.dem", Duration::from_secs(10)), ("old.dem", OLD)],
+            now,
+        );
+
+        assert_eq!(drain(&mut state), ["old.dem"]);
+
+        let Next::WaitUntil(when) = state.next(Instant::now()) else {
+            panic!("expected to wait for the new demo");
+        };
+        assert!(when > Instant::now() + Duration::from_secs(45));
+
+        // Without another listing, the demo is ready once its minute has passed
+        assert_eq!(state.next(when), Next::Analyse(PathBuf::from("/a/new.dem")));
+    }
+
+    #[test]
+    fn test_a_demo_put_back_is_taken_next() {
+        let mut state = State::default();
+        let now = SystemTime::now();
+
+        enqueue(&mut state, "/a", &[("1.dem", OLD), ("2.dem", OLD * 2)], now);
+        let Next::Analyse(first) = state.next(Instant::now()) else {
+            panic!("expected a demo");
+        };
+
+        state.put_back(first.clone(), None);
+
+        assert_eq!(state.next(Instant::now()), Next::Analyse(first));
+    }
+
+    struct Fixture {
+        summaries: Arc<GameSummaries>,
+        _cache_dir: tempfile::TempDir,
+        demo_dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let cache_dir = tempfile::tempdir().unwrap();
+
+            Self {
+                summaries: Arc::new(GameSummaries::new(ParsedDemoCache::new(
+                    cache_dir.path().to_owned(),
+                ))),
+                _cache_dir: cache_dir,
+                demo_dir: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn analysis(&self) -> BackgroundAnalysis {
+            BackgroundAnalysis::start(Arc::clone(&self.summaries)).unwrap()
+        }
+
+        /// A copy of the test demo, an hour old
+        fn demo(&self, name: &str) -> PathBuf {
+            let path = self.demo_dir.path().join(name);
+            fs::copy("src/tests/data/demos/test_demo.dem", &path).unwrap();
+            make_old(&path);
+            path
+        }
+
+        /// A file an hour old that isn't a demo, so parsing it fails
+        fn not_a_demo(&self, name: &str) -> PathBuf {
+            let path = self.demo_dir.path().join(name);
+            fs::write(&path, "not a demo").unwrap();
+            make_old(&path);
+            path
+        }
+
+        fn enqueue(&self, analysis: &BackgroundAnalysis, paths: &[&Path]) {
+            let demos: Vec<_> = paths
+                .iter()
+                .map(|path| (*path, SystemTime::now() - OLD))
+                .collect();
+
+            analysis.shared.state().enqueue(
+                self.demo_dir.path(),
+                demos.into_iter(),
+                SystemTime::now(),
+                Instant::now(),
+            );
+            analysis.shared.wake.notify_all();
+        }
+    }
+
+    fn make_old(path: &Path) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - OLD)
+            .unwrap();
+    }
+
+    /// Waits up to 30 s for `condition`
+    fn eventually(condition: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        false
+    }
+
+    #[test]
+    fn test_nothing_runs_until_enabled() {
+        let fixture = Fixture::new();
+        let analysis = fixture.analysis();
+        let demo = fixture.demo("a.dem");
+
+        fixture.enqueue(&analysis, &[&demo]);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(analysis.shared.state().queued(), 1);
+
+        analysis.set_enabled(true);
+        assert!(eventually(|| fixture.summaries.cache().is_fresh(&demo)));
+        assert_eq!(analysis.shared.state().queued(), 0);
+    }
+
+    #[test]
+    fn test_a_demo_that_disappeared_is_skipped() {
+        let fixture = Fixture::new();
+        let analysis = fixture.analysis();
+
+        let missing = fixture.demo_dir.path().join("missing.dem");
+        assert_eq!(analysis.shared.analyse(&missing), Analysed::Done);
+    }
+
+    #[test]
+    fn test_a_demo_in_the_cache_is_not_parsed() {
+        let fixture = Fixture::new();
+        let analysis = fixture.analysis();
+
+        // Not a demo, so only the cache can make it count as done
+        let path = fixture.not_a_demo("cached.dem");
+        let stamp = FileStamp::of(&fs::metadata(&path).unwrap());
+        fixture
+            .summaries
+            .cache()
+            .insert(&path, stamp, &GameSummary::default())
+            .unwrap();
+
+        assert_eq!(analysis.shared.analyse(&path), Analysed::Done);
+    }
+
+    #[test]
+    fn test_a_new_demo_is_left_for_later() {
+        let fixture = Fixture::new();
+        let analysis = fixture.analysis();
+
+        let path = fixture.demo_dir.path().join("recording.dem");
+        fs::write(&path, "still recording").unwrap();
+
+        assert!(matches!(
+            analysis.shared.analyse(&path),
+            Analysed::TooNew(_)
+        ));
+    }
+
+    #[test]
+    fn test_pausing_abandons_the_parse() {
+        let fixture = Fixture::new();
+        let analysis = fixture.analysis();
+        let demo = fixture.demo("a.dem");
+
+        // Paused before the parse starts, so it stops after the first packet
+        analysis.set_paused(true);
+        let started = Instant::now();
+        assert_eq!(analysis.shared.analyse(&demo), Analysed::Abandoned);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Nothing was cached, and the claim ended
+        assert!(!fixture.summaries.cache().is_fresh(&demo));
+        assert!(matches!(fixture.summaries.claim(&demo), Claim::Owner(_)));
+    }
+
+    #[test]
+    fn test_a_demo_that_fails_to_parse_is_not_retried() {
+        let fixture = Fixture::new();
+        let analysis = fixture.analysis();
+
+        let path = fixture.not_a_demo("broken.dem");
+
+        analysis.set_enabled(true);
+        fixture.enqueue(&analysis, &[&path]);
+
+        assert!(eventually(|| analysis.shared.state().queued() == 0));
+        fixture.enqueue(&analysis, &[&path]);
+        assert_eq!(analysis.shared.state().queued(), 0);
+    }
+}

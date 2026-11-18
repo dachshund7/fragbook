@@ -13,11 +13,13 @@ use tauri_plugin_log::{
     fern::colors::{Color, ColoredLevelConfig},
 };
 
+use background_analysis::BackgroundAnalysis;
 use cli::Args;
 use demo_cache::DemoMetadataCache;
 use game_summaries::GameSummaries;
 use parsed_demo_cache::ParsedDemoCache;
 
+mod background_analysis;
 mod cli;
 mod commands;
 mod demo;
@@ -127,6 +129,7 @@ fn main() {
             )));
             clean_up_in_background(Arc::clone(&game_summaries))?;
 
+            app.manage(BackgroundAnalysis::start(Arc::clone(&game_summaries))?);
             app.manage(game_summaries);
             app.manage(Mutex::new(DemoMetadataCache::new()));
 
@@ -144,6 +147,8 @@ fn main() {
             commands::demos::get_known_players,
             commands::demos::get_known_tags,
             commands::demos::rename_demo,
+            commands::demos::set_background_analysis_enabled,
+            commands::demos::set_background_analysis_paused,
             commands::demos::set_demo_events,
             commands::demos::set_demo_tags,
             commands::files::get_tf2_dir,

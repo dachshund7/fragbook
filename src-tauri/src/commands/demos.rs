@@ -1,8 +1,12 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use tauri::{State, async_runtime::Mutex};
 
 use crate::{
+    background_analysis::BackgroundAnalysis,
     demo::{
         Demo, DemoEvent, Filter, SortKey, analyser::GameSummary, error::Result, filter_demos,
         read_demos_in_directory, sort_demos,
@@ -23,12 +27,15 @@ pub async fn get_demos_in_directory(
     reverse: bool,
     filters: Vec<Filter>,
     demo_list_cache: State<'_, Mutex<DemoMetadataCache>>,
+    background_analysis: State<'_, BackgroundAnalysis>,
 ) -> Result<Vec<Arc<Demo>>> {
     log_command!("get_demos_in_directory {dir_path}");
 
     let mut demo_cache = demo_list_cache.lock().await;
 
     let mut demos = read_demos_in_directory(dir_path, &mut demo_cache)?;
+    // Every demo of the folder, not only those the filters let through
+    background_analysis.enqueue(Path::new(dir_path), &demos);
     sort_demos(demos.as_mut_slice(), sort_key, reverse);
     let filtered_demos = filter_demos(&demos, &filters);
 
@@ -184,4 +191,30 @@ pub async fn get_demo_details(
     log_command!("get_demo_details {}", demo_path);
 
     game_summaries.get(PathBuf::from(demo_path)).await
+}
+
+/// Turns background analysis on or off, following the setting, which the backend can't read
+#[tauri::command]
+pub async fn set_background_analysis_enabled(
+    enabled: bool,
+    background_analysis: State<'_, BackgroundAnalysis>,
+) -> Result<()> {
+    log_command!("set_background_analysis_enabled {enabled}");
+
+    background_analysis.set_enabled(enabled);
+
+    Ok(())
+}
+
+/// Pauses background analysis while TF2 is running, or resumes it
+#[tauri::command]
+pub async fn set_background_analysis_paused(
+    paused: bool,
+    background_analysis: State<'_, BackgroundAnalysis>,
+) -> Result<()> {
+    log_command!("set_background_analysis_paused {paused}");
+
+    background_analysis.set_paused(paused);
+
+    Ok(())
 }

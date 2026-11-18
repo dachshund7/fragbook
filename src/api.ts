@@ -84,6 +84,14 @@ export async function sendRconCommand(command: string, password: string) {
   return invoke<string>("send_rcon_command", { command, password });
 }
 
+export async function setBackgroundAnalysisEnabled(enabled: boolean) {
+  return invoke<void>("set_background_analysis_enabled", { enabled });
+}
+
+export async function setBackgroundAnalysisPaused(paused: boolean) {
+  return invoke<void>("set_background_analysis_paused", { paused });
+}
+
 export async function getFileArgument() {
   return invoke<string | null>("get_file_argument");
 }

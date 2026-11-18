@@ -7,6 +7,7 @@ export type StoreSchema = {
   enableLocationOverlay: boolean;
   skipTrash: boolean;
   preferredPlayOption: "rcon" | "copyCommand";
+  backgroundAnalysis: boolean;
 };
 
 const storeDefaults: {
@@ -17,6 +18,7 @@ const storeDefaults: {
   enableLocationOverlay: false,
   skipTrash: false,
   preferredPlayOption: "rcon",
+  backgroundAnalysis: true,
 };
 
 export function storeDefault<K extends keyof StoreSchema>(
@@ -52,6 +54,7 @@ const storeValidators: {
   enableLocationOverlay: isBool,
   skipTrash: isBool,
   preferredPlayOption: (value) => value === "rcon" || value === "copyCommand",
+  backgroundAnalysis: isBool,
 };
 
 export function validateStoreValue<K extends keyof StoreSchema>(

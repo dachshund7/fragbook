@@ -30,6 +30,9 @@ pub enum Error {
     /// The error that another caller's parse of the same demo ended with
     #[error("{0}")]
     Shared(String),
+    /// A background parse was stopped, because background analysis was turned off or paused
+    #[error("parse cancelled")]
+    Cancelled,
 }
 
 impl From<disk_cache::Error> for Error {

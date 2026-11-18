@@ -31,9 +31,7 @@ pub async fn get_demos_in_directory(
 ) -> Result<Vec<Arc<Demo>>> {
     log_command!("get_demos_in_directory {dir_path}");
 
-    let mut demo_cache = demo_list_cache.lock().await;
-
-    let mut demos = read_demos_in_directory(dir_path, &mut demo_cache)?;
+    let mut demos = read_demos_in_directory(dir_path, &mut *demo_list_cache.lock().await)?;
     // Every demo of the folder, not only those the filters let through
     background_analysis.enqueue(Path::new(dir_path), &demos);
     sort_demos(demos.as_mut_slice(), sort_key, reverse);
@@ -133,11 +131,8 @@ pub async fn delete_demo(
 ) -> Result<()> {
     log_command!("delete_demo {demo_path}");
 
-    let mut demo_cache = demo_cache.lock().await;
-
-    demo_cache.delete(demo_path, trash)?;
-    remove_parsed_demo(&game_summaries, demo_path).await;
-    background_analysis.forget(Path::new(demo_path));
+    demo_cache.lock().await.delete(demo_path, trash)?;
+    demo_moved(demo_path, None, &game_summaries, &background_analysis).await;
 
     Ok(())
 }
@@ -152,27 +147,52 @@ pub async fn rename_demo(
 ) -> Result<()> {
     log_command!("rename_demo {demo_path} {new_path}");
 
-    let mut demo_cache = demo_cache.lock().await;
-
-    demo_cache.rename(demo_path, new_path).await?;
-    remove_parsed_demo(&game_summaries, demo_path).await;
-    background_analysis.forget(Path::new(demo_path));
+    demo_cache.lock().await.rename(demo_path, new_path).await?;
+    demo_moved(
+        demo_path,
+        Some(new_path),
+        &game_summaries,
+        &background_analysis,
+    )
+    .await;
 
     Ok(())
 }
 
-/// Removes the cache entry of a demo that was renamed or deleted. A failure is only logged: the
-/// command has already changed the demo itself, and a stale entry is never used, since its header
-/// names the old path.
-async fn remove_parsed_demo(game_summaries: &Arc<GameSummaries>, demo_path: &str) {
-    let game_summaries = Arc::clone(game_summaries);
+/// Updates the cache and background analysis after the demo at `demo_path` was renamed to
+/// `new_path`, or deleted if that's `None`. Its cache entry moves with it, or is removed, and
+/// background analysis may queue the old path again. Runs without the demo list's lock, which
+/// neither needs.
+///
+/// The entry is dealt with before the path is forgotten. In the other order, a demo that appears
+/// at the old path in between could be queued and parsed, and its new entry then removed.
+///
+/// A failure is only logged: the command has already changed the demo itself, and a stale entry
+/// is never used, since its header names the old path.
+async fn demo_moved(
+    demo_path: &str,
+    new_path: Option<&str>,
+    game_summaries: &Arc<GameSummaries>,
+    background_analysis: &BackgroundAnalysis,
+) {
     let path = PathBuf::from(demo_path);
+    let new_path = new_path.map(PathBuf::from);
 
-    match tauri::async_runtime::spawn_blocking(move || game_summaries.cache().remove(&path)).await {
+    let game_summaries = Arc::clone(game_summaries);
+    let old_path = path.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || match new_path {
+        Some(new_path) => game_summaries.cache().rename(&old_path, &new_path),
+        None => game_summaries.cache().remove(&old_path),
+    })
+    .await;
+
+    match result {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => log::error!("Could not remove the cache entry of {demo_path}: {error}"),
-        Err(error) => log::error!("Could not remove the cache entry of {demo_path}: {error}"),
+        Ok(Err(error)) => log::error!("Could not update the cache entry of {demo_path}: {error}"),
+        Err(error) => log::error!("Could not update the cache entry of {demo_path}: {error}"),
     }
+
+    background_analysis.forget(&path);
 }
 
 #[tauri::command]

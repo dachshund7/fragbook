@@ -68,20 +68,16 @@ fn build_log_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 
 /// Removes stale parsed-demo cache entries, on a thread of its own at a low priority
 fn clean_up_in_background(game_summaries: Arc<GameSummaries>) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("cache-cleanup".into())
-        .spawn(move || {
-            thread_priority::lower_for_background_work();
-
-            match game_summaries.cache().clean_up() {
-                Ok(counts) => log::info!(
-                    "Cleaned up the parsed-demo cache: kept {}, removed {}",
-                    counts.kept,
-                    counts.removed
-                ),
-                Err(error) => log::error!("Could not clean up the parsed-demo cache: {error}"),
-            }
-        })?;
+    thread_priority::spawn_background("cache-cleanup".into(), move || {
+        match game_summaries.cache().clean_up() {
+            Ok(counts) => log::info!(
+                "Cleaned up the parsed-demo cache: kept {}, removed {}",
+                counts.kept,
+                counts.removed
+            ),
+            Err(error) => log::error!("Could not clean up the parsed-demo cache: {error}"),
+        }
+    })?;
 
     Ok(())
 }

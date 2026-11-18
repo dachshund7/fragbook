@@ -19,7 +19,7 @@
 //! The game's own rules for what counts are followed where a demo shows them: on Valve
 //! matchmaking servers nothing outside a running round counts (humiliation, waiting for players),
 //! a game restart discards everything before it, and a reconnecting player starts from 0 on the
-//! server but stays one player here. See `GameDetailsAnalyser::detect_stats_resets` and
+//! server but stays one player here. See `GameDetailsAnalyser::detect_restart` and
 //! `MatchState` in the parent module.
 //!
 //! Payload escort points count as captures but are never sent to clients; they are inferred

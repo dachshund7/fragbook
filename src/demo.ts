@@ -278,6 +278,4 @@ export type DemoFilter =
 export type BackgroundAnalysisProgress = {
   /** Demos queued or being analysed */
   left: number;
-  /** Whether analysis is paused while TF2 is running */
-  paused: boolean;
 };

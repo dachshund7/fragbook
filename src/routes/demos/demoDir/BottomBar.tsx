@@ -12,7 +12,7 @@ import {
 } from "@/api";
 import type { BackgroundAnalysisProgress } from "@/demo";
 import useStore from "@/hooks/useStore";
-import { RconContext } from "@/RconContext";
+import { AnalysisPauseContext } from "@/RconContext";
 import { formatFileSize } from "@/util";
 
 import classes from "./BottomBar.module.css";
@@ -39,18 +39,17 @@ const PROGRESS_DELAY_MS = 1000;
 /** How many demos background analysis has left, or that it's paused */
 function AnalysisProgress() {
   const [enabled] = useStore("backgroundAnalysis");
-  const rconState = useContext(RconContext);
+  const pause = useContext(AnalysisPauseContext);
   const [progress, setProgress] = useState<BackgroundAnalysisProgress>({
     left: 0,
-    paused: false,
   });
 
   useEffect(() => {
-    let mounted = true;
-    let eventReceived = false;
+    // Set once the status reply would be out of date: an event arrived, or the bar was unmounted
+    let stale = false;
 
     const unlisten = onBackgroundAnalysisProgress((progress) => {
-      eventReceived = true;
+      stale = true;
       setProgress(progress);
     });
 
@@ -59,7 +58,7 @@ function AnalysisProgress() {
     unlisten
       .then(() => getBackgroundAnalysisStatus())
       .then((status) => {
-        if (mounted && !eventReceived) {
+        if (!stale) {
           setProgress(status);
         }
       })
@@ -68,7 +67,7 @@ function AnalysisProgress() {
       );
 
     return () => {
-      mounted = false;
+      stale = true;
       // A failure to subscribe was logged above
       unlisten.then((unlisten) => unlisten()).catch(() => {});
     };
@@ -77,17 +76,14 @@ function AnalysisProgress() {
   const busy = enabled && progress.left > 0;
   const [busyForAWhile] = useDebouncedValue(busy, PROGRESS_DELAY_MS);
 
-  // Analysis is also paused until the first ping over RCON answers, which doesn't mean that TF2
-  // is running
-  const waitingForRcon = progress.paused && rconState.status === "unknown";
-
-  if (!busy || !busyForAWhile || waitingForRcon) {
+  // Paused until the first ping over RCON answers, which doesn't mean that TF2 is running
+  if (!busy || !busyForAWhile || pause === "waiting for first ping") {
     return null;
   }
 
   return (
     <Text inline ml="sm" c="dimmed">
-      {progress.paused
+      {pause === "tf2 running"
         ? "Analysis paused while TF2 is running"
         : `Analysing demos: ${progress.left} left`}
     </Text>

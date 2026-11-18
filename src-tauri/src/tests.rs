@@ -1,4 +1,91 @@
-use crate::demo::{Demo, read_demo};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use tempfile::TempDir;
+
+use crate::{
+    demo::{Demo, FileStamp, analyser::GameSummary, read_demo},
+    game_summaries::GameSummaries,
+    parsed_demo_cache::ParsedDemoCache,
+};
+
+/// The real POV demo that tests parse, relative to `src-tauri/`
+pub const TEST_DEMO: &str = "src/tests/data/demos/test_demo.dem";
+
+/// How old the demos of a [`SummariesFixture`] are: old enough for background analysis
+pub const DEMO_AGE: Duration = Duration::from_hours(1);
+
+/// [`GameSummaries`] with its cache in a temporary directory, and a folder for demos in another
+pub struct SummariesFixture {
+    pub summaries: Arc<GameSummaries>,
+    pub demo_dir: TempDir,
+    pub cache_dir: TempDir,
+}
+
+impl SummariesFixture {
+    pub fn new() -> Self {
+        let cache_dir = tempfile::tempdir().unwrap();
+
+        Self {
+            summaries: Arc::new(GameSummaries::new(ParsedDemoCache::new(
+                cache_dir.path().to_owned(),
+            ))),
+            demo_dir: tempfile::tempdir().unwrap(),
+            cache_dir,
+        }
+    }
+
+    pub fn cache(&self) -> &ParsedDemoCache {
+        self.summaries.cache()
+    }
+
+    /// A copy of the test demo
+    pub fn demo(&self, name: &str) -> PathBuf {
+        let path = self.demo_dir.path().join(name);
+        fs::copy(TEST_DEMO, &path).unwrap();
+        make_old(&path);
+        path
+    }
+
+    /// A file that isn't a demo, so parsing it fails
+    pub fn not_a_demo(&self, name: &str) -> PathBuf {
+        let path = self.demo_dir.path().join(name);
+        fs::write(&path, "not a demo").unwrap();
+        make_old(&path);
+        path
+    }
+
+    /// A file that isn't a demo, with an empty summary in the cache, so it loads only from the
+    /// cache
+    pub fn cached_demo(&self, name: &str) -> PathBuf {
+        let path = self.not_a_demo(name);
+        let stamp = FileStamp::of(&fs::metadata(&path).unwrap());
+
+        self.summaries
+            .cache()
+            .insert(&path, stamp, &GameSummary::default())
+            .unwrap();
+
+        path
+    }
+}
+
+fn make_old(path: &Path) {
+    set_modified(path, SystemTime::now() - DEMO_AGE);
+}
+
+pub fn set_modified(path: &Path, time: SystemTime) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
 
 #[test]
 fn test_demo_loading() {

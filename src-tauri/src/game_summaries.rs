@@ -269,62 +269,12 @@ impl Drop for Owner {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-        sync::Arc,
-        thread,
-        time::Duration,
-    };
+    use std::{path::Path, sync::Arc, thread, time::Duration};
 
-    use tempfile::TempDir;
-
-    use super::{Claim, GameSummaries, Owner};
-    use crate::{
-        demo::{FileStamp, analyser::GameSummary},
-        parsed_demo_cache::ParsedDemoCache,
-    };
-
-    struct Fixture {
-        summaries: Arc<GameSummaries>,
-        _cache_dir: TempDir,
-        demo_dir: TempDir,
-    }
+    use super::{Claim, Owner};
+    use crate::{demo::analyser::GameSummary, tests::SummariesFixture as Fixture};
 
     impl Fixture {
-        fn new() -> Self {
-            let cache_dir = tempfile::tempdir().unwrap();
-
-            Self {
-                summaries: Arc::new(GameSummaries::new(ParsedDemoCache::new(
-                    cache_dir.path().to_owned(),
-                ))),
-                _cache_dir: cache_dir,
-                demo_dir: tempfile::tempdir().unwrap(),
-            }
-        }
-
-        /// A file that isn't a demo, so parsing it fails
-        fn invalid_demo(&self, name: &str) -> PathBuf {
-            let path = self.demo_dir.path().join(name);
-            fs::write(&path, "not a demo").unwrap();
-            path
-        }
-
-        /// A file that isn't a demo, with an empty summary in the cache, so it loads only from the
-        /// cache
-        fn cached_demo(&self, name: &str) -> PathBuf {
-            let path = self.invalid_demo(name);
-            let stamp = FileStamp::of(&fs::metadata(&path).unwrap());
-
-            self.summaries
-                .cache()
-                .insert(&path, stamp, &GameSummary::default())
-                .unwrap();
-
-            path
-        }
-
         fn owner(&self, path: &Path) -> Owner {
             match self.summaries.claim(path) {
                 Claim::Owner(owner) => owner,
@@ -420,7 +370,7 @@ mod tests {
     #[test]
     fn test_failed_parse_is_published_and_can_be_retried() {
         let fixture = Fixture::new();
-        let path = fixture.invalid_demo("a.dem");
+        let path = fixture.not_a_demo("a.dem");
 
         let owner = fixture.owner(&path);
         let waiter = fixture.waiter(&path);
@@ -451,8 +401,7 @@ mod tests {
     #[test]
     fn test_waiting_request_takes_over_a_background_parse() {
         let fixture = Fixture::new();
-        let path = fixture.demo_dir.path().join("a.dem");
-        fs::copy("src/tests/data/demos/test_demo.dem", &path).unwrap();
+        let path = fixture.demo("a.dem");
 
         let owner = fixture.owner(&path);
         let wanted = owner.wanted();

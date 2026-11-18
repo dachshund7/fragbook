@@ -1,12 +1,27 @@
-//! Lowering the scheduling priority of threads that do background work
+//! Threads that do background work at a lowered scheduling priority
 
-/// Lowers the calling thread's priority, so that the UI, and other programs such as TF2, get the
-/// CPU first.
+use std::{
+    io,
+    thread::{self, JoinHandle},
+};
+
+/// Spawns a thread named `name` that runs `work` at a lowered priority, so that the UI, and other
+/// programs such as TF2, get the CPU first.
 ///
-/// Only threads created for background work may call this: an unprivileged thread on Linux can
-/// lower its priority but usually not raise it again (`RLIMIT_NICE` defaults to 0), so a pooled
-/// thread would keep it for whatever runs on it later.
-pub fn lower_for_background_work() {
+/// The thread is created for this, since an unprivileged thread on Linux can lower its priority
+/// but usually not raise it again (`RLIMIT_NICE` defaults to 0): a pooled thread would keep it for
+/// whatever runs on it later.
+pub fn spawn_background<T: Send + 'static>(
+    name: String,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<JoinHandle<T>> {
+    thread::Builder::new().name(name).spawn(move || {
+        lower_priority();
+        work()
+    })
+}
+
+fn lower_priority() {
     #[cfg(target_os = "linux")]
     {
         // Linux keeps a nice value per thread, and `who` 0 is the calling thread. On macOS and the
@@ -19,7 +34,7 @@ pub fn lower_for_background_work() {
             // For example when the app already runs at a nice value above 10
             log::debug!(
                 "Could not lower the thread's priority: {}",
-                std::io::Error::last_os_error()
+                io::Error::last_os_error()
             );
         }
     }
@@ -38,7 +53,7 @@ pub fn lower_for_background_work() {
         if succeeded == 0 {
             log::debug!(
                 "Could not lower the thread's priority: {}",
-                std::io::Error::last_os_error()
+                io::Error::last_os_error()
             );
         }
     }

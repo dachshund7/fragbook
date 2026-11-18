@@ -21,7 +21,7 @@ use steamid_ng::SteamID;
 use tf_demo_parser::{
     MessageType, ParserState, Stream,
     demo::{
-        data::{DemoTick, ServerTick, UserInfo},
+        data::{DemoTick, UserInfo},
         gameevent_gen::{
             CrossbowHealEvent, ObjectDestroyedEvent, PlayerChargeDeployedEvent,
             PlayerConnectClientEvent, PlayerDeathEvent, PlayerDisconnectEvent, PlayerHurtEvent,
@@ -776,7 +776,6 @@ pub struct GameDetailsAnalyser {
 
     current_round: u32,
 
-    server_tick: ServerTick,
     demo_tick: DemoTick,
 
     /// `CTFPlayerResource` props, by identifier: which array, and the slot they belong to
@@ -901,7 +900,6 @@ impl MessageHandler for GameDetailsAnalyser {
                 | MessageType::SetPause
                 | MessageType::ServerInfo
                 | MessageType::UserMessage
-                | MessageType::NetTick
         )
     }
 
@@ -909,9 +907,6 @@ impl MessageHandler for GameDetailsAnalyser {
         self.demo_tick = tick;
         self.apply_pending_score_data(Some(tick));
         match message {
-            Message::NetTick(message) => {
-                self.server_tick = message.tick;
-            }
             Message::PacketEntities(message) => {
                 self.initial_packet_entities_parsed = true;
                 for entity in &message.entities {
@@ -2194,7 +2189,7 @@ impl GameDetailsAnalyser {
 /// `DEMO_PATH=/path/to/demo.dem cargo test test_parser -- --nocapture`
 #[cfg(test)]
 fn test_demo_path() -> String {
-    std::env::var("DEMO_PATH").unwrap_or_else(|_| "src/tests/data/demos/test_demo.dem".into())
+    std::env::var("DEMO_PATH").unwrap_or_else(|_| crate::tests::TEST_DEMO.into())
 }
 
 #[cfg(test)]
@@ -2228,7 +2223,7 @@ fn test_postcard() {
 /// The expected values are that player's final `m_ScoreData` in the fixture demo.
 #[test]
 fn test_local_player_scoreboard() {
-    let (_header, summary) = parse_demo("src/tests/data/demos/test_demo.dem");
+    let (_header, summary) = parse_demo(crate::tests::TEST_DEMO);
 
     let local_player = summary
         .players

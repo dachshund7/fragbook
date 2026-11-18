@@ -24,10 +24,23 @@ struct Header {
     stamp: FileStamp,
 }
 
-#[derive(Serialize, Deserialize)]
-struct RawEntry<'a> {
+impl Header {
+    /// The header of an entry for the demo at `path`, parsed from the file that `stamp` describes
+    fn new(path: &Path, stamp: FileStamp) -> Self {
+        Self {
+            path: path.to_owned(),
+            version: ParsedDemoCache::version(),
+            stamp,
+        }
+    }
+}
+
+/// An entry as it's written: the header, then the summary. It's read back in two steps, so that
+/// the header decodes on its own, from the first bytes of the entry.
+#[derive(Serialize)]
+struct Entry<'a> {
     header: Header,
-    content: &'a [u8],
+    summary: &'a GameSummary,
 }
 
 /// Summaries of parsed demos, stored on disk with a header that tells whether the demo has
@@ -43,6 +56,10 @@ impl ParsedDemoCache {
 
     /// The age above which a temporary file can't be a write in progress any more
     const MAX_TEMPORARY_AGE: Duration = Duration::from_hours(1);
+
+    /// Version of the entry layout. Bump it whenever [`Entry`] changes, so that entries in an
+    /// older layout are discarded.
+    const ENTRY_VERSION: u32 = 2;
 
     pub fn new(path: PathBuf) -> Self {
         Self {
@@ -73,13 +90,14 @@ impl ParsedDemoCache {
         Ok(key)
     }
 
-    /// The version an entry must have to be used. Entries written by another app or analyser
-    /// version are discarded.
+    /// The version an entry must have to be used. Entries written by another app, analyser or
+    /// entry version are discarded.
     fn version() -> String {
         format!(
-            "{}+analyser{}",
+            "{}+analyser{}+entry{}",
             env!("CARGO_PKG_VERSION"),
-            analyser::ANALYSER_VERSION
+            analyser::ANALYSER_VERSION,
+            Self::ENTRY_VERSION
         )
     }
 
@@ -87,11 +105,7 @@ impl ParsedDemoCache {
     fn expected_header(demo_path: &Path) -> io::Result<Header> {
         let metadata = fs::metadata(demo_path)?;
 
-        Ok(Header {
-            path: demo_path.to_owned(),
-            version: Self::version(),
-            stamp: FileStamp::of(&metadata),
-        })
+        Ok(Header::new(demo_path, FileStamp::of(&metadata)))
     }
 
     pub fn get(&self, demo_path: &Path) -> Result<Option<GameSummary>, Error> {
@@ -99,22 +113,18 @@ impl ParsedDemoCache {
 
         let key = Self::cache_key(demo_path)?;
 
-        if let Some(raw_entry_bytes) = self.disk_cache.get(&key)? {
-            let raw_entry: RawEntry = postcard::from_bytes(&raw_entry_bytes)?;
+        let Some(entry_bytes) = self.disk_cache.get(&key)? else {
+            return Ok(None);
+        };
 
-            let expected_header = Self::expected_header(demo_path)?;
+        let (header, summary_bytes) = postcard::take_from_bytes::<Header>(&entry_bytes)?;
 
-            if raw_entry.header == expected_header {
-                let value: GameSummary = postcard::from_bytes(raw_entry.content)?;
-
-                Ok(Some(value))
-            } else {
-                log::warn!("Header mismatch");
-                Ok(None)
-            }
-        } else {
-            Ok(None)
+        if header != Self::expected_header(demo_path)? {
+            log::warn!("Header mismatch");
+            return Ok(None);
         }
+
+        Ok(Some(postcard::from_bytes(summary_bytes)?))
     }
 
     /// Stores the summary of the demo at `demo_path`, parsed from the file that `stamp` describes
@@ -127,19 +137,10 @@ impl ParsedDemoCache {
         log::trace!(target: "CACHE", "insert {}", demo_path.display());
 
         let key = Self::cache_key(demo_path)?;
-        let header = Header {
-            path: demo_path.to_owned(),
-            version: Self::version(),
-            stamp,
-        };
-
-        let demo_bytes = postcard::to_stdvec(game_summary)?;
-
-        let entry = RawEntry {
-            header,
-            content: &demo_bytes,
-        };
-        let entry_bytes = postcard::to_stdvec(&entry)?;
+        let entry_bytes = postcard::to_stdvec(&Entry {
+            header: Header::new(demo_path, stamp),
+            summary: game_summary,
+        })?;
 
         self.disk_cache.insert(&key, &entry_bytes)
     }
@@ -150,6 +151,52 @@ impl ParsedDemoCache {
         let key = Self::cache_key(demo_path)?;
 
         self.disk_cache.remove(&key)
+    }
+
+    /// Moves the entry of a demo renamed from `old_path` to `new_path`, so that it isn't parsed
+    /// again. A rename keeps the file's mtime and size, so the entry stays fresh. An entry that
+    /// isn't fresh for the demo at `new_path` is only removed.
+    pub fn rename(&self, old_path: &Path, new_path: &Path) -> Result<(), Error> {
+        log::trace!(
+            target: "CACHE",
+            "rename {} {}",
+            old_path.display(),
+            new_path.display()
+        );
+
+        let old_key = Self::cache_key(old_path)?;
+        let new_key = Self::cache_key(new_path)?;
+        let old_entry = self.disk_cache.get(&old_key)?;
+
+        // Removed before the new entry is written: on a case-insensitive file system, renaming
+        // `a.dem` to `A.dem` gives two keys for the same file
+        self.disk_cache.remove(&old_key)?;
+
+        let Some(old_entry) = old_entry else {
+            return Ok(());
+        };
+        let Ok((old_header, summary_bytes)) = postcard::take_from_bytes::<Header>(&old_entry)
+        else {
+            return Ok(());
+        };
+        // Renamed again or deleted in the meantime
+        let Ok(new_header) = Self::expected_header(new_path) else {
+            return Ok(());
+        };
+
+        if old_header.path != old_path
+            || old_header.version != new_header.version
+            || old_header.stamp != new_header.stamp
+        {
+            return Ok(());
+        }
+
+        // postcard writes a struct as its fields one after the other, so this is how `Entry`
+        // would encode, without decoding and encoding the summary again
+        let mut new_entry = postcard::to_stdvec(&new_header)?;
+        new_entry.extend_from_slice(summary_bytes);
+
+        self.disk_cache.insert(&new_key, &new_entry)
     }
 
     /// Whether the cache holds a usable entry for the demo at `demo_path`. Reads only the entry's
@@ -166,7 +213,7 @@ impl ParsedDemoCache {
         Self::expected_header(demo_path).is_ok_and(|expected| header == expected)
     }
 
-    /// Decodes only the header of the entry at `key`. The header is the entry's first field.
+    /// Decodes only the header of the entry at `key`, which comes first
     fn read_header(&self, key: &Path) -> Result<Option<Header>, Error> {
         let Some(prefix) = self.disk_cache.get_prefix(key, Self::HEADER_PREFIX_LEN)? else {
             return Ok(None);
@@ -248,29 +295,26 @@ impl ParsedDemoCache {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use std::{
-        fs::{self, File, OpenOptions},
+        fs::{self, OpenOptions},
         io::Write,
-        path::PathBuf,
+        path::{Path, PathBuf},
         time::{Duration, SystemTime},
     };
 
-    use tempfile::TempDir;
-
-    use super::{Header, RawEntry};
+    use super::{Entry, Header};
     use crate::{
         demo::{FileStamp, analyser::GameSummary, read_demo_details},
         disk_cache::RetainCounts,
         parsed_demo_cache::ParsedDemoCache,
+        tests::{SummariesFixture as Fixture, set_modified},
     };
 
     #[test]
     fn test_cache_roundtrip() {
-        let cache_dir = tempfile::tempdir().unwrap();
-        let cache = ParsedDemoCache::new(cache_dir.path().to_owned());
-        let demo_path = Path::new("src/tests/data/demos/test_demo.dem");
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
+        let demo_path = Path::new(crate::tests::TEST_DEMO);
 
         let (original, stamp) =
             read_demo_details(demo_path, &|| false).expect("failed to parse test demo");
@@ -281,47 +325,10 @@ mod tests {
         assert_eq!(Some(original), read_back);
     }
 
-    /// A cache in a temporary directory, and a folder of demos in another
-    struct Fixture {
-        cache: ParsedDemoCache,
-        cache_dir: TempDir,
-        demo_dir: TempDir,
-    }
-
     impl Fixture {
-        fn new() -> Self {
-            let cache_dir = tempfile::tempdir().unwrap();
-            let demo_dir = tempfile::tempdir().unwrap();
-
-            Self {
-                cache: ParsedDemoCache::new(cache_dir.path().to_owned()),
-                cache_dir,
-                demo_dir,
-            }
-        }
-
-        /// Writes a file standing in for a demo, and caches an empty summary for it
-        fn cached_demo(&self, name: &str) -> PathBuf {
-            let demo_path = self.demo(name);
-
-            self.cache
-                .insert(&demo_path, stamp(&demo_path), &GameSummary::default())
-                .unwrap();
-
-            demo_path
-        }
-
-        fn demo(&self, name: &str) -> PathBuf {
-            let demo_path = self.demo_dir.path().join(name);
-            fs::write(&demo_path, name).unwrap();
-            demo_path
-        }
-
         /// Writes `bytes` as the entry at `key`
         fn write_entry(&self, key: &Path, bytes: &[u8]) {
-            let path = self.cache_dir.path().join(key);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, bytes).unwrap();
+            self.cache().disk_cache.insert(key, bytes).unwrap();
         }
 
         fn has_entry(&self, demo_path: &Path) -> bool {
@@ -335,26 +342,17 @@ mod tests {
     }
 
     fn entry_bytes(header: Header) -> Vec<u8> {
-        postcard::to_stdvec(&RawEntry {
+        postcard::to_stdvec(&Entry {
             header,
-            content: &postcard::to_stdvec(&GameSummary::default()).unwrap(),
+            summary: &GameSummary::default(),
         })
         .unwrap()
-    }
-
-    fn set_modified(path: &Path, time: SystemTime) {
-        File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(time)
-            .unwrap();
     }
 
     #[test]
     fn test_is_fresh() {
         let fixture = Fixture::new();
-        let cache = &fixture.cache;
+        let cache = fixture.cache();
 
         let fresh = fixture.cached_demo("fresh.dem");
         assert!(cache.is_fresh(&fresh));
@@ -375,10 +373,10 @@ mod tests {
         set_modified(&grown, modified_time);
         assert!(!cache.is_fresh(&grown));
 
-        let missing = fixture.demo("missing.dem");
+        let missing = fixture.not_a_demo("missing.dem");
         assert!(!cache.is_fresh(&missing));
 
-        let other_version = fixture.demo("other_version.dem");
+        let other_version = fixture.not_a_demo("other_version.dem");
         fixture.write_entry(
             &ParsedDemoCache::cache_key(&other_version).unwrap(),
             &entry_bytes(Header {
@@ -395,7 +393,7 @@ mod tests {
         fixture.write_entry(&key, &bytes[..10]);
         assert!(!cache.is_fresh(&truncated));
 
-        let undecodable = fixture.demo("undecodable.dem");
+        let undecodable = fixture.not_a_demo("undecodable.dem");
         fixture.write_entry(
             &ParsedDemoCache::cache_key(&undecodable).unwrap(),
             &[0xff; 16],
@@ -409,7 +407,7 @@ mod tests {
     fn test_entry_records_the_demo_as_it_was_read() {
         let fixture = Fixture::new();
 
-        let demo_path = fixture.demo("recording.dem");
+        let demo_path = fixture.not_a_demo("recording.dem");
         let stamp_when_read = stamp(&demo_path);
 
         OpenOptions::new()
@@ -420,11 +418,11 @@ mod tests {
             .unwrap();
 
         fixture
-            .cache
+            .cache()
             .insert(&demo_path, stamp_when_read, &GameSummary::default())
             .unwrap();
 
-        assert!(!fixture.cache.is_fresh(&demo_path));
+        assert!(!fixture.cache().is_fresh(&demo_path));
     }
 
     #[test]
@@ -443,7 +441,7 @@ mod tests {
         let expected_path = header.path.clone();
         fixture.write_entry(key, &entry_bytes(header));
 
-        let header = fixture.cache.read_header(key).unwrap().unwrap();
+        let header = fixture.cache().read_header(key).unwrap().unwrap();
         assert_eq!(header.path, expected_path);
     }
 
@@ -465,7 +463,7 @@ mod tests {
         let alone = fixture.cached_demo("empty/alone.dem");
         fs::remove_file(&alone).unwrap();
 
-        let other_version = fixture.demo("other_version.dem");
+        let other_version = fixture.not_a_demo("other_version.dem");
         fixture.write_entry(
             &ParsedDemoCache::cache_key(&other_version).unwrap(),
             &entry_bytes(Header {
@@ -476,7 +474,7 @@ mod tests {
         );
 
         // A valid header, under a key other than its demo's
-        let misplaced = fixture.demo("misplaced.dem");
+        let misplaced = fixture.not_a_demo("misplaced.dem");
         let misplaced_key = Path::new("0/misplaced.bin");
         fixture.write_entry(
             misplaced_key,
@@ -505,7 +503,7 @@ mod tests {
             }),
         );
 
-        let counts = fixture.cache.clean_up().unwrap();
+        let counts = fixture.cache().clean_up().unwrap();
 
         assert_eq!(
             counts,
@@ -544,10 +542,55 @@ mod tests {
 
     #[test]
     fn test_removing_a_missing_entry_succeeds() {
-        let cache_dir = tempfile::tempdir().unwrap();
-        let cache = ParsedDemoCache::new(cache_dir.path().to_owned());
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
 
         cache.remove(Path::new("demos/never parsed.dem")).unwrap();
+    }
+
+    /// A renamed demo keeps its entry, under its new path
+    #[test]
+    fn test_rename_moves_the_entry() {
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
+
+        let old_path = fixture.cached_demo("old.dem");
+        let new_path = fixture.demo_dir.path().join("new.dem");
+        fs::rename(&old_path, &new_path).unwrap();
+
+        cache.rename(&old_path, &new_path).unwrap();
+
+        assert!(!fixture.has_entry(&old_path));
+        assert!(cache.is_fresh(&new_path));
+        assert_eq!(cache.get(&new_path).unwrap(), Some(GameSummary::default()));
+    }
+
+    /// An entry that's stale for the renamed demo isn't moved
+    #[test]
+    fn test_rename_drops_a_stale_entry() {
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
+
+        let old_path = fixture.cached_demo("old.dem");
+        set_modified(&old_path, SystemTime::now() - Duration::from_secs(60));
+        let new_path = fixture.demo_dir.path().join("new.dem");
+        fs::rename(&old_path, &new_path).unwrap();
+
+        cache.rename(&old_path, &new_path).unwrap();
+
+        assert!(!fixture.has_entry(&old_path));
+        assert!(!fixture.has_entry(&new_path));
+    }
+
+    #[test]
+    fn test_renaming_a_demo_without_an_entry_succeeds() {
+        let fixture = Fixture::new();
+
+        let old_path = fixture.demo_dir.path().join("never parsed.dem");
+        let new_path = fixture.not_a_demo("renamed.dem");
+
+        fixture.cache().rename(&old_path, &new_path).unwrap();
+        assert!(!fixture.has_entry(&new_path));
     }
 
     #[test]

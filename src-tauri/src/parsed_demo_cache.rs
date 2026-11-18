@@ -170,4 +170,22 @@ mod tests {
 
         assert_eq!(Some(original), read_back);
     }
+
+    /// Pins the key of an entry, to notice when a dependency or toolchain update changes how keys
+    /// are computed: through `wyhash`, or through `std`'s `Hash for Path`, which Rust doesn't
+    /// promise to keep stable between releases.
+    ///
+    /// A failure is harmless. A release invalidates every entry anyway, and the startup cleanup
+    /// deletes entries that aren't stored under their current key. Check that the change is
+    /// expected, then update the constant.
+    ///
+    /// The path is relative, with forward slashes and no prefix: Windows hashes separators and
+    /// drive prefixes differently, so the constant holds only on Unix.
+    #[test]
+    #[cfg(unix)]
+    fn test_cache_key_is_stable() {
+        let key = ParsedDemoCache::cache_key("demos/2024-01-01_20-00-00.dem").unwrap();
+
+        assert_eq!(Path::new("d0f4dd6d9352e6a6/2024-01-01_20-00-00.bin"), key);
+    }
 }

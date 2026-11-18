@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { List, type RowComponentProps } from "react-window";
+import {
+  List,
+  type ListImperativeAPI,
+  type RowComponentProps,
+} from "react-window";
 
 import { useDebouncedCallback } from "@mantine/hooks";
 
@@ -29,6 +33,21 @@ export default function DemoList({ demos, onDemosChanged }: DemoListProps) {
   const [scrollPos, setScrollPos] = useLocationRef("scrollPos", 0);
 
   const handleScroll = useDebouncedCallback(setScrollPos, 500);
+
+  // Restored once, when react-window first hands over the list's element. It calls `listRef`
+  // again whenever it rebuilds its handle, as when the number of demos changes, and `scrollPos`
+  // is saved only once scrolling stops, so restoring it again would jump back.
+  const scrollPosToRestore = useRef<number | null>(scrollPos);
+  const restoreScrollPos = useCallback((list: ListImperativeAPI | null) => {
+    const element = list?.element;
+    if (element && scrollPosToRestore.current !== null) {
+      element.scrollTo({
+        top: scrollPosToRestore.current,
+        behavior: "instant",
+      });
+      scrollPosToRestore.current = null;
+    }
+  }, []);
 
   const [selectedRows, setSelectedRows] = useState<boolean[]>(
     Array(demos.length).fill(false)
@@ -152,9 +171,7 @@ export default function DemoList({ demos, onDemosChanged }: DemoListProps) {
         rowCount={demos.length}
         rowHeight={120 + PADDING_SIZE}
         onScroll={(event) => handleScroll(event.currentTarget.scrollTop)}
-        listRef={(ref) => {
-          ref?.element?.scrollTo({ top: scrollPos, behavior: "instant" });
-        }}
+        listRef={restoreScrollPos}
       />
       <BottomBar
         totalDemoCount={demos.length}

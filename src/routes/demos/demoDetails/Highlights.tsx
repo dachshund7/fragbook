@@ -105,6 +105,7 @@ function visibleHighlightTypes(filters: Filters): HighlightType[] {
     result.push("Message");
     result.push("RoundStalemate");
     result.push("SuddenDeath");
+    result.push("Pause");
     result.push("RoundStart");
     result.push("RoundWin");
   }

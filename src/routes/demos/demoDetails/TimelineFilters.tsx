@@ -120,7 +120,7 @@ export default function TimelineFilters({
           onChange={handleChange("connectionMessages")}
         />
         <ToggleButton
-          label="Rounds"
+          label="Rounds and pauses"
           checked={filters.visibleHighlights.rounds}
           onChange={handleChange("rounds")}
         />

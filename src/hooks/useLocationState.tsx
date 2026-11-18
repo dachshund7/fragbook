@@ -10,6 +10,9 @@ export default function useLocationState<T>(key: string, fallback: T) {
     navigate(".", {
       state: { ...location.state, [key]: newState },
       replace: true,
+      // A navigation to the same URL would otherwise run the route's loaders again: switching
+      // tabs in the details view would load the whole game summary again
+      defaultShouldRevalidate: false,
     });
   }
 

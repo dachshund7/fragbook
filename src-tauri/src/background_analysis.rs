@@ -347,8 +347,8 @@ impl Shared {
     }
 
     fn analyse(&self, path: &Path) -> Analysed {
-        // The file's own mtime, rather than the demo list's: `DemoMetadataCache` never re-reads a
-        // demo it holds, so its value can be out of date
+        // The file's own mtime, rather than the demo list's, which is as old as the listing that
+        // queued the demo
         let modified = match fs::metadata(path).and_then(|metadata| metadata.modified()) {
             Ok(modified) => modified,
             Err(error) if error.kind() == ErrorKind::NotFound => return Analysed::Gone,

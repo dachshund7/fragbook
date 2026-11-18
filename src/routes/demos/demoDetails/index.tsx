@@ -50,7 +50,12 @@ import useStore from "@/hooks/useStore";
 import { openDeleteDemoModal } from "@/modals/DeleteDemoModal";
 import { openRenameDemoModal } from "@/modals/RenameDemoModal";
 import { RconContext } from "@/RconContext";
-import { decodeParam, formatDuration, formatFileSize } from "@/util";
+import {
+  decodePathParam,
+  encodePathParam,
+  formatDuration,
+  formatFileSize,
+} from "@/util";
 import DemoTagsInput from "./DemoTagsInput";
 import EventsList from "./EventsList";
 import Highlights from "./Highlights";
@@ -80,7 +85,7 @@ function DemoTitle({ demo }: { demo: Demo }) {
           size="sm"
           onClick={() =>
             openRenameDemoModal(demo, (newPath) => {
-              navigate(`/demos/show/${btoa(newPath)}`, {
+              navigate(`/demos/show/${encodePathParam(newPath)}`, {
                 replace: true,
               });
             })
@@ -307,14 +312,14 @@ function ErrorElement() {
 }
 
 export const loader: LoaderFunction = async ({ params }) => {
-  const demoPath = decodeParam(params.demoPath);
-
-  if (demoPath === undefined) {
+  if (params.demoPath === undefined) {
     log.error(
       "demoPath was undefined in demoDetailsRoute. This should not happen."
     );
     return redirect("/demos");
   }
+
+  const demoPath = decodePathParam(params.demoPath);
 
   const demo = await getDemo(demoPath);
 

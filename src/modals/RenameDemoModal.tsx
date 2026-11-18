@@ -9,7 +9,7 @@ import type { Demo } from "@/demo";
 
 export async function openRenameDemoModal(
   demo: Demo,
-  onConfirm: (newPath: string) => void
+  onRenamed: (newPath: string) => void
 ) {
   const parentDirectory = await path.dirname(demo.path);
 
@@ -19,12 +19,12 @@ export async function openRenameDemoModal(
     centered: true,
     innerProps: {
       oldName: demo.name,
-      async onConfirm(newName: string) {
+      async rename(newName: string) {
         const newPath = await path.join(parentDirectory, `${newName}.dem`);
 
         await renameDemo(demo.path, newPath);
 
-        onConfirm(newPath);
+        onRenamed(newPath);
       },
     },
   });
@@ -32,13 +32,13 @@ export async function openRenameDemoModal(
 
 type RenameDemoModalProps = {
   oldName: string;
-  onConfirm(newName: string): void;
+  rename(newName: string): Promise<void>;
 };
 
 export const RenameDemoModal = ({
   context,
   id,
-  innerProps: { oldName, onConfirm },
+  innerProps: { oldName, rename },
 }: ContextModalProps<RenameDemoModalProps>) => {
   const form = useForm<{ name: string }>({
     initialValues: {
@@ -49,6 +49,10 @@ export const RenameDemoModal = ({
         if (value.length === 0) {
           return "This cannot be empty";
         }
+        // A separator would move the demo to another folder
+        if (/[/\\]/.test(value)) {
+          return "The name can't contain / or \\";
+        }
         return null;
       },
     },
@@ -57,9 +61,14 @@ export const RenameDemoModal = ({
 
   return (
     <form
-      onSubmit={form.onSubmit(({ name }) => {
-        onConfirm(name);
-        context.closeModal(id);
+      onSubmit={form.onSubmit(async ({ name }) => {
+        try {
+          await rename(name);
+          context.closeModal(id);
+        } catch (error) {
+          // Such as another demo with that name: `invoke` rejects with the backend's message
+          form.setFieldError("name", String(error));
+        }
       })}
     >
       <Stack gap="xs">
@@ -73,7 +82,9 @@ export const RenameDemoModal = ({
           <Button variant="default" onClick={() => context.closeModal(id)}>
             Cancel
           </Button>
-          <Button type="submit">Confirm</Button>
+          <Button type="submit" loading={form.submitting}>
+            Confirm
+          </Button>
         </Group>
       </Stack>
     </form>

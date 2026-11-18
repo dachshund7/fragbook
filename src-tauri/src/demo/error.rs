@@ -8,6 +8,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     #[error("bad filename")]
     BadFilename,
+    /// A rename would have replaced this file, named by its file name
+    #[error("a file named {0} already exists")]
+    AlreadyExists(String),
     #[error("postcard (de-)serialization failed: {0}")]
     Postcard(#[from] postcard::Error),
     #[error("bitbuffer error: {0}")]

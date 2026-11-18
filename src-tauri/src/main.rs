@@ -28,7 +28,6 @@ mod demo_cache;
 mod disk_cache;
 mod game_summaries;
 mod parsed_demo_cache;
-mod std_ext;
 mod thread_priority;
 
 #[cfg(test)]

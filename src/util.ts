@@ -39,6 +39,27 @@ export function drop<V>(key: string) {
     rest;
 }
 
-export function decodeParam(param: string | undefined): string | undefined {
-  return param === undefined ? undefined : atob(param);
+/**
+ * Encodes a filesystem path for a route parameter, as base64url of its UTF-8 bytes. `btoa` alone
+ * throws on characters above U+00FF, and the `/` of standard base64 would split the parameter.
+ */
+export function encodePathParam(path: string): string {
+  const binary = Array.from(new TextEncoder().encode(path), (byte) =>
+    String.fromCharCode(byte)
+  ).join("");
+
+  return btoa(binary)
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+/** Decodes a route parameter made by `encodePathParam` */
+export function decodePathParam(param: string): string {
+  // `atob` accepts base64 without its padding
+  const binary = atob(param.replaceAll("-", "+").replaceAll("_", "/"));
+
+  return new TextDecoder().decode(
+    Uint8Array.from(binary, (char) => char.charCodeAt(0))
+  );
 }

@@ -21,6 +21,7 @@ import { HeaderButton, LoaderFallback } from "@/components";
 import type { Demo, DemoFilter, SortKey, SortOrder } from "@/demo";
 import useLocationState from "@/hooks/useLocationState";
 import type { Path } from "@/store";
+import { decodePathParam } from "@/util";
 import DemoList from "./DemoList";
 import {
   type FilterKey,
@@ -123,7 +124,7 @@ function DemoListLoader({
 
 export default () => {
   const { path: encodedPath } = useParams() as { path: Path };
-  const path = atob(encodedPath);
+  const path = decodePathParam(encodedPath);
   const [revision, setRevision] = useState(0);
 
   const [query, setQuery] = useLocationState("query", "");

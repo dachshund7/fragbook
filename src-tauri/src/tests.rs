@@ -100,7 +100,7 @@ fn test_demo_loading() {
 
     let demos = demo_paths
         .iter()
-        .filter_map(|demo_path| read_demo(demo_path).ok())
+        .filter_map(|(demo_path, _stamp)| read_demo(demo_path).ok())
         .collect::<Vec<Demo>>();
 
     // Only one of the four entries in the directory is a valid demo.
@@ -157,7 +157,11 @@ fn test_demo_paths_keep_dots_in_names() {
     }
     std::fs::create_dir(dir.path().join("folder.dem")).unwrap();
 
-    let mut demo_paths = read_demo_paths_in_directory(dir.path().to_str().unwrap()).unwrap();
+    let mut demo_paths: Vec<_> = read_demo_paths_in_directory(dir.path().to_str().unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|(path, _stamp)| path)
+        .collect();
     demo_paths.sort();
 
     let expected = ["match v1.2.dem", "plain.dem"].map(|name| {

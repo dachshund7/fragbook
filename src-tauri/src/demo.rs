@@ -2,7 +2,7 @@ use std::{
     cmp::Ordering,
     ffi::OsStr,
     fs::{self, File, read_dir},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -147,24 +147,30 @@ pub fn read_demo_header(path: &str) -> Result<tf_demo_parser::demo::header::Head
     Ok(header)
 }
 
-/// Read the JSON file at `json_path` and extract lists of tags and events.
-/// If no JSON file exists or it is invalid, empty lists will be returned.
-pub fn read_events_and_tags(json_path: &Path) -> (Vec<DemoEvent>, Vec<String>) {
-    // This fails if the file does not exist or is not readable
-    if let Ok(bytes) = fs::read(json_path) {
-        // This fails if the file does not contain valid JSON matching the `DemoJsonFile` type.
-        if let Ok(deserialized) = serde_json::from_slice::<DemoJsonFileDe>(&bytes) {
-            return (
-                deserialized.events.unwrap_or_default(),
-                deserialized.tags.unwrap_or_default(),
-            );
-        }
-        warn!("Invalid JSON file at {}", json_path.display());
-    }
+/// Read the JSON file at `json_path` and extract lists of tags and events, which are empty if
+/// there is no such file
+///
+/// # Errors
+/// If the file can't be read, or doesn't hold valid JSON of the expected shape
+pub fn read_sidecar(json_path: &Path) -> Result<(Vec<DemoEvent>, Vec<String>)> {
+    let bytes = match fs::read(json_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(error.into()),
+    };
 
-    // If the JSON file does not exist or contains invalid content,
-    // Return empty lists for events and tags
-    (Vec::new(), Vec::new())
+    let DemoJsonFileDe { events, tags } = serde_json::from_slice(&bytes)?;
+
+    Ok((events.unwrap_or_default(), tags.unwrap_or_default()))
+}
+
+/// Like [`read_sidecar`], but with empty lists for a file that can't be read or is invalid, for
+/// showing the demo
+pub fn read_events_and_tags(json_path: &Path) -> (Vec<DemoEvent>, Vec<String>) {
+    read_sidecar(json_path).unwrap_or_else(|error| {
+        warn!("Could not read {}: {error}", json_path.display());
+        Default::default()
+    })
 }
 
 /// Read the demo at `path`.
@@ -192,25 +198,26 @@ pub fn read_demo(path: &str) -> Result<Demo> {
     ))
 }
 
-/// Find all .dem files in the directory at `dir_path` and return their paths, leaving out paths
-/// that aren't valid UTF-8
+/// Find all .dem files in the directory at `dir_path` and return their paths with their stamps,
+/// leaving out paths that aren't valid UTF-8
 ///
 /// The paths are the directory entries' own. Rebuilding one from the file stem would cut a name
-/// like `match v1.2.dem` at its last dot.
-pub fn read_demo_paths_in_directory(dir_path: &str) -> Result<Vec<String>> {
-    let dir_iterator = read_dir(dir_path)?;
-
+/// like `match v1.2.dem` at its last dot. The stamps come from the directory entries too, which
+/// on Windows costs no system call per file.
+pub fn read_demo_paths_in_directory(dir_path: &str) -> Result<Vec<(String, FileStamp)>> {
     let mut demos = Vec::new();
 
-    for dir_entry in dir_iterator
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_file()))
-    {
+    for dir_entry in read_dir(dir_path)?.flatten() {
         let path = dir_entry.path();
-        if path.extension() == Some(OsStr::new("dem"))
+        if path.extension() != Some(OsStr::new("dem")) {
+            continue;
+        }
+
+        if let Ok(metadata) = dir_entry.metadata()
+            && metadata.is_file()
             && let Ok(path) = path.into_os_string().into_string()
         {
-            demos.push(path);
+            demos.push((path, FileStamp::of(&metadata)));
         }
     }
 
@@ -221,19 +228,17 @@ pub fn read_demos_in_directory(
     dir_path: &str,
     demo_cache: &mut DemoMetadataCache,
 ) -> Result<Vec<Arc<Demo>>> {
-    read_demo_paths_in_directory(dir_path).map(|demo_paths| {
-        demo_paths
-            .iter()
-            .filter_map(|demo_path| match demo_cache.get_demo(demo_path) {
-                Ok(demo) => Some(demo),
-                Err(error) => {
-                    log::warn!("Could not load demo at {demo_path}: {error}");
+    let demos = read_demo_paths_in_directory(dir_path)?
+        .into_iter()
+        .filter_map(|(demo_path, stamp)| {
+            demo_cache
+                .get_listed_demo(&demo_path, stamp)
+                .inspect_err(|error| log::warn!("Could not load demo at {demo_path}: {error}"))
+                .ok()
+        })
+        .collect();
 
-                    None
-                }
-            })
-            .collect()
-    })
+    Ok(demos)
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Deserialize)]
@@ -463,8 +468,10 @@ pub fn write_events_and_tags(
     tags: &Vec<String>,
 ) -> Result<()> {
     if events.is_empty() && tags.is_empty() {
-        fs::remove_file(json_path)?;
-        return Ok(());
+        return match fs::remove_file(json_path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
     }
 
     let mut file = fs::OpenOptions::new()

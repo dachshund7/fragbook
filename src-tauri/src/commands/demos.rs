@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use tauri::{State, async_runtime::Mutex};
 
@@ -9,7 +12,6 @@ use crate::{
     },
     demo_cache::DemoMetadataCache,
     parsed_demo_cache::ParsedDemoCache,
-    traits::Cache,
 };
 
 /// Log the invocation of a tauri command
@@ -122,7 +124,7 @@ pub async fn delete_demo(
     demo_path: &str,
     trash: bool,
     demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-    disk_cache: State<'_, ParsedDemoCache>,
+    disk_cache: State<'_, Arc<ParsedDemoCache>>,
 ) -> Result<()> {
     log_command!("delete_demo {demo_path}");
 
@@ -139,7 +141,7 @@ pub async fn rename_demo(
     demo_path: &str,
     new_path: &str,
     demo_cache: State<'_, Mutex<DemoMetadataCache>>,
-    disk_cache: State<'_, ParsedDemoCache>,
+    disk_cache: State<'_, Arc<ParsedDemoCache>>,
 ) -> Result<()> {
     log_command!("rename_demo {demo_path} {new_path}");
 
@@ -154,9 +156,14 @@ pub async fn rename_demo(
 /// Removes the cache entry of a demo that was renamed or deleted. A failure is only logged: the
 /// command has already changed the demo itself, and a stale entry is never used, since its header
 /// names the old path.
-async fn remove_parsed_demo(disk_cache: &ParsedDemoCache, demo_path: &str) {
-    if let Err(error) = disk_cache.remove(demo_path).await {
-        log::error!("Could not remove the cache entry of {demo_path}: {error}");
+async fn remove_parsed_demo(disk_cache: &Arc<ParsedDemoCache>, demo_path: &str) {
+    let disk_cache = Arc::clone(disk_cache);
+    let path = PathBuf::from(demo_path);
+
+    match tauri::async_runtime::spawn_blocking(move || disk_cache.remove(&path)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::error!("Could not remove the cache entry of {demo_path}: {error}"),
+        Err(error) => log::error!("Could not remove the cache entry of {demo_path}: {error}"),
     }
 }
 
@@ -175,32 +182,40 @@ pub async fn get_demo(
 #[tauri::command]
 pub async fn get_demo_details(
     demo_path: &str,
-    disk_cache: State<'_, ParsedDemoCache>,
+    disk_cache: State<'_, Arc<ParsedDemoCache>>,
 ) -> Result<GameSummary> {
     log_command!("get_demo_details {}", demo_path);
-
-    match disk_cache.get(demo_path).await {
-        Ok(Some(game_summary)) => {
-            log::trace!("cache hit for {demo_path}");
-
-            return Ok(game_summary);
-        }
-        Ok(None) => {
-            log::trace!("cache miss for {demo_path}");
-        }
-        Err(error) => {
-            log::warn!("could not read demo cache entry for {demo_path}: {error}");
-        }
-    }
 
     // Parsing takes seconds of CPU time, which would hold up other commands on the async runtime.
     // Run on the blocking pool, where a panic in the analyser also becomes an error, rather than a
     // promise that never settles.
+    let disk_cache = Arc::clone(&disk_cache);
     let path = PathBuf::from(demo_path);
-    let game_summary =
-        tauri::async_runtime::spawn_blocking(move || read_demo_details(&path)).await??;
 
-    if let Err(error) = disk_cache.insert(demo_path, &game_summary).await {
+    tauri::async_runtime::spawn_blocking(move || load_or_parse(&disk_cache, &path)).await?
+}
+
+/// Reads the demo's summary from the cache, or parses the demo and stores the result
+fn load_or_parse(disk_cache: &ParsedDemoCache, demo_path: &Path) -> Result<GameSummary> {
+    let display_path = demo_path.display();
+
+    match disk_cache.get(demo_path) {
+        Ok(Some(game_summary)) => {
+            log::trace!("cache hit for {display_path}");
+
+            return Ok(game_summary);
+        }
+        Ok(None) => {
+            log::trace!("cache miss for {display_path}");
+        }
+        Err(error) => {
+            log::warn!("could not read demo cache entry for {display_path}: {error}");
+        }
+    }
+
+    let game_summary = read_demo_details(demo_path)?;
+
+    if let Err(error) = disk_cache.insert(demo_path, &game_summary) {
         // Log the error, but don't fail the entire operation
         log::error!("Could not insert cache entry: {error}");
     }

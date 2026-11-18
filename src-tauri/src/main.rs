@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+use std::sync::Arc;
+
 use clap::Parser;
 use log::LevelFilter;
 use tauri::{Manager, async_runtime::Mutex};
@@ -21,7 +23,6 @@ mod demo_cache;
 mod disk_cache;
 mod parsed_demo_cache;
 mod std_ext;
-mod traits;
 
 #[cfg(test)]
 mod tests;
@@ -90,9 +91,9 @@ fn main() {
                 .app_cache_dir()
                 .map_err(|error| format!("Failed to resolve cache directory: {error}"))?;
 
-            app.manage(parsed_demo_cache::ParsedDemoCache::new(
+            app.manage(Arc::new(parsed_demo_cache::ParsedDemoCache::new(
                 cache_path.join("parsed"),
-            ));
+            )));
             app.manage(Mutex::new(DemoMetadataCache::new()));
 
             Ok(())

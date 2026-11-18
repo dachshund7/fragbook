@@ -1,9 +1,8 @@
 use std::{
+    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
-
-use crate::traits::Cache;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -17,6 +16,7 @@ pub enum Error {
     InvalidFilename(PathBuf),
 }
 
+/// Files under a directory, each holding the bytes stored under a relative path
 pub struct DiskCache {
     path: PathBuf,
 }
@@ -26,54 +26,33 @@ impl DiskCache {
         Self { path }
     }
 
-    fn path_of_key(&self, key: impl AsRef<Path>) -> PathBuf {
+    fn path_of_key(&self, key: &Path) -> PathBuf {
         self.path.join(key)
     }
-}
 
-impl Cache for DiskCache {
-    type Key = Path;
-    type Value = Vec<u8>;
-    type Error = Error;
-
-    async fn get(&self, key: impl AsRef<Self::Key>) -> Result<Option<Self::Value>, Self::Error> {
-        let path = self.path_of_key(key);
-
-        let bytes = match tokio::fs::read(path).await {
-            Ok(bytes) => bytes,
-            Err(error) => match error.kind() {
-                ErrorKind::NotFound => return Ok(None),
-                _ => return Err(error.into()),
-            },
-        };
-
-        Ok(Some(bytes))
+    pub fn get(&self, key: &Path) -> Result<Option<Vec<u8>>, Error> {
+        match fs::read(self.path_of_key(key)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
-    async fn insert(
-        &self,
-        key: impl AsRef<Self::Key>,
-        bytes: &Self::Value,
-    ) -> Result<(), Self::Error> {
+    pub fn insert(&self, key: &Path, bytes: &[u8]) -> Result<(), Error> {
         let path = self.path_of_key(key);
 
-        if let Some(parent) = path.parent()
-            && let Err(error) = tokio::fs::create_dir_all(parent).await
-            && error.kind() != ErrorKind::AlreadyExists
-        {
-            return Err(error.into());
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
 
-        tokio::fs::write(path, bytes).await?;
+        fs::write(path, bytes)?;
 
         Ok(())
     }
 
     /// Removes the entry at `key`. An entry that doesn't exist counts as removed.
-    async fn remove(&self, key: impl AsRef<Self::Key>) -> Result<(), Self::Error> {
-        let path = self.path_of_key(key);
-
-        match tokio::fs::remove_file(path).await {
+    pub fn remove(&self, key: &Path) -> Result<(), Error> {
+        match fs::remove_file(self.path_of_key(key)) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         }

@@ -1,4 +1,5 @@
 use std::{
+    fs,
     hash::{Hash, Hasher},
     io,
     path::{Path, PathBuf},
@@ -11,7 +12,6 @@ use wyhash::WyHash;
 use crate::{
     demo::analyser::{self, GameSummary},
     disk_cache::{DiskCache, Error},
-    traits::Cache,
 };
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -40,7 +40,8 @@ impl ParsedDemoCache {
     }
 
     fn cache_key(demo_path: impl AsRef<Path>) -> Result<PathBuf, Error> {
-        let parent_dir = demo_path.as_ref().parent().unwrap_or(Path::new(""));
+        let demo_path = demo_path.as_ref();
+        let parent_dir = demo_path.parent().unwrap_or(Path::new(""));
         let parent_dir_hash = {
             let mut hasher = WyHash::with_seed(0);
             parent_dir.hash(&mut hasher);
@@ -50,9 +51,8 @@ impl ParsedDemoCache {
         // Appended rather than set with `set_extension`, which would replace whatever follows
         // the stem's last dot, giving `match v1.2.dem` and `match v1.3.dem` the same key
         let mut name = demo_path
-            .as_ref()
             .file_stem()
-            .ok_or_else(|| Error::InvalidFilename(demo_path.as_ref().to_owned()))?
+            .ok_or_else(|| Error::InvalidFilename(demo_path.to_owned()))?
             .to_owned();
         name.push(".bin");
 
@@ -62,10 +62,8 @@ impl ParsedDemoCache {
         Ok(key)
     }
 
-    async fn header(demo_path: impl AsRef<Path>) -> io::Result<Header> {
-        let demo_path = demo_path.as_ref();
-
-        let metadata = tokio::fs::metadata(demo_path).await?;
+    fn header(demo_path: &Path) -> io::Result<Header> {
+        let metadata = fs::metadata(demo_path)?;
 
         let header = Header {
             path: demo_path.to_owned(),
@@ -81,27 +79,16 @@ impl ParsedDemoCache {
 
         Ok(header)
     }
-}
 
-impl Cache for ParsedDemoCache {
-    type Key = str;
-    type Value = GameSummary;
-    type Error = Error;
-
-    async fn get(
-        &self,
-        demo_path: impl AsRef<Self::Key>,
-    ) -> Result<Option<Self::Value>, Self::Error> {
-        let demo_path = demo_path.as_ref();
-
-        log::trace!(target: "CACHE", "get {demo_path}");
+    pub fn get(&self, demo_path: &Path) -> Result<Option<GameSummary>, Error> {
+        log::trace!(target: "CACHE", "get {}", demo_path.display());
 
         let key = Self::cache_key(demo_path)?;
 
-        if let Some(raw_entry_bytes) = self.disk_cache.get(&key).await? {
+        if let Some(raw_entry_bytes) = self.disk_cache.get(&key)? {
             let raw_entry: RawEntry = postcard::from_bytes(&raw_entry_bytes)?;
 
-            let expected_header = Self::header(demo_path).await?;
+            let expected_header = Self::header(demo_path)?;
 
             if raw_entry.header == expected_header {
                 let value: GameSummary = postcard::from_bytes(raw_entry.content)?;
@@ -116,17 +103,11 @@ impl Cache for ParsedDemoCache {
         }
     }
 
-    async fn insert(
-        &self,
-        demo_path: impl AsRef<Self::Key>,
-        game_summary: &Self::Value,
-    ) -> Result<(), Self::Error> {
-        let demo_path = demo_path.as_ref();
-
-        log::trace!(target: "CACHE", "insert {demo_path}");
+    pub fn insert(&self, demo_path: &Path, game_summary: &GameSummary) -> Result<(), Error> {
+        log::trace!(target: "CACHE", "insert {}", demo_path.display());
 
         let key = Self::cache_key(demo_path)?;
-        let header = Self::header(demo_path).await?;
+        let header = Self::header(demo_path)?;
 
         let demo_bytes = postcard::to_stdvec(game_summary)?;
 
@@ -136,17 +117,15 @@ impl Cache for ParsedDemoCache {
         };
         let entry_bytes = postcard::to_stdvec(&entry)?;
 
-        self.disk_cache.insert(&key, &entry_bytes).await
+        self.disk_cache.insert(&key, &entry_bytes)
     }
 
-    async fn remove(&self, demo_path: impl AsRef<Self::Key>) -> Result<(), Self::Error> {
-        let demo_path = demo_path.as_ref();
-
-        log::trace!(target: "CACHE", "remove {demo_path}");
+    pub fn remove(&self, demo_path: &Path) -> Result<(), Error> {
+        log::trace!(target: "CACHE", "remove {}", demo_path.display());
 
         let key = Self::cache_key(demo_path)?;
 
-        self.disk_cache.remove(&key).await
+        self.disk_cache.remove(&key)
     }
 }
 
@@ -154,22 +133,18 @@ impl Cache for ParsedDemoCache {
 mod tests {
     use std::path::Path;
 
-    use crate::{demo::read_demo_details, parsed_demo_cache::ParsedDemoCache, traits::Cache};
+    use crate::{demo::read_demo_details, parsed_demo_cache::ParsedDemoCache};
 
-    #[tokio::test]
-    async fn test_cache_roundtrip() {
-        let cache_path = std::env::temp_dir().join("demoman_cache_test");
-        let cache = ParsedDemoCache::new(cache_path.clone());
-        let demo_path = "src/tests/data/demos/test_demo.dem";
+    #[test]
+    fn test_cache_roundtrip() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = ParsedDemoCache::new(cache_dir.path().to_owned());
+        let demo_path = Path::new("src/tests/data/demos/test_demo.dem");
 
-        let original = read_demo_details(Path::new(demo_path)).expect("failed to parse test demo");
+        let original = read_demo_details(demo_path).expect("failed to parse test demo");
 
-        cache.insert(demo_path, &original).await.unwrap();
-        let read_back = cache.get(demo_path).await;
-
-        // Clean up even if the test fails
-        tokio::fs::remove_dir_all(cache_path).await.unwrap();
-        let read_back = read_back.expect("get failed");
+        cache.insert(demo_path, &original).unwrap();
+        let read_back = cache.get(demo_path).expect("get failed");
 
         assert_eq!(Some(original), read_back);
     }
@@ -192,12 +167,12 @@ mod tests {
         assert_eq!(Path::new("d0f4dd6d9352e6a6/2024-01-01_20-00-00.bin"), key);
     }
 
-    #[tokio::test]
-    async fn test_removing_a_missing_entry_succeeds() {
+    #[test]
+    fn test_removing_a_missing_entry_succeeds() {
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = ParsedDemoCache::new(cache_dir.path().to_owned());
 
-        cache.remove("demos/never parsed.dem").await.unwrap();
+        cache.remove(Path::new("demos/never parsed.dem")).unwrap();
     }
 
     #[test]

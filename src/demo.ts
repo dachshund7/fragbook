@@ -100,7 +100,13 @@ export type PointCapturedHighlight = {
   cappers: HighlightPlayerSnapshot[];
 };
 
+/** A round ended without a winner */
 export type RoundStalemateHighlight = {
+  reason: number;
+};
+
+/** A round ran out of time, and goes on in sudden death */
+export type SuddenDeathHighlight = {
   reason: number;
 };
 
@@ -141,6 +147,7 @@ export type Highlight =
   | { CrossbowAirshot: CrossbowAirshotHighlight }
   | { PointCaptured: PointCapturedHighlight }
   | { RoundStalemate: RoundStalemateHighlight }
+  | { SuddenDeath: SuddenDeathHighlight }
   | { RoundStart: RoundStartHighlight }
   | { RoundWin: RoundWinHighlight }
   | { PlayerConnected: PlayerConnectedHighlight }
@@ -160,6 +167,7 @@ export type TaggedHighlight =
   | { type: "CrossbowAirshot"; highlight: CrossbowAirshotHighlight }
   | { type: "PointCaptured"; highlight: PointCapturedHighlight }
   | { type: "RoundStalemate"; highlight: RoundStalemateHighlight }
+  | { type: "SuddenDeath"; highlight: SuddenDeathHighlight }
   | { type: "RoundStart"; highlight: RoundStartHighlight }
   | { type: "RoundWin"; highlight: RoundWinHighlight }
   | { type: "PlayerConnected"; highlight: PlayerConnectedHighlight }

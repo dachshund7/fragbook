@@ -26,6 +26,7 @@ import {
   type RoundStalemateHighlight,
   type RoundStartHighlight,
   type RoundWinHighlight,
+  type SuddenDeathHighlight,
   type Team,
 } from "@/demo";
 
@@ -318,6 +319,10 @@ function RoundStalemateHighlightBox({
   );
 }
 
+function SuddenDeathHighlightBox({ reason: _reason }: SuddenDeathHighlight) {
+  return <div className={classes.highlightCenter}>Sudden death</div>;
+}
+
 function RoundStartHighlightBox({
   full_reset: _full_reset,
 }: RoundStartHighlight) {
@@ -397,6 +402,8 @@ export default function HighlightBox({ event }: HighlightProps) {
       return PointCapturedHighlightBox(highlight);
     case "RoundStalemate":
       return RoundStalemateHighlightBox(highlight);
+    case "SuddenDeath":
+      return SuddenDeathHighlightBox(highlight);
     case "RoundStart":
       return RoundStartHighlightBox(highlight);
     case "RoundWin":

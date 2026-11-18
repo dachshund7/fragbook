@@ -8,6 +8,8 @@ DemoMan is a desktop manager for Team Fortress 2 demo (`.dem`) files, built with
 
 The Cargo workspace root is the repo root (its only member is `src-tauri`), so `cargo` commands run from the top level and build output goes to `./target`. The crate uses Rust 2024 with `rust-version` set to the current stable release, and modules are `foo.rs` beside a `foo/` directory, never `foo/mod.rs` (enforced by `clippy::mod_module_files`).
 
+`tf-demo-parser` is vendored in `vendor/tf-demo-parser/`, substituted through `[patch.crates-io]` and excluded from the workspace, so clippy, rustfmt and the tests skip it. Its `VENDORED.md` lists the local changes; keep that list current when changing the copy.
+
 ## Commands
 
 ```sh

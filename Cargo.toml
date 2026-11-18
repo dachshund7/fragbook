@@ -1,5 +1,7 @@
 [workspace]
 members = ["src-tauri"]
+# Vendored dependencies are not ours to lint, format or test
+exclude = ["vendor/tf-demo-parser"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -17,3 +19,7 @@ used_underscore_binding = "allow"
 
 [profile.dev]
 opt-level = 3
+
+# tf-demo-parser is vendored; vendor/tf-demo-parser/VENDORED.md lists its local changes
+[patch.crates-io]
+tf-demo-parser = { path = "vendor/tf-demo-parser" }

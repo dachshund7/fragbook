@@ -2089,7 +2089,7 @@ impl GameDetailsAnalyser {
     }
 }
 
-/// The demo analysed by `test_parser` and `test_bincode`.
+/// The demo analysed by `test_parser` and `test_postcard`.
 /// Set `DEMO_PATH` to analyse a different demo, e.g.
 /// `DEMO_PATH=/path/to/demo.dem cargo test test_parser -- --nocapture`
 #[cfg(test)]
@@ -2115,11 +2115,11 @@ fn test_parser() {
 }
 
 #[test]
-fn test_bincode() {
+fn test_postcard() {
     let (_header, state) = parse_demo(&test_demo_path());
 
-    let bytes = bincode::serialize(&state).unwrap();
-    let decoded: GameSummary = bincode::deserialize(&bytes).unwrap();
+    let bytes = postcard::to_stdvec(&state).unwrap();
+    let decoded: GameSummary = postcard::from_bytes(&bytes).unwrap();
 
     assert_eq!(decoded, state);
 }

@@ -147,7 +147,7 @@ export type Highlight =
   | { Pause: PauseHighlight };
 
 // Awful hack to get around using #[serde(tag = "...")],
-// which is unsupported by bincode.
+// which postcard, the format of the parsed-demo cache, doesn't support.
 export type TaggedHighlight =
   | { type: "Kill"; highlight: KillHighlight }
   | { type: "KillStreak"; highlight: KillStreakHighlight }

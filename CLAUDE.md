@@ -63,11 +63,11 @@ Rust types that cross the boundary are mirrored by hand in `src/demo.ts`. The se
 ### Two tiers of demo data
 
 - **`Demo`** (list view): header fields plus events and tags. `read_demo` reads only the fixed-size demo header and the sidecar JSON, so it is cheap. `DemoMetadataCache` (`demo_cache.rs`) holds these in memory by path for the life of the process, behind a `tauri::async_runtime::Mutex` in Tauri managed state. Tag, event, rename and delete operations all go through this cache to keep it in sync with disk. It never re-reads a file it already holds, so edits made outside the app are not seen until restart. The `get_known_*` autocomplete commands are computed from whatever the cache currently holds.
-- **`GameSummary`** (details view): players, scoreboards and highlights from a full parse by `GameDetailsAnalyser` (`demo/analyser.rs`), a `tf_demo_parser::MessageHandler`. `ParsedDemoCache` stores the result on disk as bincode, at `parsed/<hash of parent dir>/<name>.bin` in the app cache dir. An entry is used only if its header (demo path, app version, mtime, file size) still matches.
+- **`GameSummary`** (details view): players, scoreboards and highlights from a full parse by `GameDetailsAnalyser` (`demo/analyser.rs`), a `tf_demo_parser::MessageHandler`. `ParsedDemoCache` stores the result on disk as [postcard](https://docs.rs/postcard), at `parsed/<hash of parent dir>/<name>.bin` in the app cache dir. An entry is used only if its header (demo path, app version, mtime, file size) still matches.
 
-Consequences of the bincode cache:
+Consequences of the postcard cache:
 
-- bincode is not self-describing, so types reachable from `GameSummary` cannot use serde attributes that depend on self-description (`#[serde(tag = ...)]`, `untagged`, `flatten`, `skip_serializing_if`). This is why `Highlight` is externally tagged. `test_bincode` round-trips a real `GameSummary` to catch violations.
+- postcard is not self-describing, so types reachable from `GameSummary` cannot use serde attributes that depend on self-description (`#[serde(tag = ...)]`, `untagged`, `flatten`, `skip_serializing_if`). This is why `Highlight` is externally tagged. `test_postcard` round-trips a real `GameSummary` to catch violations.
 - The cache header's version is the app version plus `analyser::ANALYSER_VERSION`. Bump that constant whenever the analyser's output changes for the same demo, so stale results are discarded. A cache entry that fails to decode is logged and re-parsed, but a shape change that still decodes yields garbage. When changing `GameSummary` during development, delete the `parsed/` directory.
 
 ### Scoreboard reconstruction

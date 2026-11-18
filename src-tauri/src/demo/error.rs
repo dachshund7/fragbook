@@ -8,8 +8,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     #[error("bad filename")]
     BadFilename,
-    #[error("bincode (de-)serialization failed: {0}")]
-    Bincode(#[from] bincode::Error),
+    #[error("postcard (de-)serialization failed: {0}")]
+    Postcard(#[from] postcard::Error),
     #[error("bitbuffer error: {0}")]
     Bitbuffer(#[from] bitbuffer::BitError),
     #[error("failed to trash file: {0}")]
@@ -30,7 +30,7 @@ impl From<disk_cache::Error> for Error {
     fn from(e: disk_cache::Error) -> Self {
         match e {
             disk_cache::Error::Io(io_error) => Self::from(io_error),
-            disk_cache::Error::Serde(bincode_error) => Self::from(bincode_error),
+            disk_cache::Error::Serde(postcard_error) => Self::from(postcard_error),
             disk_cache::Error::InvalidFilename(_) => Self::BadFilename,
         }
     }

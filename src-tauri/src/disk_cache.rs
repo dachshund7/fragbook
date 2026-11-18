@@ -11,7 +11,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 
     #[error("(de-)serialization error: {0}")]
-    Serde(#[from] bincode::Error),
+    Serde(#[from] postcard::Error),
 
     #[error("invalid filename: {0}")]
     InvalidFilename(PathBuf),

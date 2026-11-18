@@ -96,12 +96,12 @@ impl Cache for ParsedDemoCache {
         let key = Self::cache_key(demo_path)?;
 
         if let Some(raw_entry_bytes) = self.disk_cache.get(&key).await? {
-            let raw_entry: RawEntry = bincode::deserialize(&raw_entry_bytes)?;
+            let raw_entry: RawEntry = postcard::from_bytes(&raw_entry_bytes)?;
 
             let expected_header = Self::header(demo_path).await?;
 
             if raw_entry.header == expected_header {
-                let value: GameSummary = bincode::deserialize(raw_entry.content)?;
+                let value: GameSummary = postcard::from_bytes(raw_entry.content)?;
 
                 Ok(Some(value))
             } else {
@@ -125,13 +125,13 @@ impl Cache for ParsedDemoCache {
         let key = Self::cache_key(demo_path)?;
         let header = Self::header(demo_path).await?;
 
-        let demo_bytes = bincode::serialize(game_summary)?;
+        let demo_bytes = postcard::to_stdvec(game_summary)?;
 
         let entry = RawEntry {
             header,
             content: &demo_bytes,
         };
-        let entry_bytes = bincode::serialize(&entry)?;
+        let entry_bytes = postcard::to_stdvec(&entry)?;
 
         self.disk_cache.insert(&key, &entry_bytes).await
     }

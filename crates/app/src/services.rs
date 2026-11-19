@@ -48,6 +48,8 @@ struct SettingsStore {
 
 /// The backend, the settings and the RCON monitor, for the life of the app
 pub struct Services {
+    /// Whether the settings file didn't exist
+    first_launch: bool,
     /// Always `Some` until dropped
     runtime: Option<Runtime>,
     handle: Handle,
@@ -85,6 +87,7 @@ impl Services {
                 error,
             })?;
         let settings = settings_file.settings().clone();
+        let first_launch = settings_file.was_created();
 
         let (progress_sender, progress) = watch::channel(Progress::default());
         let backend = Arc::new(
@@ -102,6 +105,7 @@ impl Services {
         });
 
         Ok(Self {
+            first_launch,
             handle: runtime.handle().clone(),
             runtime: Some(runtime),
             backend,
@@ -127,6 +131,14 @@ impl Services {
         F::Output: Send + 'static,
     {
         self.handle.spawn(future)
+    }
+
+    /// Whether this is the first launch, which found no settings file. Then the UI offers to
+    /// import DemoMan's settings, if `demoman_import::find` finds them, or else adds TF2's demo
+    /// folder (`settings::tf2_demo_dir`).
+    #[must_use]
+    pub const fn is_first_launch(&self) -> bool {
+        self.first_launch
     }
 
     /// The settings, as the last change left them

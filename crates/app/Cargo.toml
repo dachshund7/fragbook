@@ -18,6 +18,12 @@ serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time"] }
 
+# Reads the settings DemoMan kept in WebKitGTK's localStorage, to import them
+[target.'cfg(target_os = "linux")'.dependencies]
+dirs = "7.0"
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = "1.0"
+
 [dev-dependencies]
 # Random inputs for the property tests of the string code
 fastrand = "2.5"

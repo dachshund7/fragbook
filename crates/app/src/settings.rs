@@ -103,6 +103,18 @@ pub fn random_password() -> String {
     password
 }
 
+/// TF2's own demo folder, `<TF2>/tf/demos`, if Steam has TF2 and the folder exists
+#[must_use]
+pub fn tf2_demo_dir() -> Option<DemoDir> {
+    let tf2_dir = fragbook_core::steam::get_tf2_dir().ok()?;
+    let path = Path::new(&tf2_dir).join("tf").join("demos");
+
+    path.is_dir().then(|| DemoDir {
+        path: path.to_string_lossy().into_owned(),
+        label: "TF2 demos".into(),
+    })
+}
+
 /// The path of the settings file of this build
 ///
 /// # Errors
@@ -122,6 +134,8 @@ pub fn default_path() -> Result<PathBuf, paths::UnknownDir> {
 pub struct SettingsFile {
     path: PathBuf,
     settings: Settings,
+    /// Whether [`Self::load`] found no file, as on a first launch
+    created: bool,
 }
 
 /// The result of reading the file
@@ -147,13 +161,18 @@ impl SettingsFile {
     /// If the file can't be read, or a corrupt file can't be moved aside. Failing to write the
     /// defaults is only logged.
     pub fn load(path: PathBuf) -> io::Result<Self> {
-        let (settings, write) = match read(&path, &Settings::new())? {
+        let (settings, write, created) = match read(&path, &Settings::new())? {
             Read::Object {
                 settings, complete, ..
-            } => (settings, !complete),
-            Read::Missing | Read::Corrupt => (Settings::new(), true),
+            } => (settings, !complete, false),
+            Read::Missing => (Settings::new(), true, true),
+            Read::Corrupt => (Settings::new(), true, false),
         };
-        let mut file = Self { path, settings };
+        let mut file = Self {
+            path,
+            settings,
+            created,
+        };
 
         if write && let Err(error) = file.update(|_settings| {}) {
             log::error!("Could not write {}: {error}", file.path.display());
@@ -170,6 +189,13 @@ impl SettingsFile {
     #[must_use]
     pub const fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Whether there was no settings file before: the first launch, which offers to import
+    /// DemoMan's settings, or else adds TF2's demo folder ([`tf2_demo_dir`])
+    #[must_use]
+    pub const fn was_created(&self) -> bool {
+        self.created
     }
 
     /// Applies `change` to the settings in the file as they are now, which another instance may
@@ -369,6 +395,7 @@ mod tests {
 
         let file = SettingsFile::load(path.clone()).unwrap();
 
+        assert!(file.was_created());
         let settings = file.settings();
         assert_eq!(settings.demo_dirs, []);
         assert!(!settings.skip_trash);
@@ -377,6 +404,7 @@ mod tests {
         // The random password is kept
         let again = SettingsFile::load(path).unwrap();
         assert_eq!(again.settings().rcon_password, settings.rcon_password);
+        assert!(!again.was_created());
     }
 
     #[test]

@@ -1,0 +1,121 @@
+using Gtk 4.0;
+using Adw 1;
+
+// The players tab: the two teams' tables, the spectators, and the chosen player's details
+template $FragbookPlayersTab: Gtk.Box {
+  orientation: vertical;
+
+  Gtk.ScrolledWindow {
+    hscrollbar-policy: never;
+    vexpand: true;
+
+    child: Adw.Clamp {
+      maximum-size: 1100;
+
+      child: Gtk.Box {
+        orientation: vertical;
+        spacing: 12;
+        margin-top: 12;
+        margin-bottom: 12;
+        margin-start: 12;
+        margin-end: 12;
+
+        Gtk.Box {
+          homogeneous: true;
+
+          Gtk.Label blue_score {
+            xalign: 0;
+
+            styles [
+              "title-2",
+              "team-blue",
+            ]
+          }
+
+          Gtk.Label red_score {
+            xalign: 1;
+
+            styles [
+              "title-2",
+              "team-red",
+            ]
+          }
+        }
+
+        Gtk.Box {
+          homogeneous: true;
+          spacing: 12;
+
+          Gtk.ListBox blue_list {
+            valign: start;
+            selection-mode: none;
+
+            styles [
+              "boxed-list",
+            ]
+          }
+
+          Gtk.ListBox red_list {
+            valign: start;
+            selection-mode: none;
+
+            styles [
+              "boxed-list",
+            ]
+          }
+        }
+
+        Gtk.FlowBox spectators {
+          selection-mode: none;
+          max-children-per-line: 20;
+        }
+
+        Gtk.Box player_box {
+          orientation: vertical;
+          spacing: 12;
+          margin-top: 12;
+
+          Gtk.Box {
+            spacing: 12;
+
+            Gtk.Label player_name {
+              xalign: 0;
+              selectable: true;
+
+              styles [
+                "title-3",
+              ]
+            }
+
+            Gtk.Button steam {
+              icon-name: "web-browser-symbolic";
+              tooltip-text: "View Steam Profile";
+
+              styles [
+                "flat",
+              ]
+            }
+          }
+
+          $FragbookClassBar class_bar {}
+
+          Gtk.ScrolledWindow {
+            vscrollbar-policy: never;
+
+            child: Gtk.Box scoreboard_tabs {
+              styles [
+                "linked",
+              ]
+            };
+          }
+
+          Gtk.Grid scoreboard {
+            row-spacing: 6;
+            column-spacing: 24;
+            column-homogeneous: true;
+          }
+        }
+      };
+    };
+  }
+}

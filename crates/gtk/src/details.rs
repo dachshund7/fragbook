@@ -1,0 +1,782 @@
+//! The details of one demo: the header, the demo's data, the play button, and the tabs
+
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+use adw::{prelude::*, subclass::prelude::*};
+use async_channel::Sender;
+use fragbook_app::{
+    bookmarks, format,
+    play::{PlayOption, PlayState},
+    screens::{
+        Context, Msg as AppMsg, PageId, PageMsg,
+        details::{BookmarkDialog, Details, DetailsDialog, Msg, Tab},
+        dialogs as dialog_model,
+    },
+};
+use fragbook_core::demo::{Demo, DemoEventType, analyser::GameSummary};
+use gtk::{gio, glib};
+
+use crate::{
+    alert::{Alert, Appearance},
+    dialogs::{self, DemoDialog},
+    images::Images,
+    players_tab::Players,
+    timeline_tab::Timeline,
+};
+
+mod imp {
+    use adw::subclass::prelude::*;
+    use gtk::{CompositeTemplate, glib};
+
+    #[derive(CompositeTemplate, Default)]
+    #[template(resource = "/io/github/dachshund7/Fragbook/ui/details.ui")]
+    pub struct DetailsPage {
+        #[template_child]
+        pub title: gtk::TemplateChild<adw::WindowTitle>,
+        #[template_child]
+        pub rename: gtk::TemplateChild<gtk::Button>,
+        #[template_child]
+        pub header_end: gtk::TemplateChild<crate::header::HeaderEnd>,
+        #[template_child]
+        pub tags_button: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub tag_count: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub tags_popover: gtk::TemplateChild<gtk::Popover>,
+        #[template_child]
+        pub tag_search: gtk::TemplateChild<gtk::SearchEntry>,
+        #[template_child]
+        pub tag_list: gtk::TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub stack: gtk::TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub demo_error: gtk::TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub thumbnail_stack: gtk::TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub thumbnail: gtk::TemplateChild<gtk::Picture>,
+        #[template_child]
+        pub map: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub info: gtk::TemplateChild<gtk::Grid>,
+        #[template_child]
+        pub play: gtk::TemplateChild<gtk::Button>,
+        #[template_child]
+        pub play_content: gtk::TemplateChild<adw::ButtonContent>,
+        #[template_child]
+        pub play_menu: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub tabs: gtk::TemplateChild<adw::ViewStack>,
+        #[template_child]
+        pub players_stack: gtk::TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub bookmark_list: gtk::TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub timeline_stack: gtk::TemplateChild<gtk::Stack>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for DetailsPage {
+        const NAME: &'static str = "FragbookDetailsPage";
+        type Type = super::DetailsPage;
+        type ParentType = adw::NavigationPage;
+
+        fn class_init(class: &mut Self::Class) {
+            <crate::header::HeaderEnd as glib::prelude::StaticTypeExt>::ensure_type();
+            class.bind_template();
+        }
+
+        fn instance_init(obj: &glib::subclass::InitializingObject<Self>) {
+            obj.init_template();
+        }
+    }
+
+    impl ObjectImpl for DetailsPage {}
+    impl WidgetImpl for DetailsPage {}
+    impl NavigationPageImpl for DetailsPage {}
+}
+
+glib::wrapper! {
+    pub struct DetailsPage(ObjectSubclass<imp::DetailsPage>)
+        @extends adw::NavigationPage, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+/// The tab names of the view stack
+const fn tab_name(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Players => "players",
+        Tab::Bookmarks => "bookmarks",
+        Tab::Timeline => "timeline",
+    }
+}
+
+fn tab_of(name: &str) -> Option<Tab> {
+    [Tab::Players, Tab::Bookmarks, Tab::Timeline]
+        .into_iter()
+        .find(|tab| tab_name(*tab) == name)
+}
+
+/// The action target of a play option
+const fn option_name(option: PlayOption) -> &'static str {
+    match option {
+        PlayOption::Rcon => "rcon",
+        PlayOption::CopyCommand => "copy",
+    }
+}
+
+/// A tab's halves that wait for the parse
+struct Halves {
+    error: adw::StatusPage,
+}
+
+impl Halves {
+    /// Adds a spinner and an error page to `stack`, beside `content`
+    fn add_to(stack: &gtk::Stack, content: &gtk::Widget) -> Self {
+        let spinner = gtk::Spinner::builder()
+            .spinning(true)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .width_request(32)
+            .height_request(32)
+            .build();
+        let error = adw::StatusPage::builder()
+            .icon_name("dialog-error-symbolic")
+            .title("An Error Occurred While Loading This Demo")
+            .build();
+        let retry = gtk::Button::builder()
+            .label("_Try Again")
+            .use_underline(true)
+            .halign(gtk::Align::Center)
+            .action_name("details.retry")
+            .css_classes(["pill"])
+            .build();
+        error.set_child(Some(&retry));
+        stack.add_named(&spinner, Some("loading"));
+        stack.add_named(&error, Some("error"));
+        stack.add_named(content, Some("content"));
+
+        Self { error }
+    }
+
+    fn render(&self, stack: &gtk::Stack, summary: Option<&Result<Arc<GameSummary>, String>>) {
+        stack.set_visible_child_name(match summary {
+            None => "loading",
+            Some(Err(error)) => {
+                self.error.set_description(Some(error));
+                "error"
+            }
+            Some(Ok(_summary)) => "content",
+        });
+    }
+}
+
+/// A bookmark dialog, as shown
+struct BookmarkView {
+    alert: Alert,
+    tick: adw::EntryRow,
+    text: adw::EntryRow,
+    tick_error: gtk::Label,
+    text_error: gtk::Label,
+    error: gtk::Label,
+}
+
+enum DialogView {
+    Demo(DemoDialog),
+    Bookmark(BookmarkView),
+    DeleteBookmark(Alert),
+}
+
+/// The tag picker as shown: the tags with whether the demo has each, the one offered for
+/// creating, and whether a change is being saved
+type TagsShown = (Vec<(String, bool)>, Option<String>, bool);
+
+/// A message about the event at an index
+type WithIndex = fn(usize) -> Msg;
+
+/// The page and what it shows
+pub struct DetailsView {
+    page: DetailsPage,
+    send: Rc<dyn Fn(Msg)>,
+    send_dialog: Rc<dyn Fn(dialog_model::Msg)>,
+    images: Rc<Images>,
+    players: Players,
+    players_halves: Halves,
+    timeline: Timeline,
+    timeline_halves: Halves,
+    shown_demo: Option<Arc<Demo>>,
+    shown_tags: Option<TagsShown>,
+    preferred: Rc<Cell<PlayOption>>,
+    dialog: Option<DialogView>,
+    /// Set while rendering, so that the view stack's own signal doesn't come back as a click
+    rendering: Rc<Cell<bool>>,
+}
+
+impl DetailsView {
+    pub fn new(id: PageId, details: &Details, sender: Sender<AppMsg>, images: &Rc<Images>) -> Self {
+        let page: DetailsPage = glib::Object::new();
+        let imp = page.imp();
+        // Until the demo is read, the file's name, which libadwaita needs for the back button
+        let name = std::path::Path::new(details.path())
+            .file_stem()
+            .map_or_else(
+                || details.path().to_owned(),
+                |stem| stem.to_string_lossy().into_owned(),
+            );
+        page.set_title(&name);
+        imp.title.set_title(&name);
+        let send: Rc<dyn Fn(Msg)> = Rc::new(move |msg| {
+            // Only fails once the loop has ended, with the window
+            let _closed = sender.try_send(AppMsg::Page(id, PageMsg::Details(msg)));
+        });
+        let send_dialog: Rc<dyn Fn(dialog_model::Msg)> = Rc::new({
+            let send = Rc::clone(&send);
+            move |msg| send(Msg::Dialog(msg))
+        });
+        let preferred = Rc::new(Cell::new(PlayOption::default()));
+        let rendering = Rc::new(Cell::new(false));
+
+        let players = Players::new(&send);
+        let players_halves = Halves::add_to(&imp.players_stack, players.widget());
+        let timeline = Timeline::new(&send, images);
+        let timeline_halves = Halves::add_to(&imp.timeline_stack, timeline.widget());
+
+        imp.tabs.connect_visible_child_name_notify({
+            let send = Rc::clone(&send);
+            let rendering = Rc::clone(&rendering);
+            move |tabs| {
+                if let Some(tab) = tabs.visible_child_name().as_deref().and_then(tab_of)
+                    && !rendering.get()
+                {
+                    send(Msg::Tab(tab));
+                }
+            }
+        });
+        imp.tags_popover.connect_show({
+            let send = Rc::clone(&send);
+            move |_popover| send(Msg::TagsOpened)
+        });
+        imp.tag_search.connect_search_changed({
+            let send = Rc::clone(&send);
+            move |search| send(Msg::TagSearch(search.text().into()))
+        });
+        imp.play.connect_clicked({
+            let send = Rc::clone(&send);
+            let preferred = Rc::clone(&preferred);
+            move |_button| send(Msg::Play(preferred.get()))
+        });
+        add_actions(&page, &send);
+
+        Self {
+            page,
+            send,
+            send_dialog,
+            images: Rc::clone(images),
+            players,
+            players_halves,
+            timeline,
+            timeline_halves,
+            shown_demo: None,
+            shown_tags: None,
+            preferred,
+            dialog: None,
+            rendering,
+        }
+    }
+
+    pub fn page(&self) -> &adw::NavigationPage {
+        self.page.upcast_ref()
+    }
+
+    pub fn header_end(&self) -> crate::header::HeaderEnd {
+        self.page.imp().header_end.get()
+    }
+
+    pub fn render(&mut self, details: &Details, context: &Context) {
+        let imp = self.page.imp();
+
+        match details.demo() {
+            None => imp.stack.set_visible_child_name("loading"),
+            Some(Err(error)) => {
+                imp.demo_error.set_description(Some(error));
+                imp.stack.set_visible_child_name("error");
+            }
+            Some(Ok(demo)) => {
+                imp.stack.set_visible_child_name("demo");
+                if !self
+                    .shown_demo
+                    .as_ref()
+                    .is_some_and(|shown| Arc::ptr_eq(shown, demo))
+                {
+                    self.render_demo(demo);
+                    self.shown_demo = Some(Arc::clone(demo));
+                }
+            }
+        }
+        let loaded = matches!(details.demo(), Some(Ok(_)));
+        imp.rename.set_sensitive(loaded);
+        imp.tags_button.set_sensitive(loaded);
+
+        self.rendering.set(true);
+        if imp.tabs.visible_child_name().as_deref() != Some(tab_name(details.tab())) {
+            imp.tabs.set_visible_child_name(tab_name(details.tab()));
+        }
+        self.rendering.set(false);
+
+        self.players_halves
+            .render(&imp.players_stack, details.summary());
+        self.timeline_halves
+            .render(&imp.timeline_stack, details.summary());
+        if let Some(Ok(summary)) = details.summary() {
+            self.players
+                .render(details, summary, &self.images, &self.send);
+            self.timeline.render(details, summary, &self.send);
+        }
+
+        self.render_play(details, context);
+        self.render_tags(details);
+        self.render_dialog(details, context);
+    }
+
+    fn render_demo(&self, demo: &Demo) {
+        let imp = self.page.imp();
+        self.page.set_title(&demo.name);
+        imp.title.set_title(&demo.name);
+        imp.title.set_subtitle(&demo.map_name);
+
+        let thumbnail = self.images.thumbnail(&demo.map_name);
+        imp.thumbnail.set_paintable(thumbnail.as_ref());
+        imp.thumbnail_stack
+            .set_visible_child_name(if thumbnail.is_some() {
+                "thumbnail"
+            } else {
+                "none"
+            });
+        imp.map.set_label(&demo.map_name);
+
+        while let Some(child) = imp.info.first_child() {
+            imp.info.remove(&child);
+        }
+        let rows = [
+            ("Client", demo.client_name.clone(), false),
+            ("Server", demo.server_name.clone(), true),
+            (
+                "Recorded",
+                crate::demo_list::format_date(demo.birthtime),
+                false,
+            ),
+            ("Size", format::file_size(demo.filesize), false),
+            (
+                "Playback time",
+                format::duration(f64::from(demo.playback_time)),
+                false,
+            ),
+        ];
+        for (row, (name, value, monospace)) in (0..).zip(rows) {
+            imp.info.attach(
+                &gtk::Label::builder()
+                    .label(name)
+                    .xalign(0.0)
+                    .css_classes(["dim-label"])
+                    .build(),
+                0,
+                row,
+                1,
+                1,
+            );
+            let value = gtk::Label::builder()
+                .label(value)
+                .use_markup(false)
+                .xalign(0.0)
+                .selectable(true)
+                .wrap(true)
+                .build();
+            if monospace {
+                value.add_css_class("monospace");
+            }
+            imp.info.attach(&value, 1, row, 1, 1);
+        }
+
+        imp.tag_count.set_label(&demo.tags.len().to_string());
+        self.render_bookmarks(demo);
+    }
+
+    fn render_bookmarks(&self, demo: &Demo) {
+        let list = &self.page.imp().bookmark_list;
+        list.remove_all();
+        list.set_placeholder(Some(
+            &gtk::Label::builder()
+                .label("No bookmarks")
+                .css_classes(["dim-label"])
+                .margin_top(12)
+                .margin_bottom(12)
+                .build(),
+        ));
+
+        for (index, event) in (0_u32..).zip(&demo.events) {
+            let row = adw::ActionRow::builder()
+                .title(event.value.as_str())
+                .subtitle(format!("Tick {}", event.tick))
+                .use_markup(false)
+                .build();
+            let prefix: gtk::Widget = match event.name {
+                DemoEventType::Bookmark => {
+                    gtk::Image::from_icon_name("bookmark-new-symbolic").upcast()
+                }
+                DemoEventType::Killstreak => {
+                    let picture = gtk::Picture::builder()
+                        .width_request(17)
+                        .height_request(16)
+                        .can_shrink(true)
+                        .valign(gtk::Align::Center)
+                        .build();
+                    picture.set_paintable(self.images.killstreak_icon().as_ref());
+                    picture.upcast()
+                }
+            };
+            row.add_prefix(&prefix);
+            if bookmarks::can_edit(event) {
+                let edit = gtk::Button::builder()
+                    .icon_name("document-edit-symbolic")
+                    .tooltip_text("Edit…")
+                    .valign(gtk::Align::Center)
+                    .action_name("details.edit-bookmark")
+                    .action_target(&index.to_variant())
+                    .css_classes(["flat"])
+                    .build();
+                row.add_suffix(&edit);
+            }
+            let delete = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Delete…")
+                .valign(gtk::Align::Center)
+                .action_name("details.delete-bookmark")
+                .action_target(&index.to_variant())
+                .css_classes(["flat"])
+                .build();
+            row.add_suffix(&delete);
+            list.append(&row);
+        }
+    }
+
+    fn render_play(&self, details: &Details, context: &Context) {
+        let imp = self.page.imp();
+        let preferred = context.settings.preferred_play_option;
+        let connected = context.rcon.is_connected();
+        let button = details.play_button();
+        self.preferred.set(preferred);
+
+        imp.play_content.set_label(preferred.label());
+        imp.play_content.set_icon_name(match button.state() {
+            PlayState::Ready => "media-playback-start-symbolic",
+            PlayState::Running => "content-loading-symbolic",
+            PlayState::Done {
+                succeeded: true, ..
+            } => "object-select-symbolic",
+            PlayState::Done {
+                succeeded: false, ..
+            } => "dialog-error-symbolic",
+        });
+        imp.play
+            .set_sensitive(button.is_enabled(preferred, connected));
+        imp.play
+            .set_tooltip_text(preferred.unavailable_reason(connected));
+
+        let other = preferred.other();
+        let menu = gio::Menu::new();
+        let item = gio::MenuItem::new(Some(other.label()), None);
+        item.set_action_and_target_value(
+            Some("details.play"),
+            Some(&option_name(other).to_variant()),
+        );
+        menu.append_item(&item);
+        imp.play_menu.set_menu_model(Some(&menu));
+        imp.play_menu.set_sensitive(button.is_menu_enabled());
+    }
+
+    fn render_tags(&mut self, details: &Details) {
+        let imp = self.page.imp();
+        let (options, create) = details.tag_options();
+        let saving = details.is_saving_tags();
+        let shown = (options, create, saving);
+        if self.shown_tags.as_ref() == Some(&shown) {
+            return;
+        }
+
+        imp.tag_list.remove_all();
+        let (options, create, saving) = &shown;
+        for (tag, on) in options {
+            let check = gtk::Image::from_icon_name("object-select-symbolic");
+            check.set_opacity(if *on { 1.0 } else { 0.0 });
+            let row = adw::ActionRow::builder()
+                .title(tag.as_str())
+                .use_markup(false)
+                .activatable(true)
+                .sensitive(!saving)
+                .build();
+            row.add_prefix(&check);
+            row.connect_activated({
+                let send = Rc::clone(&self.send);
+                let tag = tag.clone();
+                move |_row| send(Msg::ToggleTag(tag.clone()))
+            });
+            imp.tag_list.append(&row);
+        }
+        if let Some(create) = create {
+            let row = adw::ActionRow::builder()
+                .title(format!("+ Create {create}"))
+                .use_markup(false)
+                .activatable(true)
+                .sensitive(!saving)
+                .build();
+            row.connect_activated({
+                let send = Rc::clone(&self.send);
+                let create = create.clone();
+                move |_row| send(Msg::CreateTag(create.clone()))
+            });
+            imp.tag_list.append(&row);
+        }
+        if imp.tag_search.text() != details.tag_search() {
+            imp.tag_search.set_text(details.tag_search());
+        }
+        imp.tag_count.set_label(&details.tags().len().to_string());
+        self.shown_tags = Some(shown);
+    }
+
+    fn render_dialog(&mut self, details: &Details, context: &Context) {
+        let parent: gtk::Widget = self.page.clone().upcast();
+        let model = details.dialog();
+        let num_ticks = details
+            .demo()
+            .and_then(|demo| demo.as_ref().ok())
+            .map_or(0, |demo| demo.num_ticks);
+
+        // A view of another kind than the model's goes
+        let keep = matches!(
+            (&self.dialog, model),
+            (Some(DialogView::Demo(_)), Some(DetailsDialog::Demo(_)))
+                | (
+                    Some(DialogView::Bookmark(_)),
+                    Some(DetailsDialog::Bookmark(_))
+                )
+                | (
+                    Some(DialogView::DeleteBookmark(_)),
+                    Some(DetailsDialog::DeleteBookmark { .. })
+                )
+        );
+        if !keep {
+            match self.dialog.take() {
+                Some(DialogView::Demo(dialog)) => {
+                    let mut dialog = Some(dialog);
+                    dialogs::render_demo_dialog(
+                        &mut dialog,
+                        None,
+                        false,
+                        &parent,
+                        &self.send_dialog,
+                    );
+                }
+                Some(DialogView::Bookmark(view)) => view.alert.force_close(),
+                Some(DialogView::DeleteBookmark(alert)) => alert.force_close(),
+                None => {}
+            }
+        }
+
+        match model {
+            Some(DetailsDialog::Demo(dialog)) => {
+                let mut view = match self.dialog.take() {
+                    Some(DialogView::Demo(view)) => Some(view),
+                    _ => None,
+                };
+                dialogs::render_demo_dialog(
+                    &mut view,
+                    Some(dialog),
+                    context.settings.skip_trash,
+                    &parent,
+                    &self.send_dialog,
+                );
+                self.dialog = view.map(DialogView::Demo);
+            }
+            Some(DetailsDialog::Bookmark(dialog)) => {
+                if self.dialog.is_none() {
+                    self.dialog = Some(DialogView::Bookmark(self.bookmark_view(dialog, &parent)));
+                }
+                if let Some(DialogView::Bookmark(view)) = &self.dialog {
+                    render_bookmark(view, dialog, num_ticks);
+                }
+            }
+            Some(DetailsDialog::DeleteBookmark {
+                question, deleting, ..
+            }) => {
+                if self.dialog.is_none() {
+                    let alert = alert(
+                        "Delete Bookmark?",
+                        question,
+                        "_Delete",
+                        Appearance::Destructive,
+                        &self.send_dialog,
+                    );
+                    alert.present(Some(&parent));
+                    self.dialog = Some(DialogView::DeleteBookmark(alert));
+                }
+                if let Some(DialogView::DeleteBookmark(alert)) = &self.dialog {
+                    alert.set_confirm_enabled(!deleting);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn bookmark_view(&self, dialog: &BookmarkDialog, parent: &gtk::Widget) -> BookmarkView {
+        let alert = alert(
+            dialog.title(),
+            "",
+            "_Save",
+            Appearance::Suggested,
+            &self.send_dialog,
+        );
+        let tick = adw::EntryRow::builder()
+            .title("Tick")
+            .text(dialog.tick())
+            .input_purpose(gtk::InputPurpose::Digits)
+            .activates_default(true)
+            .build();
+        tick.connect_changed({
+            let send = Rc::clone(&self.send);
+            move |entry| send(Msg::BookmarkTick(entry.text().into()))
+        });
+        let text = adw::EntryRow::builder()
+            .title("Bookmark text")
+            .text(dialog.text())
+            .activates_default(true)
+            .build();
+        text.connect_changed({
+            let send = Rc::clone(&self.send);
+            move |entry| send(Msg::BookmarkText(entry.text().into()))
+        });
+
+        let (tick_error, text_error, error) = (
+            dialogs::error_label(),
+            dialogs::error_label(),
+            dialogs::error_label(),
+        );
+        for (row, row_error) in [(&tick, &tick_error), (&text, &text_error)] {
+            let list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .css_classes(["boxed-list"])
+                .build();
+            list.append(row);
+            alert.extra().append(&list);
+            alert.extra().append(row_error);
+        }
+        alert.extra().append(&error);
+        alert.present(Some(parent));
+
+        BookmarkView {
+            alert,
+            tick,
+            text,
+            tick_error,
+            text_error,
+            error,
+        }
+    }
+}
+
+fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32) {
+    if view.tick.text() != dialog.tick() {
+        view.tick.set_text(dialog.tick());
+    }
+    if view.text.text() != dialog.text() {
+        view.text.set_text(dialog.text());
+    }
+    dialogs::show_error(&view.tick_error, dialog.tick_error(num_ticks));
+    dialogs::show_error(&view.text_error, dialog.text_error());
+    dialogs::show_error(&view.error, dialog.error());
+    view.alert.set_confirm_enabled(dialog.can_save(num_ticks));
+}
+
+fn alert(
+    heading: &str,
+    body: &str,
+    confirm: &str,
+    appearance: Appearance,
+    send: &Rc<dyn Fn(dialog_model::Msg)>,
+) -> Alert {
+    let on_confirm = Rc::clone(send);
+    let on_close = Rc::clone(send);
+    Alert::new(
+        heading,
+        body,
+        confirm,
+        appearance,
+        move || on_confirm(dialog_model::Msg::Confirm),
+        move || on_close(dialog_model::Msg::Close),
+    )
+}
+
+/// Installs the page's `details.*` actions
+fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) {
+    let actions = gio::SimpleActionGroup::new();
+
+    for (name, msg) in [
+        ("rename", Msg::Rename),
+        ("delete", Msg::Delete),
+        ("show-in-folder", Msg::ShowInFolder),
+        ("retry", Msg::Retry),
+        ("contribute-thumbnail", Msg::ContributeThumbnail),
+        ("add-bookmark", Msg::AddBookmark),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        let send = Rc::clone(send);
+        action.connect_activate(move |_action, _parameter| send(msg.clone()));
+        actions.add_action(&action);
+    }
+
+    let with_index: [(&str, WithIndex); 2] = [
+        ("edit-bookmark", Msg::EditBookmark),
+        ("delete-bookmark", Msg::DeleteBookmark),
+    ];
+    for (name, msg) in with_index {
+        let action = gio::SimpleAction::new(name, Some(glib::VariantTy::UINT32));
+        let send = Rc::clone(send);
+        action.connect_activate(move |_action, parameter| {
+            if let Some(index) = parameter
+                .and_then(u32::from_variant)
+                .and_then(|index| usize::try_from(index).ok())
+            {
+                send(msg(index));
+            }
+        });
+        actions.add_action(&action);
+    }
+
+    let steam = gio::SimpleAction::new("steam-profile", Some(glib::VariantTy::UINT16));
+    steam.connect_activate({
+        let send = Rc::clone(send);
+        move |_action, parameter| {
+            if let Some(user_id) = parameter.and_then(u16::from_variant) {
+                send(Msg::SteamProfile(user_id.into()));
+            }
+        }
+    });
+    actions.add_action(&steam);
+
+    let play = gio::SimpleAction::new("play", Some(glib::VariantTy::STRING));
+    play.connect_activate({
+        let send = Rc::clone(send);
+        move |_action, parameter| {
+            let option = parameter.and_then(String::from_variant).and_then(|name| {
+                [PlayOption::Rcon, PlayOption::CopyCommand]
+                    .into_iter()
+                    .find(|option| option_name(*option) == name)
+            });
+            if let Some(option) = option {
+                send(Msg::Play(option));
+            }
+        }
+    });
+    actions.add_action(&play);
+
+    page.insert_action_group("details", Some(&actions));
+}

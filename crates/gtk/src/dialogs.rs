@@ -42,7 +42,7 @@ fn alert(
     )
 }
 
-fn error_label() -> gtk::Label {
+pub fn error_label() -> gtk::Label {
     gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
@@ -52,7 +52,7 @@ fn error_label() -> gtk::Label {
         .build()
 }
 
-fn show_error(label: &gtk::Label, error: Option<&str>) {
+pub fn show_error(label: &gtk::Label, error: Option<&str>) {
     label.set_label(error.unwrap_or_default());
     label.set_visible(error.is_some());
 }

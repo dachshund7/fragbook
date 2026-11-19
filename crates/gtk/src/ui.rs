@@ -18,11 +18,15 @@ use fragbook_app::{
 };
 use gtk::{gio, glib};
 
-use crate::{demo_list::DemoListView, dialogs, folders::Folders, images::Images, window::Window};
+use crate::{
+    demo_list::DemoListView, details::DetailsView, dialogs, folders::Folders, images::Images,
+    window::Window,
+};
 
 enum PageView {
     Folders(Folders),
     DemoList(Box<DemoListView>),
+    Details(Box<DetailsView>),
 }
 
 impl PageView {
@@ -30,6 +34,7 @@ impl PageView {
         match self {
             Self::Folders(folders) => folders.page(),
             Self::DemoList(list) => list.page(),
+            Self::Details(details) => details.page(),
         }
     }
 }
@@ -94,6 +99,10 @@ impl Ui {
                     view.render(list, context);
                     view.header_end().render(&context.rcon);
                 }
+                (PageView::Details(view), Some(Page::Details(details))) => {
+                    view.render(details, context);
+                    view.header_end().render(&context.rcon);
+                }
                 _ => {}
             }
         }
@@ -152,6 +161,12 @@ impl Ui {
                 Page::DemoList(list) => PageView::DemoList(Box::new(DemoListView::new(
                     *id,
                     list,
+                    self.sender.clone(),
+                    &self.images,
+                ))),
+                Page::Details(details) => PageView::Details(Box::new(DetailsView::new(
+                    *id,
+                    details,
                     self.sender.clone(),
                     &self.images,
                 ))),

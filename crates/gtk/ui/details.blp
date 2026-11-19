@@ -1,0 +1,292 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $FragbookDetailsPage: Adw.NavigationPage {
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      title-widget: Gtk.Box {
+        spacing: 6;
+
+        Adw.WindowTitle title {}
+
+        Gtk.Button rename {
+          icon-name: "document-edit-symbolic";
+          tooltip-text: "Rename Demo";
+          valign: center;
+          action-name: "details.rename";
+
+          styles [
+            "flat",
+          ]
+        }
+      };
+
+      [end]
+      $FragbookHeaderEnd header_end {}
+
+      [end]
+      Gtk.MenuButton tags_button {
+        tooltip-text: "Tags";
+
+        child: Gtk.Box {
+          spacing: 4;
+
+          Gtk.Image {
+            icon-name: "tag-symbolic";
+          }
+
+          Gtk.Label tag_count {}
+        };
+
+        popover: Gtk.Popover tags_popover {
+          child: Gtk.Box {
+            orientation: vertical;
+            spacing: 6;
+            width-request: 250;
+
+            Gtk.SearchEntry tag_search {
+              placeholder-text: "Search or create tag";
+            }
+
+            Gtk.ScrolledWindow {
+              hscrollbar-policy: never;
+              propagate-natural-height: true;
+              max-content-height: 300;
+
+              child: Gtk.ListBox tag_list {
+                selection-mode: none;
+
+                styles [
+                  "navigation-sidebar",
+                ]
+              };
+            }
+          };
+        };
+      }
+
+      [end]
+      Gtk.Button {
+        icon-name: "folder-open-symbolic";
+        tooltip-text: "Show in Folder";
+        action-name: "details.show-in-folder";
+      }
+
+      [end]
+      Gtk.Button {
+        icon-name: "user-trash-symbolic";
+        tooltip-text: "Delete Demo";
+        action-name: "details.delete";
+      }
+    }
+
+    content: Gtk.Stack stack {
+      Gtk.StackPage {
+        name: "loading";
+
+        child: Gtk.Spinner {
+          spinning: true;
+          halign: center;
+          valign: center;
+          width-request: 32;
+          height-request: 32;
+        };
+      }
+
+      Gtk.StackPage {
+        name: "error";
+
+        child: Adw.StatusPage demo_error {
+          icon-name: "dialog-error-symbolic";
+          title: "Could Not Read the Demo";
+
+          child: Gtk.Button {
+            label: "_Try Again";
+            use-underline: true;
+            halign: center;
+            action-name: "details.retry";
+
+            styles [
+              "pill",
+            ]
+          };
+        };
+      }
+
+      Gtk.StackPage {
+        name: "demo";
+
+        child: Gtk.Box {
+          orientation: vertical;
+
+          Gtk.Box {
+            spacing: 24;
+            margin-top: 12;
+            margin-bottom: 12;
+            margin-start: 12;
+            margin-end: 12;
+
+            Gtk.Box {
+              orientation: vertical;
+              spacing: 4;
+
+              Gtk.Stack thumbnail_stack {
+                width-request: 320;
+                height-request: 180;
+
+                Gtk.StackPage {
+                  name: "thumbnail";
+
+                  child: Gtk.Picture thumbnail {
+                    content-fit: cover;
+
+                    styles [
+                      "thumbnail",
+                    ]
+                  };
+                }
+
+                Gtk.StackPage {
+                  name: "none";
+
+                  child: Gtk.Box {
+                    orientation: vertical;
+                    spacing: 6;
+                    valign: center;
+
+                    styles [
+                      "no-thumbnail",
+                    ]
+
+                    Gtk.Label {
+                      label: "No thumbnail available.";
+
+                      styles [
+                        "dim-label",
+                      ]
+                    }
+
+                    Gtk.Button {
+                      label: "Contribute";
+                      halign: center;
+                      action-name: "details.contribute-thumbnail";
+
+                      styles [
+                        "flat",
+                      ]
+                    }
+                  };
+                }
+              }
+
+              Gtk.Label map {
+                selectable: true;
+
+                styles [
+                  "heading",
+                ]
+              }
+            }
+
+            Gtk.Grid info {
+              row-spacing: 6;
+              column-spacing: 12;
+              valign: center;
+              hexpand: true;
+            }
+
+            Gtk.Box {
+              valign: center;
+
+              styles [
+                "linked",
+              ]
+
+              Gtk.Button play {
+                child: Adw.ButtonContent play_content {};
+
+                styles [
+                  "suggested-action",
+                ]
+              }
+
+              Gtk.MenuButton play_menu {
+                tooltip-text: "More Ways to Play";
+
+                styles [
+                  "suggested-action",
+                ]
+              }
+            }
+          }
+
+          Adw.ViewSwitcher {
+            stack: tabs;
+            policy: wide;
+          }
+
+          Gtk.Separator {}
+
+          Adw.ViewStack tabs {
+            vexpand: true;
+
+            Adw.ViewStackPage {
+              name: "players";
+              title: "Players";
+              icon-name: "system-users-symbolic";
+
+              child: Gtk.Stack players_stack {};
+            }
+
+            Adw.ViewStackPage {
+              name: "bookmarks";
+              title: "Bookmarks";
+              icon-name: "bookmark-new-symbolic";
+
+              child: Gtk.ScrolledWindow {
+                hscrollbar-policy: never;
+
+                child: Adw.Clamp {
+                  maximum-size: 800;
+
+                  child: Gtk.Box {
+                    orientation: vertical;
+                    spacing: 12;
+                    margin-top: 12;
+                    margin-bottom: 12;
+                    margin-start: 12;
+                    margin-end: 12;
+
+                    Gtk.Button {
+                      label: "_Add Bookmark…";
+                      use-underline: true;
+                      halign: start;
+                      action-name: "details.add-bookmark";
+                    }
+
+                    Gtk.ListBox bookmark_list {
+                      selection-mode: none;
+
+                      styles [
+                        "boxed-list",
+                      ]
+                    }
+                  };
+                };
+              };
+            }
+
+            Adw.ViewStackPage {
+              name: "timeline";
+              title: "Timeline";
+              icon-name: "view-list-symbolic";
+
+              child: Gtk.Stack timeline_stack {};
+            }
+          }
+        };
+      }
+    };
+  };
+}

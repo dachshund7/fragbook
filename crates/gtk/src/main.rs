@@ -16,9 +16,13 @@ mod alert;
 #[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
+mod class_bar;
+#[cfg(target_os = "linux")]
 mod demo_item;
 #[cfg(target_os = "linux")]
 mod demo_list;
+#[cfg(target_os = "linux")]
+mod details;
 #[cfg(target_os = "linux")]
 mod dialogs;
 #[cfg(target_os = "linux")]
@@ -28,7 +32,13 @@ mod header;
 #[cfg(target_os = "linux")]
 mod images;
 #[cfg(target_os = "linux")]
+mod players_tab;
+#[cfg(target_os = "linux")]
 mod search;
+#[cfg(target_os = "linux")]
+mod segments;
+#[cfg(target_os = "linux")]
+mod timeline_tab;
 #[cfg(target_os = "linux")]
 mod ui;
 #[cfg(target_os = "linux")]

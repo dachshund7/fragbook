@@ -66,6 +66,14 @@ fn build() -> Result<(), String> {
         copy(&file, &resources.join(&name))?;
         files.push(name);
     }
+    // GTK looks for an application's own icons under its resource path's `icons/`
+    for file in files_under(&data.join("icons"))? {
+        let relative = file
+            .strip_prefix(&data)
+            .map_err(|error| format!("{}: {error}", file.display()))?;
+        copy(&file, &resources.join(relative))?;
+        files.push(relative.to_string_lossy().replace('\\', "/"));
+    }
 
     compile_resources(&resources, &files, &out_dir.join("fragbook.gresource"))
 }
@@ -82,6 +90,32 @@ fn files_with_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>, Str
             .path();
         if path.extension().is_some_and(|found| found == extension) {
             files.push(path);
+        }
+    }
+    files.sort();
+
+    Ok(files)
+}
+
+/// Every file under `dir`, sorted, or none if it doesn't exist
+fn files_under(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("could not list {}: {error}", dir.display())),
+        };
+        for entry in entries {
+            let path = entry
+                .map_err(|error| format!("could not list {}: {error}", dir.display()))?
+                .path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
         }
     }
     files.sort();

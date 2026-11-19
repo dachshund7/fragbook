@@ -239,7 +239,7 @@ impl DemoRow {
 }
 
 /// The date and time in the user's locale
-fn format_date(unix_time: u64) -> String {
+pub fn format_date(unix_time: u64) -> String {
     i64::try_from(unix_time)
         .ok()
         .and_then(|time| glib::DateTime::from_unix_local(time).ok())

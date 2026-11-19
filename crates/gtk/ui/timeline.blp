@@ -1,0 +1,62 @@
+using Gtk 4.0;
+
+// The timeline tab: its filters, and the highlights that pass them
+template $FragbookTimelineTab: Gtk.Box {
+  orientation: vertical;
+
+  Gtk.Box {
+    orientation: vertical;
+    spacing: 6;
+    margin-top: 12;
+    margin-bottom: 6;
+    margin-start: 12;
+    margin-end: 12;
+
+    Gtk.FlowBox categories {
+      selection-mode: none;
+      min-children-per-line: 2;
+      max-children-per-line: 4;
+      homogeneous: true;
+    }
+
+    Gtk.Box {
+      spacing: 6;
+
+      Gtk.SearchEntry chat_search {
+        placeholder-text: "Filter chat messages";
+        hexpand: true;
+      }
+
+      Gtk.MenuButton players_button {
+        label: "All Players";
+
+        popover: Gtk.Popover {
+          child: Gtk.ScrolledWindow {
+            hscrollbar-policy: never;
+            propagate-natural-height: true;
+            max-content-height: 400;
+
+            child: Gtk.ListBox players_list {
+              selection-mode: none;
+
+              styles [
+                "navigation-sidebar",
+              ]
+            };
+          };
+        };
+      }
+    }
+  }
+
+  Gtk.ScrolledWindow {
+    hscrollbar-policy: never;
+    vexpand: true;
+
+    child: Gtk.ListView list {
+      styles [
+        "timeline",
+      ]
+    };
+  }
+}

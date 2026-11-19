@@ -1,5 +1,5 @@
-/* Loaded by libadwaita from the resources. Colours come from the theme, so that they follow
-   light and dark. */
+/* Loaded by libadwaita from the resources. The colours read on light and dark alike:
+   libadwaita 1.5 has no media queries, and later ones deprecate style-dark.css. */
 
 .demo-row check {
   opacity: 0;
@@ -38,4 +38,49 @@ actionbar.selection-mode > revealer > box {
 
 .search-filter {
   border-radius: 4px;
+}
+
+.team-red {
+  color: @red_3;
+  font-weight: bold;
+}
+
+.team-blue {
+  color: @blue_3;
+  font-weight: bold;
+}
+
+.team-other {
+  color: alpha(currentColor, 0.7);
+  font-weight: bold;
+}
+
+.class-section {
+  background-color: @blue_4;
+  color: white;
+  min-height: 24px;
+}
+
+.class-section:nth-child(even) {
+  background-color: @blue_3;
+}
+
+.class-bar {
+  border-radius: 6px;
+}
+
+.stat-nonzero {
+  color: @green_4;
+}
+
+.tick {
+  font-family: monospace;
+}
+
+.timeline row {
+  min-height: 40px;
+}
+
+row.chosen-player {
+  background-color: alpha(@accent_bg_color, 0.15);
 }

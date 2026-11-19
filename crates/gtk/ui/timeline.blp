@@ -12,11 +12,13 @@ template $FragbookTimelineTab: Gtk.Box {
     margin-start: 12;
     margin-end: 12;
 
+    // In one row when they fit, each as wide as its label, which keeps the window's minimum
+    // height within a tiling window manager's shorter tiles; they wrap in a narrower window
     Gtk.FlowBox categories {
       selection-mode: none;
       min-children-per-line: 2;
-      max-children-per-line: 4;
-      homogeneous: true;
+      max-children-per-line: 8;
+      column-spacing: 12;
     }
 
     Gtk.Box {

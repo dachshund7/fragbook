@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-DemoMan is a desktop manager for Team Fortress 2 demo (`.dem`) files, built with Tauri 2: a Rust backend in `crates/core/` (the `fragbook-core` library), the Tauri app around it in `src-tauri/`, and a React 19 + TypeScript + Mantine frontend in `src/`, bundled by Vite. This checkout is Fragbook, a fork that is replacing the Tauri app and the frontend with native UIs (GTK4 on Linux, WinUI 3 on Windows) that share `fragbook-core`; until they reach parity, the Tauri app is the one that ships.
+DemoMan is a desktop manager for Team Fortress 2 demo (`.dem`) files, built with Tauri 2: a Rust backend in `crates/core/` (the `fragbook-core` library), the Tauri app around it in `src-tauri/`, and a React 19 + TypeScript + Mantine frontend in `src/`, bundled by Vite. This checkout is Fragbook, a fork that is replacing the Tauri app and the frontend with native UIs (GTK4 on Linux, WinUI 3 on Windows) that share `fragbook-core`, the screen logic in `crates/app/` (`fragbook-app`) and the images in `crates/assets/` (`fragbook-assets`); until they reach parity, the Tauri app is the one that ships. No native UI exists yet.
 
-The Cargo workspace root is the repo root (members `crates/core` and `src-tauri`), so `cargo` commands run from the top level and build output goes to `./target`. The crates share `version`, `edition` and `rust-version` through `[workspace.package]` in the root `Cargo.toml`. They use Rust 2024 with `rust-version` set to the current stable release, and modules are `foo.rs` beside a `foo/` directory, never `foo/mod.rs` (enforced by `clippy::mod_module_files`).
+The Cargo workspace root is the repo root (members `crates/app`, `crates/assets`, `crates/core` and `src-tauri`), so `cargo` commands run from the top level and build output goes to `./target`. The crates share `version`, `edition` and `rust-version` through `[workspace.package]` in the root `Cargo.toml`. They use Rust 2024 with `rust-version` set to the current stable release, and modules are `foo.rs` beside a `foo/` directory, never `foo/mod.rs` (enforced by `clippy::mod_module_files`).
 
 `tf-demo-parser` is vendored in `vendor/tf-demo-parser/`, substituted through `[patch.crates-io]` and excluded from the workspace, so clippy, rustfmt and the tests skip it. Its `VENDORED.md` lists the local changes; keep that list current when changing the copy.
 
@@ -25,12 +25,13 @@ npm run format         # biome format --write + cargo fmt
 - `npm run format` does not fix import order. Import grouping (defined in `biome.jsonc`) is a Biome assist that `biome check` enforces; fix it with `npx biome check --write`.
 - CI (`.github/workflows/check-pr.yml`) is stricter than `npm run check`: it runs `cargo clippy --all-features --tests -- -D warnings` and `npx biome ci`. `clippy::pedantic` and a few `restriction` lints are enabled workspace-wide in the root `Cargo.toml`, so they fail CI. Silence a justified case with `#[expect(lint, reason = "...")]`: `#[allow]` and attributes without a reason are rejected, and CI also fails on an `expect` whose lint no longer fires. `unsafe` blocks need a `// SAFETY:` comment.
 - Plain `cargo build`/`test`/`clippy` build the Tauri crate with its default `custom-protocol` feature, under which `tauri::generate_context!()` embeds `dist/` and panics at compile time if it is missing. On a fresh checkout run `npm run build` first, or limit the command to the backend with `-p fragbook-core`.
-- `fragbook-core` is a library, so `clippy::pedantic` checks what it exports: `missing_errors_doc`, `must_use_candidate` and the like. Keep what only the crate uses `pub(crate)`, and give exported functions a `# Errors` section.
+- The `fragbook-*` crates are libraries, so `clippy::pedantic` checks what they export: `missing_errors_doc`, `must_use_candidate` and the like. Keep what only a crate uses `pub(crate)`, and give exported functions a `# Errors` section.
+- `fragbook-app` also lints `clippy::string_slice` and `clippy::indexing_slicing` (`#![warn]` in its `lib.rs`), since a panic in a UI's update kills the app: slice strings through `text::slice`, and index with `get`. A test module that indexes says so with an `#[expect]`.
 - `[profile.dev]` sets `opt-level = 3`, so dev and test builds are optimized: slow to compile, but parsing a full demo stays fast.
 
 ### Tests
 
-Only `fragbook-core` has tests; the Tauri crate and the frontend have none.
+The `fragbook-*` crates have tests; the Tauri crate and the frontend have none.
 
 ```sh
 cargo test                                              # all tests
@@ -40,6 +41,8 @@ DEMO_PATH=/path/to/x.dem cargo test -p fragbook-core test_parser -- --nocapture 
 ```
 
 Fixtures live in `crates/core/src/tests/data/demos/`, and test paths are relative to `crates/core/`. `crates/core/tests/logging.rs` is a separate test binary, since `logging::init` installs the process's global logger. CI runs the tests on Linux and Windows. `test_demo.dem` is a real 56 MB POV demo; the other `.dem` entries are deliberately invalid (empty file, random bytes, a directory). `test_local_player_scoreboard` pins the recording player's scoreboard to the values the server kept for them.
+
+`fragbook-app`'s string code (query, autocomplete, offsets) has property tests over random Unicode from `tests::random_text`, with a fixed seed. Its timing (the RCON monitor, debounces) is tested on a current-thread runtime built with `start_paused(true)`, whose clock moves only when every task waits: the lockfile has no `tokio-macros`, so there's no `#[tokio::test]` or `select!` (use `timeout_at`). `crates/app/tests/fixture_demo.rs` runs the shared logic over the fixture demo's summary.
 
 ### Runtime files (Linux)
 
@@ -116,13 +119,22 @@ Events (bookmarks, killstreaks) and tags live in `<name>.json` next to `<name>.d
 
 ### Search filters
 
-Sorting and filtering run in Rust (`demo.rs`): filters of the same kind are OR-ed, different kinds are AND-ed, and `Not` excludes. The query language (`type:`, `event:`, `name:`, `map:`, `player:`, `tag:`, `has:`, a `!` prefix to negate, quotes and backslash escapes, everything else free text) is tokenized in `src/routes/demos/demoDir/KeyValueQueryLanguage.tsx`.
+Sorting and filtering run in Rust (`demo.rs`): filters of the same kind are OR-ed, different kinds are AND-ed, and `Not` excludes. The query language (`type:`, `event:`, `name:`, `map:`, `player:`, `tag:`, `has:`, a `!` prefix to negate, quotes and backslash escapes, everything else free text) is tokenized in `src/routes/demos/demoDir/KeyValueQueryLanguage.tsx`, and for the native apps in `crates/app/src/query.rs`.
 
-Adding a filter key touches `filterKeys` in that file, `tokenToDemoFilter` and `filterPatterns` in `demoDir/index.tsx`, `DemoFilter` in `src/demo.ts`, and `Filter`/`Filters` in `demo.rs`.
+Adding a filter key touches `filterKeys` in that file, `tokenToDemoFilter` and `filterPatterns` in `demoDir/index.tsx`, `DemoFilter` in `src/demo.ts`, `FilterKey` in `query.rs`, `KnownValues` or `fixed_values` in `crates/app/src/autocomplete.rs`, and `Filter`/`Filters` in `demo.rs`.
 
 ### RCON
 
-"Play demo" sends `playdemo` to a running TF2 over RCON. `send_rcon_command` opens a new connection to `localhost:27969` on every call, and gives TF2 30 s to answer: it serves RCON from its main thread, so a map or demo it's loading delays the answer. `RconContext` polls `echo ping` every 5 seconds to drive the connection indicator, one ping at a time, with the password debounced so that typing one doesn't send a failed login per keystroke. A password changed while a ping waits is tried as soon as that ping answers, and that answer is dropped. The raw RCON console route (`/rcon-console`) is linked only in dev builds.
+"Play demo" sends `playdemo` to a running TF2 over RCON. `send_rcon_command` opens a new connection to `localhost:27969` on every call, and gives TF2 30 s to answer: it serves RCON from its main thread, so a map or demo it's loading delays the answer. `RconContext` polls `echo ping` every 5 seconds to drive the connection indicator, one ping at a time, with the password debounced so that typing one doesn't send a failed login per keystroke. A password changed while a ping waits is tried as soon as that ping answers, and that answer is dropped. The raw RCON console route (`/rcon-console`) is linked only in dev builds. `fragbook-app`'s `rcon_monitor` does the same for the native apps, and `play::playdemo_command` refuses paths with a `"` (TF2's tokenizer has no escape for one) or a line break (its command buffer splits commands there even inside quotes).
+
+### Shared native UI code
+
+`fragbook-app` holds everything the GTK and WinUI apps share that isn't drawing, ported from `src/` with its behaviour and edge cases as tests. Until the Tauri app is deleted, rules that both implement (the search language, kill-feed sentences, the tag and selection rules, the RCON pings) live in TypeScript and in Rust, and a change meant for both has to land twice.
+
+- **Pure functions**, one module per concern, each documenting its rules: `query` and `autocomplete` (the search field), `timeline`, `describe` and `players` (the details view), `selection`, `tags`, `bookmarks`, `validate`, `play`, `progress`, `list` and `batch`. Models keep byte offsets into text; `text` converts them to characters (GTK's `Editable`) and UTF-16 (WinUI), and clamps out-of-range ones. An autocomplete suggestion is the whole new query and caret, and a caret of `None` completes the last token, which is all Windows' text field allows. `describe` turns a highlight into `Segment`s that both UIs render, so each sentence is written once; it reads capture point names from `src/assets/translations/capture_points.json`.
+- **`Services`** is what the native apps' screens use: the `Backend` on a multi-threaded tokio runtime of its own (`spawn` returns a `JoinHandle` any executor can await), the settings, and the RCON monitor. Changing state is published as `watch::Receiver`s. Dropping it shuts the runtime down without waiting, since a details-view parse can't be cancelled. Only native apps create one: inside the Tauri process it would ping TF2 with a password it doesn't have, a failed login every 5 s, and fight React over the pause.
+- **Settings** (`settings.rs`): `settings.json`, or `settings-dev.json` for debug builds, in `paths::config_dir()`, with `StoreSchema`'s keys (`enableLocationOverlay` dropped) plus a `version`. They're read field by field, so a bad field falls back alone, and unknown keys are written back. Every change re-reads the file and applies itself to what's there, since instances share it. A file that isn't a JSON object is moved aside to `settings.json.corrupt-<time>`, never overwritten: it holds the RCON password. On the first launch (`Services::is_first_launch`), `demoman_import` (Linux only) reads DemoMan's settings, read-only, from WebKitGTK's localStorage: an SQLite `ItemTable` whose values are the stored JSON in UTF-16LE.
+- **`fragbook-assets`** embeds the images, in a crate of its own so that `fragbook-app`'s tests don't link 27 MB. Its build script reads them from `src/assets/`, generates a sorted thumbnail table, and cuts each kill icon out of its sprite sheets (one PNG per theme) at the places `crates/assets/kill_icons.tsv` lists. That table replaces `KillIconData.tsx` for the native apps, so a new icon goes into both. Deleting `src/` means moving `src/assets/` and updating `crates/assets/build.rs`, `crates/assets/src/lib.rs` and the `include_str!` in `describe.rs`.
 
 ### Frontend conventions
 

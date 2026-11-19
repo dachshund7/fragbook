@@ -1,0 +1,42 @@
+using Gtk 4.0;
+using Adw 1;
+
+// A console for RCON commands, which only debug builds offer
+template $FragbookRconConsolePage: Adw.NavigationPage {
+  title: "RCON Console";
+
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      [end]
+      $FragbookHeaderEnd header_end {}
+    }
+
+    content: Gtk.ScrolledWindow scroller {
+      hscrollbar-policy: never;
+      vexpand: true;
+
+      child: Gtk.Box lines {
+        orientation: vertical;
+        spacing: 4;
+        margin-top: 12;
+        margin-bottom: 12;
+        margin-start: 12;
+        margin-end: 12;
+      };
+    };
+
+    [bottom]
+    Gtk.Entry command {
+      placeholder-text: "Enter RCON command...";
+      margin-top: 6;
+      margin-bottom: 6;
+      margin-start: 6;
+      margin-end: 6;
+
+      styles [
+        "monospace",
+      ]
+    }
+  };
+}

@@ -81,4 +81,13 @@ menu main_menu {
       action: "win.about";
     }
   }
+
+  section {
+    item {
+      label: "RCON _Console";
+      action: "win.rcon-console";
+      // Only debug builds have the action
+      hidden-when: "action-missing";
+    }
+  }
 }

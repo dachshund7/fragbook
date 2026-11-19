@@ -13,20 +13,29 @@ use std::{
 use adw::prelude::*;
 use async_channel::Sender;
 use fragbook_app::{
-    screens::{App, Effect, Msg, Page, PageId, Target, UiEffect, add_folder},
+    screens::{App, Effect, Msg, Page, PageId, Route, Target, UiEffect, add_folder},
     services::Services,
 };
 use gtk::{gio, glib};
 
 use crate::{
-    demo_list::DemoListView, details::DetailsView, dialogs, folders::Folders, images::Images,
+    demo_list::DemoListView,
+    details::DetailsView,
+    dialogs,
+    folders::Folders,
+    images::Images,
+    rcon_pages::{RconConsoleView, RconSetupView},
+    settings::SettingsView,
     window::Window,
+    window_state,
 };
 
 enum PageView {
     Folders(Folders),
     DemoList(Box<DemoListView>),
     Details(Box<DetailsView>),
+    RconSetup(RconSetupView),
+    RconConsole(RconConsoleView),
 }
 
 impl PageView {
@@ -35,6 +44,8 @@ impl PageView {
             Self::Folders(folders) => folders.page(),
             Self::DemoList(list) => list.page(),
             Self::Details(details) => details.page(),
+            Self::RconSetup(setup) => setup.page(),
+            Self::RconConsole(console) => console.page(),
         }
     }
 }
@@ -46,6 +57,7 @@ pub struct Ui {
     images: Rc<Images>,
     pages: Vec<(PageId, PageView)>,
     add_folder: Option<dialogs::AddFolderView>,
+    settings: Option<SettingsView>,
     first_launch_asked: bool,
     /// The deadline the timer is set for, and its source
     timer: Option<(Instant, glib::SourceId)>,
@@ -54,6 +66,11 @@ pub struct Ui {
 impl Ui {
     pub fn new(gtk_app: &adw::Application, services: Rc<Services>, sender: Sender<Msg>) -> Self {
         let window = Window::new(gtk_app);
+        window_state::restore(&window);
+        window.connect_close_request(|window| {
+            window_state::save(window);
+            glib::Propagation::Proceed
+        });
         add_window_actions(&window, &sender);
 
         window.navigation().connect_popped({
@@ -72,6 +89,7 @@ impl Ui {
             images: Rc::new(Images::default()),
             pages: Vec::new(),
             add_folder: None,
+            settings: None,
             first_launch_asked: false,
             timer: None,
         }
@@ -103,6 +121,14 @@ impl Ui {
                     view.render(details, context);
                     view.header_end().render(&context.rcon);
                 }
+                (PageView::RconSetup(view), Some(Page::RconSetup(setup))) => {
+                    view.render(setup, context);
+                    view.header_end().render(&context.rcon);
+                }
+                (PageView::RconConsole(view), Some(Page::RconConsole(console))) => {
+                    view.render(console);
+                    view.header_end().render(&context.rcon);
+                }
                 _ => {}
             }
         }
@@ -123,6 +149,20 @@ impl Ui {
                 self.add_folder = None;
             }
             (None, None) => {}
+        }
+
+        match (&mut self.settings, app.is_settings_open()) {
+            (None, true) => {
+                let mut view = SettingsView::open(self.window.upcast_ref(), &self.sender);
+                view.render(&context.settings);
+                self.settings = Some(view);
+            }
+            (Some(view), true) => view.render(&context.settings),
+            (Some(view), false) => {
+                view.close();
+                self.settings = None;
+            }
+            (None, false) => {}
         }
 
         if let Some(imported) = app.first_launch_import()
@@ -170,6 +210,10 @@ impl Ui {
                     self.sender.clone(),
                     &self.images,
                 ))),
+                Page::RconSetup(_) => PageView::RconSetup(RconSetupView::new(*id, &self.sender)),
+                Page::RconConsole(_) => {
+                    PageView::RconConsole(RconConsoleView::new(*id, self.sender.clone()))
+                }
             };
             view.page().set_tag(Some(&id.to_string()));
             if !first_render {
@@ -308,6 +352,9 @@ impl Ui {
     }
 }
 
+/// Makes the message an action sends
+type MakeMsg = fn() -> Msg;
+
 /// The `win.*` actions of the main menu and the folder page
 fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
     let add_folder = gio::SimpleAction::new("add-folder", None);
@@ -330,10 +377,26 @@ fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
     });
     window.add_action(&about);
 
-    // Their pages come with the next commits
-    for name in ["settings", "rcon-setup"] {
+    let messages: [(&str, MakeMsg); 2] = [
+        ("settings", || Msg::ShowSettings(true)),
+        ("rcon-setup", || Msg::Open(Route::RconSetup)),
+    ];
+    for (name, msg) in messages {
         let action = gio::SimpleAction::new(name, None);
-        action.set_enabled(false);
+        let sender = sender.clone();
+        action.connect_activate(move |_action, _parameter| {
+            let _closed = sender.try_send(msg());
+        });
         window.add_action(&action);
+    }
+
+    // A tool for development: the menu hides its item when the action is missing
+    if cfg!(debug_assertions) {
+        let console = gio::SimpleAction::new("rcon-console", None);
+        let sender = sender.clone();
+        console.connect_activate(move |_action, _parameter| {
+            let _closed = sender.try_send(Msg::Open(Route::RconConsole));
+        });
+        window.add_action(&console);
     }
 }

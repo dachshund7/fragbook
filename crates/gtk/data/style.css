@@ -84,3 +84,7 @@ actionbar.selection-mode > revealer > box {
 row.chosen-player {
   background-color: alpha(@accent_bg_color, 0.15);
 }
+
+.console-request {
+  font-weight: bold;
+}

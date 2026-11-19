@@ -1,0 +1,58 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $FragbookSettingsDialog: Adw.PreferencesDialog {
+  title: "Settings";
+
+  Adw.PreferencesPage {
+    Adw.PreferencesGroup {
+      title: "RCON";
+      description: "Set or generate your own RCON password";
+
+      Adw.EntryRow password {
+        title: "RCON password";
+        show-apply-button: true;
+
+        [suffix]
+        Gtk.Button generate {
+          icon-name: "view-refresh-symbolic";
+          tooltip-text: "Generate Random Password";
+          valign: center;
+
+          styles [
+            "flat",
+          ]
+        }
+      }
+    }
+
+    Adw.PreferencesGroup {
+      title: "Demos";
+
+      Adw.SwitchRow skip_trash {
+        title: "Skip trash";
+        subtitle: "Delete demos permanently instead of moving them to trash";
+      }
+
+      Adw.SwitchRow background_analysis {
+        title: "Analyse demos in the background";
+        subtitle: "Parse the demos of each folder you open ahead of time, newest first, so that their details open instantly. Pauses while TF2 is connected over RCON.";
+      }
+    }
+
+    Adw.PreferencesGroup folders {
+      title: "Demo Folders";
+
+      header-suffix: Gtk.Button {
+        icon-name: "list-add-symbolic";
+        tooltip-text: "Add Demo Folder";
+        valign: center;
+        action-name: "win.add-folder";
+
+        styles [
+          "flat",
+        ]
+      };
+    }
+  }
+}

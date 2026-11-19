@@ -1,0 +1,104 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $FragbookRconSetupPage: Adw.NavigationPage {
+  title: "Set Up RCON";
+
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      [end]
+      $FragbookHeaderEnd header_end {}
+    }
+
+    content: Adw.Clamp {
+      maximum-size: 700;
+      valign: center;
+
+      child: Gtk.Box {
+        orientation: vertical;
+        spacing: 18;
+        margin-top: 24;
+        margin-bottom: 24;
+        margin-start: 12;
+        margin-end: 12;
+
+        Gtk.Label {
+          label: "Add this to your launch options:";
+          xalign: 0;
+
+          styles [
+            "heading",
+          ]
+        }
+
+        Gtk.Box {
+          spacing: 6;
+
+          styles [
+            "card",
+          ]
+
+          Gtk.Label launch_options {
+            selectable: true;
+            wrap: true;
+            wrap-mode: word_char;
+            xalign: 0;
+            hexpand: true;
+            margin-top: 12;
+            margin-bottom: 12;
+            margin-start: 12;
+
+            styles [
+              "monospace",
+            ]
+          }
+
+          Gtk.Button {
+            icon-name: "edit-copy-symbolic";
+            tooltip-text: "Copy";
+            valign: center;
+            margin-end: 6;
+            action-name: "setup.copy";
+
+            styles [
+              "flat",
+            ]
+          }
+        }
+
+        Gtk.Box {
+          spacing: 12;
+          halign: center;
+
+          Gtk.Button {
+            label: "_Open TF2 Properties";
+            use-underline: true;
+            action-name: "setup.open-properties";
+
+            styles [
+              "pill",
+            ]
+          }
+
+          Gtk.Button test {
+            label: "_Test Connection";
+            use-underline: true;
+            action-name: "setup.test";
+
+            styles [
+              "pill",
+              "suggested-action",
+            ]
+          }
+        }
+
+        Gtk.Label result {
+          wrap: true;
+          selectable: true;
+          visible: false;
+        }
+      };
+    };
+  };
+}

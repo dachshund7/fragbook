@@ -63,6 +63,9 @@ pub fn main() -> ExitCode {
         .application_id(paths::APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    gtk_app.set_accels_for_action("win.settings", &["<Control>comma"]);
+    // One window, so closing it quits, through its close request that keeps its size
+    gtk_app.set_accels_for_action("window.close", &["<Control>w", "<Control>q"]);
     let state: State = Rc::new(RefCell::new(None));
     let file = RefCell::new(args.file.map(|file| file.to_string_lossy().into_owned()));
     gtk_app.connect_activate({

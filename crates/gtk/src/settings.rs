@@ -1,0 +1,194 @@
+//! The settings dialog, which changes the settings directly: each change is a message
+//!
+//! The password applies with the row's apply button or Return, so that the RCON monitor isn't
+//! given each keystroke.
+
+use std::{cell::Cell, rc::Rc};
+
+use adw::{prelude::*, subclass::prelude::*};
+use async_channel::Sender;
+use fragbook_app::{
+    screens::Msg,
+    settings::{self, DemoDir, Settings, SettingsChange},
+};
+use gtk::glib;
+
+mod imp {
+    use adw::subclass::prelude::*;
+    use gtk::{CompositeTemplate, glib};
+
+    #[derive(CompositeTemplate, Default)]
+    #[template(resource = "/io/github/dachshund7/Fragbook/ui/settings.ui")]
+    pub struct SettingsDialog {
+        #[template_child]
+        pub password: gtk::TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub generate: gtk::TemplateChild<gtk::Button>,
+        #[template_child]
+        pub skip_trash: gtk::TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub background_analysis: gtk::TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub folders: gtk::TemplateChild<adw::PreferencesGroup>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for SettingsDialog {
+        const NAME: &'static str = "FragbookSettingsDialog";
+        type Type = super::SettingsDialog;
+        type ParentType = adw::PreferencesDialog;
+
+        fn class_init(class: &mut Self::Class) {
+            class.bind_template();
+        }
+
+        fn instance_init(obj: &glib::subclass::InitializingObject<Self>) {
+            obj.init_template();
+        }
+    }
+
+    impl ObjectImpl for SettingsDialog {}
+    impl WidgetImpl for SettingsDialog {}
+    impl AdwDialogImpl for SettingsDialog {}
+    impl PreferencesDialogImpl for SettingsDialog {}
+}
+
+glib::wrapper! {
+    pub struct SettingsDialog(ObjectSubclass<imp::SettingsDialog>)
+        @extends adw::PreferencesDialog, adw::Dialog, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
+}
+
+/// The dialog and what it shows
+pub struct SettingsView {
+    dialog: SettingsDialog,
+    sender: Sender<Msg>,
+    folder_rows: Vec<adw::ActionRow>,
+    shown: Option<Settings>,
+    /// Set while rendering, so that the switches' own signals don't come back as changes
+    rendering: Rc<Cell<bool>>,
+}
+
+impl SettingsView {
+    /// Opens the dialog over `parent`
+    pub fn open(parent: &gtk::Widget, sender: &Sender<Msg>) -> Self {
+        let dialog: SettingsDialog = glib::Object::new();
+        let imp = dialog.imp();
+        let rendering = Rc::new(Cell::new(false));
+        let change = {
+            let sender = sender.clone();
+            move |change: SettingsChange| {
+                let _closed = sender.try_send(Msg::ChangeSettings(change));
+            }
+        };
+
+        imp.password.connect_apply({
+            let change = change.clone();
+            move |row| change(SettingsChange::RconPassword(row.text().into()))
+        });
+        imp.generate.connect_clicked({
+            let change = change.clone();
+            move |_button| change(SettingsChange::RconPassword(settings::random_password()))
+        });
+        imp.skip_trash.connect_active_notify({
+            let change = change.clone();
+            let rendering = Rc::clone(&rendering);
+            move |row| {
+                if !rendering.get() {
+                    change(SettingsChange::SkipTrash(row.is_active()));
+                }
+            }
+        });
+        imp.background_analysis.connect_active_notify({
+            let rendering = Rc::clone(&rendering);
+            move |row| {
+                if !rendering.get() {
+                    change(SettingsChange::BackgroundAnalysis(row.is_active()));
+                }
+            }
+        });
+        dialog.connect_closed({
+            let sender = sender.clone();
+            move |_dialog| {
+                let _closed = sender.try_send(Msg::ShowSettings(false));
+            }
+        });
+        dialog.present(Some(parent));
+
+        Self {
+            dialog,
+            sender: sender.clone(),
+            folder_rows: Vec::new(),
+            shown: None,
+            rendering,
+        }
+    }
+
+    pub fn close(&self) {
+        self.dialog.force_close();
+    }
+
+    pub fn render(&mut self, settings: &Settings) {
+        if self.shown.as_ref() == Some(settings) {
+            return;
+        }
+        let imp = self.dialog.imp();
+
+        self.rendering.set(true);
+        // The row keeps what's being typed until it's applied
+        if self
+            .shown
+            .as_ref()
+            .is_none_or(|shown| shown.rcon_password != settings.rcon_password)
+        {
+            imp.password.set_text(&settings.rcon_password);
+        }
+        imp.skip_trash.set_active(settings.skip_trash);
+        imp.background_analysis
+            .set_active(settings.background_analysis);
+        self.rendering.set(false);
+
+        if self
+            .shown
+            .as_ref()
+            .is_none_or(|shown| shown.demo_dirs != settings.demo_dirs)
+        {
+            self.render_folders(&settings.demo_dirs);
+        }
+        self.shown = Some(settings.clone());
+    }
+
+    fn render_folders(&mut self, demo_dirs: &[DemoDir]) {
+        let group = &self.dialog.imp().folders;
+        for row in self.folder_rows.drain(..) {
+            group.remove(&row);
+        }
+
+        for dir in demo_dirs {
+            let row = adw::ActionRow::builder()
+                .title(dir.label.as_str())
+                .subtitle(dir.path.as_str())
+                .use_markup(false)
+                .build();
+            let remove = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Remove Folder")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            remove.connect_clicked({
+                let sender = self.sender.clone();
+                let path = dir.path.clone();
+                move |_button| {
+                    let _closed =
+                        sender.try_send(Msg::ChangeSettings(SettingsChange::RemoveDemoDir {
+                            path: path.clone(),
+                        }));
+                }
+            });
+            row.add_suffix(&remove);
+            group.add(&row);
+            self.folder_rows.push(row);
+        }
+    }
+}

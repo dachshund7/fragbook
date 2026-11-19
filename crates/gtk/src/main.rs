@@ -34,15 +34,21 @@ mod images;
 #[cfg(target_os = "linux")]
 mod players_tab;
 #[cfg(target_os = "linux")]
+mod rcon_pages;
+#[cfg(target_os = "linux")]
 mod search;
 #[cfg(target_os = "linux")]
 mod segments;
+#[cfg(target_os = "linux")]
+mod settings;
 #[cfg(target_os = "linux")]
 mod timeline_tab;
 #[cfg(target_os = "linux")]
 mod ui;
 #[cfg(target_os = "linux")]
 mod window;
+#[cfg(target_os = "linux")]
+mod window_state;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {

@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-DemoMan is a desktop manager for Team Fortress 2 demo (`.dem`) files, built with Tauri 2: a Rust backend in `src-tauri/` and a React 19 + TypeScript + Mantine frontend in `src/`, bundled by Vite.
+DemoMan is a desktop manager for Team Fortress 2 demo (`.dem`) files, built with Tauri 2: a Rust backend in `crates/core/` (the `fragbook-core` library), the Tauri app around it in `src-tauri/`, and a React 19 + TypeScript + Mantine frontend in `src/`, bundled by Vite. This checkout is Fragbook, a fork that is replacing the Tauri app and the frontend with native UIs (GTK4 on Linux, WinUI 3 on Windows) that share `fragbook-core`; until they reach parity, the Tauri app is the one that ships.
 
-The Cargo workspace root is the repo root (its only member is `src-tauri`), so `cargo` commands run from the top level and build output goes to `./target`. The crate uses Rust 2024 with `rust-version` set to the current stable release, and modules are `foo.rs` beside a `foo/` directory, never `foo/mod.rs` (enforced by `clippy::mod_module_files`).
+The Cargo workspace root is the repo root (members `crates/core` and `src-tauri`), so `cargo` commands run from the top level and build output goes to `./target`. The crates share `version`, `edition` and `rust-version` through `[workspace.package]` in the root `Cargo.toml`. They use Rust 2024 with `rust-version` set to the current stable release, and modules are `foo.rs` beside a `foo/` directory, never `foo/mod.rs` (enforced by `clippy::mod_module_files`).
 
 `tf-demo-parser` is vendored in `vendor/tf-demo-parser/`, substituted through `[patch.crates-io]` and excluded from the workspace, so clippy, rustfmt and the tests skip it. Its `VENDORED.md` lists the local changes; keep that list current when changing the copy.
 
@@ -24,21 +24,22 @@ npm run format         # biome format --write + cargo fmt
 - Narrower checks: `npm run check:ts`, `npm run check:rs`, `npm run typecheck`.
 - `npm run format` does not fix import order. Import grouping (defined in `biome.jsonc`) is a Biome assist that `biome check` enforces; fix it with `npx biome check --write`.
 - CI (`.github/workflows/check-pr.yml`) is stricter than `npm run check`: it runs `cargo clippy --all-features --tests -- -D warnings` and `npx biome ci`. `clippy::pedantic` and a few `restriction` lints are enabled workspace-wide in the root `Cargo.toml`, so they fail CI. Silence a justified case with `#[expect(lint, reason = "...")]`: `#[allow]` and attributes without a reason are rejected, and CI also fails on an `expect` whose lint no longer fires. `unsafe` blocks need a `// SAFETY:` comment.
-- Plain `cargo build`/`test`/`clippy` use the default `custom-protocol` feature, under which `tauri::generate_context!()` embeds `dist/` and panics at compile time if it is missing. On a fresh checkout run `npm run build` first.
+- Plain `cargo build`/`test`/`clippy` build the Tauri crate with its default `custom-protocol` feature, under which `tauri::generate_context!()` embeds `dist/` and panics at compile time if it is missing. On a fresh checkout run `npm run build` first, or limit the command to the backend with `-p fragbook-core`.
+- `fragbook-core` is a library, so `clippy::pedantic` checks what it exports: `missing_errors_doc`, `must_use_candidate` and the like. Keep what only the crate uses `pub(crate)`, and give exported functions a `# Errors` section.
 - `[profile.dev]` sets `opt-level = 3`, so dev and test builds are optimized: slow to compile, but parsing a full demo stays fast.
 
 ### Tests
 
-Only the Rust backend has tests; the frontend has none.
+Only `fragbook-core` has tests; the Tauri crate and the frontend have none.
 
 ```sh
-cargo test                              # all tests
-cargo test test_json_read_and_write     # a single test by name
-cargo test test_parser -- --nocapture   # dump the analyser's full output for the fixture demo
-DEMO_PATH=/path/to/x.dem cargo test test_parser -- --nocapture   # ... for any demo
+cargo test                                              # all tests
+cargo test -p fragbook-core test_json_read_and_write    # a single test by name
+cargo test -p fragbook-core test_parser -- --nocapture  # dump the analyser's full output for the fixture demo
+DEMO_PATH=/path/to/x.dem cargo test -p fragbook-core test_parser -- --nocapture   # ... for any demo
 ```
 
-Fixtures live in `src-tauri/src/tests/data/demos/`, and test paths are relative to `src-tauri/`. `test_demo.dem` is a real 56 MB POV demo; the other `.dem` entries are deliberately invalid (empty file, random bytes, a directory). `test_local_player_scoreboard` pins the recording player's scoreboard to the values the server kept for them.
+Fixtures live in `crates/core/src/tests/data/demos/`, and test paths are relative to `crates/core/`. `crates/core/tests/logging.rs` is a separate test binary, since `logging::init` installs the process's global logger. CI runs the tests on Linux and Windows. `test_demo.dem` is a real 56 MB POV demo; the other `.dem` entries are deliberately invalid (empty file, random bytes, a directory). `test_local_player_scoreboard` pins the recording player's scoreboard to the values the server kept for them.
 
 ### Runtime files (Linux)
 
@@ -50,11 +51,14 @@ Fixtures live in `src-tauri/src/tests/data/demos/`, and test paths are relative 
 
 ### Frontend ↔ backend IPC
 
-All backend functionality is exposed as Tauri commands. Nothing is generated, so one command spans three hand-maintained places:
+All backend functionality is exposed as Tauri commands. Nothing is generated, so one command spans four hand-maintained places:
 
-1. a `#[tauri::command]` function in `src-tauri/src/commands/*.rs`
-2. the `tauri::generate_handler![...]` list in `src-tauri/src/main.rs`
-3. a typed wrapper in `src/api.ts` — the only file that calls `invoke` (or `listen`, for events)
+1. a method of `Backend` (`crates/core/src/backend.rs`) holding the command's body, or a function in another `fragbook-core` module (`rcon`, `steam`)
+2. a `#[tauri::command]` function in `src-tauri/src/commands/*.rs` that logs the call and calls it
+3. the `tauri::generate_handler![...]` list in `src-tauri/src/main.rs`
+4. a typed wrapper in `src/api.ts` — the only file that calls `invoke` (or `listen`, for events)
+
+`Backend` owns the backend's state (the two caches and background analysis), and is the one value Tauri manages. Its async methods need a tokio runtime with timers, since they run file I/O and parses on its blocking pool; Tauri's commands run on such a runtime.
 
 Rust types that cross the boundary are mirrored by hand in `src/demo.ts`. The serialization conventions differ per type and nothing checks them:
 
@@ -65,7 +69,7 @@ Rust types that cross the boundary are mirrored by hand in `src/demo.ts`. The se
 
 ### Two tiers of demo data
 
-- **`Demo`** (list view): header fields plus events and tags. `read_demo` reads only the fixed-size demo header and the sidecar JSON, so it is cheap. `DemoMetadataCache` (`demo_cache.rs`) holds these in memory by path for the life of the process, in an `Arc<tauri::async_runtime::Mutex>` in Tauri managed state. Commands that read or write files go through `with_demo_cache` (`commands/demos.rs`), which takes the lock with `lock_owned().await` and moves the guard to the blocking pool, so a cold folder listing doesn't hold up the async runtime and commands waiting for the lock don't each hold a thread; the in-memory `get_known_*` commands `lock().await` it. Tag, event, rename and delete operations all go through this cache to keep it in sync with disk. An entry is reused only while the demo keeps the mtime and size (`FileStamp`) that its directory listing saw, so a demo TF2 finished recording is read again; a sidecar edited outside the app shows once the demo itself changes. Setting tags or events re-reads the sidecar on disk rather than trusting the cache, and refuses to replace a sidecar that isn't valid JSON. A rename fails if it would replace another `.dem` or `.json` (renames replace their target on Linux and Windows), and is undone if the `.json` can't follow the `.dem`. A rename to another name of the same file, such as a case change on a case-insensitive drive, goes through a temporary name, since a plain rename between two names of one file does nothing. The `get_known_*` autocomplete commands are computed from whatever the cache currently holds.
+- **`Demo`** (list view): header fields plus events and tags. `read_demo` reads only the fixed-size demo header and the sidecar JSON, so it is cheap. `DemoMetadataCache` (`demo_cache.rs`) holds these in memory by path for the life of the process, in an `Arc<tokio::sync::Mutex>` in `Backend`. Commands that read or write files go through `Backend::with_demo_cache` (`backend.rs`), which takes the lock with `lock_owned().await` and moves the guard to the blocking pool, so a cold folder listing doesn't hold up the async runtime and commands waiting for the lock don't each hold a thread; the in-memory `get_known_*` commands `lock().await` it. Tag, event, rename and delete operations all go through this cache to keep it in sync with disk. An entry is reused only while the demo keeps the mtime and size (`FileStamp`) that its directory listing saw, so a demo TF2 finished recording is read again; a sidecar edited outside the app shows once the demo itself changes. Setting tags or events re-reads the sidecar on disk rather than trusting the cache, and refuses to replace a sidecar that isn't valid JSON. A rename fails if it would replace another `.dem` or `.json` (renames replace their target on Linux and Windows), and is undone if the `.json` can't follow the `.dem`. A rename to another name of the same file, such as a case change on a case-insensitive drive, goes through a temporary name, since a plain rename between two names of one file does nothing. The `get_known_*` autocomplete commands are computed from whatever the cache currently holds.
 - **`GameSummary`** (details view): players, scoreboards and highlights from a full parse by `GameDetailsAnalyser` (`demo/analyser.rs`), a `tf_demo_parser::MessageHandler`. It sees millions of entity updates per demo, so its handlers read props through `entity_props`, never `PacketEntity::props` (which clones every prop, and the whole baseline of an entity entering the PVS), and its per-update maps use `FastHashMap`. `ParsedDemoCache` stores the result on disk as [postcard](https://docs.rs/postcard), at `parsed/<hash of parent dir>/<file stem>.bin` in the app cache dir. An entry is used only if its header (demo path, app version, mtime, file size) still matches. The mtime and size are taken from the open file before the parse reads it (`read_demo_details` returns them as a `FileStamp`), so a demo that changes while it's parsed gets an entry that's already stale.
 
 Every load of a `GameSummary` goes through `GameSummaries` (`game_summaries.rs`), never `ParsedDemoCache` or `read_demo_details` directly, so a demo is parsed at most once at a time. `claim` makes the first caller the `Owner`, which reads the cache, parses on a miss, writes the entry and publishes the result on a `watch` channel; later callers wait on it. Dropping the `Owner` ends the claim whether or not it published, so a panic or an abandoned parse doesn't leave the demo claimed, and its waiters claim it again.
@@ -134,4 +138,4 @@ Adding a filter key touches `filterKeys` in that file, `tokenToDemoFilter` and `
 
 ## Releases
 
-The app version is `version` in `src-tauri/Cargo.toml`; the one in `package.json` is unused. Pushing to the `release` branch runs `.github/workflows/release.yml`, which builds Linux and Windows bundles and creates a draft GitHub release tagged with that version. Release notes are grouped by PR label (`changelog:highlight`, `changelog:feature`, `changelog:fix`, `changelog:hidden`).
+The app version is `version` under `[workspace.package]` in the root `Cargo.toml`, which every crate inherits; the one in `package.json` is unused. Pushing to the `release` branch runs `.github/workflows/release.yml`, which builds Linux and Windows bundles and creates a draft GitHub release tagged with that version. Release notes are grouped by PR label (`changelog:highlight`, `changelog:feature`, `changelog:fix`, `changelog:hidden`).

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="cover" x1="0" y1="10" x2="0" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#77767b"/>
+      <stop offset="1" stop-color="#3d3846"/>
+    </linearGradient>
+    <clipPath id="front"><rect x="20" y="10" width="88" height="96" rx="8"/></clipPath>
+  </defs>
+  <rect x="20" y="14" width="88" height="104" rx="8" fill="#241f31"/>
+  <rect x="25" y="14" width="80" height="98" rx="3" fill="#deddda"/>
+  <rect x="25" y="14" width="80" height="95" rx="3" fill="#f6f5f4"/>
+  <path d="M86 100h10v24l-5-5-5 5z" fill="#ff7800"/>
+  <rect x="20" y="10" width="88" height="96" rx="8" fill="url(#cover)"/>
+  <g clip-path="url(#front)">
+    <rect x="20" y="10" width="88" height="2" fill="#fff" opacity=".25"/>
+    <rect x="20" y="10" width="14" height="96" fill="#000" opacity=".25"/>
+    <rect x="34" y="10" width="2" height="96" fill="#fff" opacity=".12"/>
+  </g>
+  <g fill="none" stroke="#ff7800" stroke-width="7" stroke-linecap="round">
+    <circle cx="72" cy="57" r="20"/>
+    <path d="M72 27v17M72 70v17M42 57h17M85 57h17"/>
+  </g>
+  <circle cx="72" cy="57" r="4.5" fill="#ff7800"/>
+</svg>

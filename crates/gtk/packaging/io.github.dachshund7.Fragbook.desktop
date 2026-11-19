@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Fragbook
+GenericName=Demo Manager
+Comment=Browse and organize your Team Fortress 2 demos
+Exec=fragbook %f
+Icon=io.github.dachshund7.Fragbook
+Terminal=false
+Categories=Utility;
+Keywords=TF2;Team Fortress;demo;replay;
+MimeType=application/x.source-engine.demo;
+StartupNotify=true

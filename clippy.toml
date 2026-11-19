@@ -1,3 +1,3 @@
 avoid-breaking-exported-api = false
 # Proper names that look like code to the doc_markdown lint
-doc-valid-idents = ["SourceTV", "SteamID3", ".."]
+doc-valid-idents = ["DemoMan", "SourceTV", "SteamID3", ".."]

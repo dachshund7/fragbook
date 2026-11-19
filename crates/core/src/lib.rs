@@ -6,6 +6,8 @@
 
 pub mod backend;
 pub mod demo;
+pub mod logging;
+pub mod paths;
 pub mod rcon;
 pub mod steam;
 

@@ -1454,6 +1454,8 @@ name = "fragbook-core"
 version = "2.2.0"
 dependencies = [
  "bitbuffer",
+ "dirs",
+ "fern",
  "libc",
  "log",
  "num-derive",
@@ -1468,6 +1470,7 @@ dependencies = [
  "tempfile",
  "tf-demo-parser",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "trash",
  "windows-sys 0.61.2",

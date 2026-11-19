@@ -470,14 +470,23 @@ mod tests {
         let mut cache = DemoMetadataCache::new();
         let path = demo(&dir, "a.dem");
         let other_name = dir.path().join("A.dem");
-        fs::hard_link(&path, &other_name).unwrap();
+        // On a case-insensitive file system, such as Windows', `A.dem` names the demo already.
+        // Elsewhere a hard link stands in for it.
+        if !other_name.exists() {
+            fs::hard_link(&path, &other_name).unwrap();
+        }
         let other_name = other_name.into_os_string().into_string().unwrap();
 
         cache.rename(&path, &other_name).unwrap();
 
-        assert!(!Path::new(&path).exists());
+        // Only the new name is left. `Path::exists` would find the old one on a case-insensitive
+        // file system, so the directory's entries tell.
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["A.dem"]);
         assert_eq!(cache.get_demo(&other_name).unwrap().name, "A");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// The rename would replace the link, not the file it points to

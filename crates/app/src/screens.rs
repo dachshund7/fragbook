@@ -17,6 +17,7 @@
 
 pub mod add_folder;
 pub mod demo_list;
+pub mod details;
 pub mod dialogs;
 
 use std::time::Instant;
@@ -65,6 +66,7 @@ pub enum Page {
     /// The demo folders. Its state is the settings'.
     Folders,
     DemoList(Box<demo_list::DemoList>),
+    Details(Box<details::Details>),
 }
 
 /// What a page asks for, which [`App`] turns into [`Effect`]s or carries out itself
@@ -118,6 +120,7 @@ pub enum Effect {
 #[derive(Clone, Debug)]
 pub enum PageMsg {
     DemoList(demo_list::Msg),
+    Details(details::Msg),
     /// The reply to one of the page's requests
     Reply(Reply),
 }
@@ -255,6 +258,7 @@ impl App {
             .filter_map(|(_id, page)| match page {
                 Page::Folders => None,
                 Page::DemoList(list) => list.next_deadline(),
+                Page::Details(details) => details.next_deadline(),
             })
             .min()
     }
@@ -319,8 +323,10 @@ impl App {
                 let (list, commands) = demo_list::DemoList::new(dir, &self.context, now);
                 (Page::DemoList(Box::new(list)), commands)
             }
-            // The details page comes with its own commit
-            Route::Details(_path) => return,
+            Route::Details(path) => {
+                let (details, commands) = details::Details::new(path);
+                (Page::Details(Box::new(details)), commands)
+            }
         };
         self.pages.push((id, page));
         self.run(id, commands, now, effects);
@@ -339,8 +345,12 @@ impl App {
         let commands = match (page, msg) {
             (Page::DemoList(list), PageMsg::DemoList(msg)) => list.update(msg, context, now),
             (Page::DemoList(list), PageMsg::Reply(reply)) => list.reply(reply, context, now),
-            // The folder list has no messages of its own
-            (Page::Folders, _) => Vec::new(),
+            (Page::Details(details), PageMsg::Details(msg)) => details.update(msg, context, now),
+            (Page::Details(details), PageMsg::Reply(reply)) => details.reply(reply, now),
+            // The folder list has no messages of its own, and IDs aren't reused
+            (Page::Folders, _)
+            | (Page::DemoList(_), PageMsg::Details(_))
+            | (Page::Details(_), PageMsg::DemoList(_)) => Vec::new(),
         };
         self.run(id, commands, now, effects);
     }
@@ -378,6 +388,7 @@ impl App {
             let commands = match page {
                 Page::Folders => Vec::new(),
                 Page::DemoList(list) => list.demos_changed(&self.context, now),
+                Page::Details(details) => details.demos_changed(),
             };
             all_commands.push((*id, commands));
         }
@@ -390,7 +401,7 @@ impl App {
     fn context_changed(&mut self, now: Instant) {
         for (_id, page) in &mut self.pages {
             match page {
-                Page::Folders => {}
+                Page::Folders | Page::Details(_) => {}
                 Page::DemoList(list) => list.context_changed(&self.context, now),
             }
         }
@@ -402,6 +413,7 @@ impl App {
             match page {
                 Page::Folders => {}
                 Page::DemoList(list) => all_commands.push((*id, list.tick(&self.context, now))),
+                Page::Details(details) => details.tick(now),
             }
         }
 
@@ -491,6 +503,17 @@ pub(crate) mod tests {
 
         assert!(matches!(app.pages(), [(_, Page::Folders)]));
         assert_eq!(effects, []);
+    }
+
+    #[test]
+    fn test_a_file_opens_above_the_folders() {
+        let (app, effects) = App::new(context(), Some("/demos/a.dem".into()), None, Instant::now());
+
+        assert!(matches!(
+            app.pages(),
+            [(_, Page::Folders), (_, Page::Details(_))]
+        ));
+        assert_eq!(effects.len(), 2);
     }
 
     #[test]

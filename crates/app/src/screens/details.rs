@@ -1,0 +1,956 @@
+//! The details of one demo: its header data, which arrives first, then the parse that the tabs
+//! show (players, bookmarks, the timeline)
+//!
+//! Each half loads with its own generation and shows its own error. Switching tabs doesn't load
+//! anything; tag and bookmark edits reload the header data, and a rename or delete changes the
+//! page itself: a renamed demo keeps its page under the new path, a deleted one closes it.
+
+use std::{sync::Arc, time::Instant};
+
+use fragbook_core::demo::{
+    Demo, DemoEvent,
+    analyser::{GameSummary, UserId},
+};
+
+use super::{
+    Command, Context, UiEffect,
+    dialogs::{self, Dialog, Done},
+};
+use crate::{
+    bookmarks,
+    play::{self, PlayButton, PlayOption},
+    players::{self, ScoreboardTab},
+    request::{Reply, Request},
+    settings::SettingsChange,
+    tags::TagPicker,
+    timeline::{Category, TimelineFilter},
+};
+
+/// The link the thumbnail's placeholder offers, to contribute one
+pub const CONTRIBUTE_THUMBNAIL_URL: &str =
+    "https://github.com/DemomanApp/DemoMan/wiki/Contributing-a-map-thumbnail";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Players,
+    Bookmarks,
+    Timeline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Msg {
+    Tab(Tab),
+    /// Shows a player's details
+    Player(UserId),
+    Scoreboard(ScoreboardTab),
+    /// Shows or hides a category of the timeline
+    Category(Category, bool),
+    /// The "All" box of the timeline's categories
+    AllCategories,
+    /// The players the timeline is about, none for all
+    TimelinePlayers(Vec<UserId>),
+    ChatSearch(String),
+    /// A click on a play option: the main button's or the menu's
+    Play(PlayOption),
+    /// The tag picker opened, which loads the known tags the first time
+    TagsOpened,
+    TagSearch(String),
+    /// Turns a tag of the demo on or off, saving at once
+    ToggleTag(String),
+    CreateTag(String),
+    ShowInFolder,
+    Rename,
+    Delete,
+    /// Opens a player's Steam profile
+    SteamProfile(UserId),
+    ContributeThumbnail,
+    AddBookmark,
+    /// Edits the event at this index
+    EditBookmark(usize),
+    /// Asks whether to delete the event at this index
+    DeleteBookmark(usize),
+    /// For the bookmark dialog: its tick field
+    BookmarkTick(String),
+    /// For the bookmark dialog: its text field
+    BookmarkText(String),
+    /// For any of the page's dialogs
+    Dialog(dialogs::Msg),
+    /// Loads again what failed to load
+    Retry,
+}
+
+/// The add or edit bookmark dialog
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarkDialog {
+    /// The event edited, `None` for a new one
+    index: Option<usize>,
+    tick: String,
+    text: String,
+    /// The backend's, if saving failed
+    error: Option<String>,
+    saving: bool,
+}
+
+impl BookmarkDialog {
+    fn new(index: Option<usize>, event: &DemoEvent) -> Self {
+        Self {
+            index,
+            tick: event.tick.to_string(),
+            text: event.value.clone(),
+            error: None,
+            saving: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn title(&self) -> &'static str {
+        if self.index.is_some() {
+            "Edit Bookmark"
+        } else {
+            "Add Bookmark"
+        }
+    }
+
+    #[must_use]
+    pub fn tick(&self) -> &str {
+        &self.tick
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn parsed_tick(&self, num_ticks: u32) -> Result<u64, &'static str> {
+        let tick = self
+            .tick
+            .trim()
+            .parse()
+            .map_err(|_error| "The tick must be a whole number")?;
+        bookmarks::validate_tick(tick, num_ticks)?;
+
+        Ok(tick)
+    }
+
+    /// The error under the tick field, for a demo of `num_ticks`
+    #[must_use]
+    pub fn tick_error(&self, num_ticks: u32) -> Option<&'static str> {
+        self.parsed_tick(num_ticks).err()
+    }
+
+    #[must_use]
+    pub fn text_error(&self) -> Option<&'static str> {
+        bookmarks::validate_text(&self.text).err()
+    }
+
+    /// The backend's error, if saving failed
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    #[must_use]
+    pub fn can_save(&self, num_ticks: u32) -> bool {
+        !self.saving && self.tick_error(num_ticks).is_none() && self.text_error().is_none()
+    }
+}
+
+/// A dialog of the details page
+#[derive(Clone, Debug)]
+pub enum DetailsDialog {
+    /// Rename or delete the demo
+    Demo(Dialog),
+    Bookmark(BookmarkDialog),
+    /// Delete the event at `index`, after asking this
+    DeleteBookmark {
+        index: usize,
+        question: String,
+        deleting: bool,
+    },
+}
+
+#[derive(Debug)]
+pub struct Details {
+    path: String,
+    generation: u64,
+    demo: Option<Result<Arc<Demo>, String>>,
+    summary: Option<Result<Arc<GameSummary>, String>>,
+    tab: Tab,
+    player: Option<UserId>,
+    scoreboard: ScoreboardTab,
+    filter: TimelineFilter,
+    /// The indices of the highlights that pass the filter
+    highlights: Arc<[usize]>,
+    /// Bumped whenever `highlights` changes
+    highlights_revision: u64,
+    play: PlayButton,
+    tag_picker: TagPicker,
+    tag_search: String,
+    saving_tags: bool,
+    dialog: Option<DetailsDialog>,
+}
+
+impl Details {
+    /// The details of the demo at `path`, and the commands that load them
+    #[must_use]
+    pub fn new(path: String) -> (Self, Vec<Command>) {
+        let mut details = Self {
+            path,
+            generation: 0,
+            demo: None,
+            summary: None,
+            tab: Tab::default(),
+            player: None,
+            scoreboard: ScoreboardTab::default(),
+            filter: TimelineFilter::default(),
+            highlights: Arc::new([]),
+            highlights_revision: 0,
+            play: PlayButton::default(),
+            tag_picker: TagPicker::default(),
+            tag_search: String::new(),
+            saving_tags: false,
+            dialog: None,
+        };
+        let commands = details.load_all();
+
+        (details, commands)
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The header data, once it arrived or failed
+    #[must_use]
+    pub const fn demo(&self) -> Option<&Result<Arc<Demo>, String>> {
+        self.demo.as_ref()
+    }
+
+    /// The parse, once it arrived or failed
+    #[must_use]
+    pub const fn summary(&self) -> Option<&Result<Arc<GameSummary>, String>> {
+        self.summary.as_ref()
+    }
+
+    #[must_use]
+    pub const fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// The player whose details show
+    #[must_use]
+    pub const fn player(&self) -> Option<UserId> {
+        self.player
+    }
+
+    /// The scoreboard chosen, which shows if the player has it
+    #[must_use]
+    pub const fn scoreboard(&self) -> ScoreboardTab {
+        self.scoreboard
+    }
+
+    #[must_use]
+    pub const fn filter(&self) -> &TimelineFilter {
+        &self.filter
+    }
+
+    /// The indices of the highlights the timeline shows
+    #[must_use]
+    pub const fn highlights(&self) -> &Arc<[usize]> {
+        &self.highlights
+    }
+
+    #[must_use]
+    pub const fn highlights_revision(&self) -> u64 {
+        self.highlights_revision
+    }
+
+    #[must_use]
+    pub const fn play_button(&self) -> &PlayButton {
+        &self.play
+    }
+
+    /// The tags to offer for the search, whether the demo has each, and the one to offer creating
+    #[must_use]
+    pub fn tag_options(&self) -> (Vec<(String, bool)>, Option<String>) {
+        let tags = self.tags();
+        (
+            self.tag_picker.options(tags, &self.tag_search),
+            self.tag_picker.create_option(tags, &self.tag_search),
+        )
+    }
+
+    /// The demo's tags
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        self.loaded_demo().map_or(&[], |demo| &demo.tags)
+    }
+
+    #[must_use]
+    pub fn tag_search(&self) -> &str {
+        &self.tag_search
+    }
+
+    /// Whether a tag change is being saved, which disables the picker
+    #[must_use]
+    pub const fn is_saving_tags(&self) -> bool {
+        self.saving_tags
+    }
+
+    #[must_use]
+    pub const fn dialog(&self) -> Option<&DetailsDialog> {
+        self.dialog.as_ref()
+    }
+
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.play.next_change()
+    }
+
+    fn loaded_demo(&self) -> Option<&Arc<Demo>> {
+        self.demo.as_ref().and_then(|demo| demo.as_ref().ok())
+    }
+
+    fn loaded_summary(&self) -> Option<&Arc<GameSummary>> {
+        self.summary
+            .as_ref()
+            .and_then(|summary| summary.as_ref().ok())
+    }
+
+    pub fn update(&mut self, msg: Msg, context: &Context, now: Instant) -> Vec<Command> {
+        match msg {
+            Msg::Tab(tab) => self.tab = tab,
+            Msg::Player(player) => self.player = Some(player),
+            Msg::Scoreboard(tab) => self.scoreboard = tab,
+            Msg::Category(category, visible) => {
+                self.filter.set_visible(category, visible);
+                self.filter_highlights();
+            }
+            Msg::AllCategories => {
+                self.filter.toggle_all();
+                self.filter_highlights();
+            }
+            Msg::TimelinePlayers(players) => {
+                self.filter.players = players;
+                self.filter_highlights();
+            }
+            Msg::ChatSearch(search) => {
+                self.filter.chat_search = search;
+                self.filter_highlights();
+            }
+            Msg::Play(option) => return self.play(option, context, now),
+            Msg::TagsOpened => {
+                if self.tag_picker.needs_known_tags() {
+                    return vec![Command::Request(Request::KnownTags)];
+                }
+            }
+            Msg::TagSearch(search) => self.tag_search = search,
+            Msg::ToggleTag(tag) => {
+                let tags = TagPicker::toggle(self.tags(), &tag);
+                return self.save_tags(tags);
+            }
+            Msg::CreateTag(tag) => {
+                let tags = self.tags().to_vec();
+                let tags = self.tag_picker.create(&tags, &tag);
+                return self.save_tags(tags);
+            }
+            Msg::ShowInFolder => {
+                return vec![Command::Ui(UiEffect::ShowInFolder(self.path.clone()))];
+            }
+            Msg::Rename => self.open_demo_dialog(Dialog::rename),
+            Msg::Delete => self.open_demo_dialog(Dialog::delete),
+            Msg::SteamProfile(user_id) => {
+                let url = self.loaded_summary().and_then(|summary| {
+                    let player = summary
+                        .players
+                        .iter()
+                        .find(|player| player.user_id == user_id)?;
+                    players::steam_profile_url(player)
+                });
+                return url
+                    .map(|url| Command::Ui(UiEffect::OpenUri(url)))
+                    .into_iter()
+                    .collect();
+            }
+            Msg::ContributeThumbnail => {
+                return vec![Command::Ui(UiEffect::OpenUri(
+                    CONTRIBUTE_THUMBNAIL_URL.into(),
+                ))];
+            }
+            Msg::AddBookmark
+            | Msg::EditBookmark(_)
+            | Msg::DeleteBookmark(_)
+            | Msg::BookmarkTick(_)
+            | Msg::BookmarkText(_) => self.update_bookmarks(msg),
+            Msg::Dialog(msg) => return self.update_dialog(msg, context),
+            Msg::Retry => return self.load_all(),
+        }
+
+        Vec::new()
+    }
+
+    /// Opens the bookmark dialogs, and edits the bookmark dialog's fields
+    fn update_bookmarks(&mut self, msg: Msg) {
+        match msg {
+            Msg::AddBookmark => {
+                if self.dialog.is_none() && self.loaded_demo().is_some() {
+                    let dialog = BookmarkDialog::new(None, &bookmarks::new_bookmark());
+                    self.dialog = Some(DetailsDialog::Bookmark(dialog));
+                }
+            }
+            Msg::EditBookmark(index) => {
+                let event = self
+                    .loaded_demo()
+                    .and_then(|demo| demo.events.get(index))
+                    .filter(|event| bookmarks::can_edit(event));
+                if self.dialog.is_none()
+                    && let Some(event) = event
+                {
+                    let dialog = BookmarkDialog::new(Some(index), event);
+                    self.dialog = Some(DetailsDialog::Bookmark(dialog));
+                }
+            }
+            Msg::DeleteBookmark(index) => {
+                let question = self
+                    .loaded_demo()
+                    .and_then(|demo| demo.events.get(index))
+                    .map(bookmarks::delete_question);
+                if self.dialog.is_none()
+                    && let Some(question) = question
+                {
+                    self.dialog = Some(DetailsDialog::DeleteBookmark {
+                        index,
+                        question,
+                        deleting: false,
+                    });
+                }
+            }
+            Msg::BookmarkTick(tick) => {
+                if let Some(DetailsDialog::Bookmark(dialog)) = &mut self.dialog {
+                    dialog.tick = tick;
+                    dialog.error = None;
+                }
+            }
+            Msg::BookmarkText(text) => {
+                if let Some(DetailsDialog::Bookmark(dialog)) = &mut self.dialog {
+                    dialog.text = text;
+                    dialog.error = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A reply to one of the page's requests
+    pub fn reply(&mut self, reply: Reply, now: Instant) -> Vec<Command> {
+        match reply {
+            Reply::Demo { generation, result } if generation == self.generation => {
+                if let Err(error) = &result {
+                    log::error!("Could not read {}: {error}", self.path);
+                }
+                self.demo = Some(result);
+            }
+            Reply::Details { generation, result } if generation == self.generation => {
+                match &result {
+                    Ok(summary) => {
+                        if self.player.is_none() {
+                            self.player =
+                                players::main_player(summary).map(|player| player.user_id);
+                        }
+                    }
+                    Err(error) => log::error!("Could not analyse {}: {error}", self.path),
+                }
+                self.summary = Some(result);
+                self.filter_highlights();
+            }
+            Reply::KnownTags(known) => self.tag_picker.set_known_tags(known),
+            Reply::TagsSet { path, result } if path == self.path => {
+                self.saving_tags = false;
+                return match result {
+                    Ok(()) => self.changed(),
+                    Err(error) => vec![Command::Ui(UiEffect::Notify(format!(
+                        "Could not save the tags: {error}"
+                    )))],
+                };
+            }
+            Reply::EventsSet { path, result } if path == self.path => {
+                return self.events_set(result);
+            }
+            Reply::Rcon { result, .. } => {
+                if let Err(error) = &result {
+                    log::error!("Could not play {}: {error}", self.path);
+                }
+                self.play.finished(result.is_ok(), now);
+            }
+            reply => {
+                if let Some(DetailsDialog::Demo(dialog)) = &mut self.dialog {
+                    let outcome = dialog.reply(&reply);
+                    if outcome.close {
+                        self.dialog = None;
+                    }
+                    return match outcome.done {
+                        Some(Done::Renamed { new_path, .. }) => {
+                            self.path = new_path;
+                            self.changed()
+                        }
+                        Some(Done::Deleted { .. }) => {
+                            vec![Command::Close, Command::DemosChanged]
+                        }
+                        Some(Done::Batch) | None => Vec::new(),
+                    };
+                }
+            }
+        }
+
+        Vec::new()
+    }
+
+    /// Another page changed demos, maybe this one
+    pub fn demos_changed(&mut self) -> Vec<Command> {
+        self.load_demo()
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        self.play.tick(now);
+    }
+
+    fn load_all(&mut self) -> Vec<Command> {
+        let mut commands = self.load_demo();
+        self.summary = None;
+        commands.push(Command::Request(Request::Details {
+            generation: self.generation,
+            path: self.path.clone(),
+        }));
+
+        commands
+    }
+
+    /// Reloads the header data, keeping what shows meanwhile
+    fn load_demo(&mut self) -> Vec<Command> {
+        self.generation += 1;
+
+        vec![Command::Request(Request::Demo {
+            generation: self.generation,
+            path: self.path.clone(),
+        })]
+    }
+
+    /// The demo changed here: reload it, and tell the other pages
+    fn changed(&mut self) -> Vec<Command> {
+        let mut commands = self.load_demo();
+        commands.push(Command::DemosChanged);
+
+        commands
+    }
+
+    fn filter_highlights(&mut self) {
+        let highlights: Arc<[usize]> = self
+            .loaded_summary()
+            .map_or_else(Vec::new, |summary| self.filter.apply(summary))
+            .into();
+        if highlights != self.highlights {
+            self.highlights = highlights;
+            self.highlights_revision += 1;
+        }
+    }
+
+    fn play(&mut self, option: PlayOption, context: &Context, now: Instant) -> Vec<Command> {
+        let mut commands = Vec::new();
+        if option != context.settings.preferred_play_option {
+            commands.push(Command::Request(Request::Settings(
+                SettingsChange::PreferredPlayOption(option),
+            )));
+        }
+
+        let Some(option) = self.play.click(option, context.rcon.is_connected()) else {
+            return commands;
+        };
+        let command = match play::playdemo_command(&self.path) {
+            Ok(command) => command,
+            Err(error) => {
+                self.play.finished(false, now);
+                commands.push(Command::Ui(UiEffect::Notify(format!(
+                    "Could not play the demo: {error}"
+                ))));
+                return commands;
+            }
+        };
+        match option {
+            PlayOption::Rcon => commands.push(Command::Request(Request::Rcon { command })),
+            PlayOption::CopyCommand => {
+                commands.push(Command::Ui(UiEffect::Copy(command)));
+                self.play.finished(true, now);
+            }
+        }
+
+        commands
+    }
+
+    fn save_tags(&mut self, tags: Vec<String>) -> Vec<Command> {
+        if self.saving_tags || self.loaded_demo().is_none() {
+            return Vec::new();
+        }
+        self.saving_tags = true;
+
+        vec![Command::Request(Request::SetTags {
+            path: self.path.clone(),
+            tags,
+        })]
+    }
+
+    fn open_demo_dialog(&mut self, dialog: impl FnOnce(&Demo) -> Dialog) {
+        if self.dialog.is_none()
+            && let Some(demo) = self.loaded_demo()
+        {
+            self.dialog = Some(DetailsDialog::Demo(dialog(demo)));
+        }
+    }
+
+    fn update_dialog(&mut self, msg: dialogs::Msg, context: &Context) -> Vec<Command> {
+        let num_ticks = self.loaded_demo().map_or(0, |demo| demo.num_ticks);
+        let events = self
+            .loaded_demo()
+            .map_or_default(|demo| demo.events.clone());
+
+        match &mut self.dialog {
+            Some(DetailsDialog::Demo(dialog)) => {
+                let outcome = dialog.update(msg, context.settings.skip_trash);
+                if outcome.close {
+                    self.dialog = None;
+                }
+                outcome.request.into_iter().map(Command::Request).collect()
+            }
+            Some(DetailsDialog::Bookmark(dialog)) => match msg {
+                dialogs::Msg::Close if !dialog.saving => {
+                    self.dialog = None;
+                    Vec::new()
+                }
+                dialogs::Msg::Confirm if dialog.can_save(num_ticks) => {
+                    let Ok(tick) = dialog.parsed_tick(num_ticks) else {
+                        return Vec::new();
+                    };
+                    let event = DemoEvent {
+                        tick,
+                        value: dialog.text.clone(),
+                        ..bookmarks::new_bookmark()
+                    };
+                    dialog.saving = true;
+                    vec![Command::Request(Request::SetEvents {
+                        path: self.path.clone(),
+                        events: bookmarks::saved(&events, dialog.index, event),
+                    })]
+                }
+                _ => Vec::new(),
+            },
+            Some(DetailsDialog::DeleteBookmark {
+                index, deleting, ..
+            }) => match msg {
+                dialogs::Msg::Close if !*deleting => {
+                    self.dialog = None;
+                    Vec::new()
+                }
+                dialogs::Msg::Confirm if !*deleting => {
+                    *deleting = true;
+                    vec![Command::Request(Request::SetEvents {
+                        path: self.path.clone(),
+                        events: bookmarks::deleted(&events, *index),
+                    })]
+                }
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
+    fn events_set(&mut self, result: Result<(), String>) -> Vec<Command> {
+        match (&mut self.dialog, result) {
+            (Some(DetailsDialog::Bookmark(dialog)), Err(error)) => {
+                dialog.saving = false;
+                dialog.error = Some(error);
+                Vec::new()
+            }
+            (Some(DetailsDialog::DeleteBookmark { deleting, .. }), Err(error)) => {
+                *deleting = false;
+                vec![Command::Ui(UiEffect::Notify(format!(
+                    "Could not delete the bookmark: {error}"
+                )))]
+            }
+            (_, Err(error)) => vec![Command::Ui(UiEffect::Notify(format!(
+                "Could not save the bookmarks: {error}"
+            )))],
+            (_, Ok(())) => {
+                self.dialog = None;
+                self.changed()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Instant};
+
+    use fragbook_core::demo::{Demo, DemoEvent, DemoEventType};
+
+    use super::{Details, DetailsDialog, Msg};
+    use crate::{
+        play::PlayOption,
+        rcon_monitor::RconStatus,
+        request::{Reply, Request},
+        screens::{Command, UiEffect, dialogs, tests::context},
+        selection::tests::demo,
+        settings::SettingsChange,
+    };
+
+    const PATH: &str = "/demos/match.dem";
+
+    fn generation(commands: &[Command]) -> u64 {
+        match commands.first() {
+            Some(Command::Request(Request::Demo { generation, .. })) => *generation,
+            _ => panic!("not a load: {commands:?}"),
+        }
+    }
+
+    fn match_demo(events: Vec<DemoEvent>) -> Arc<Demo> {
+        let mut demo = Arc::unwrap_or_clone(demo("match", 1, &["pub"]));
+        demo.events = events;
+        demo.num_ticks = 1000;
+        Arc::new(demo)
+    }
+
+    fn loaded(events: Vec<DemoEvent>) -> Details {
+        let (mut details, commands) = Details::new(PATH.into());
+        details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Ok(match_demo(events)),
+            },
+            Instant::now(),
+        );
+        details
+    }
+
+    fn bookmark(tick: u64, value: &str) -> DemoEvent {
+        DemoEvent {
+            name: DemoEventType::Bookmark,
+            value: value.into(),
+            tick,
+        }
+    }
+
+    #[test]
+    fn test_loads_both_halves() {
+        let (details, commands) = Details::new(PATH.into());
+
+        assert_eq!(
+            commands,
+            [
+                Command::Request(Request::Demo {
+                    generation: 1,
+                    path: PATH.into()
+                }),
+                Command::Request(Request::Details {
+                    generation: 1,
+                    path: PATH.into()
+                }),
+            ]
+        );
+        assert!(details.demo().is_none());
+        assert!(details.summary().is_none());
+    }
+
+    #[test]
+    fn test_a_tag_saves_and_reloads() {
+        let mut details = loaded(Vec::new());
+
+        let commands = details.update(Msg::ToggleTag("scrim".into()), &context(), Instant::now());
+        assert_eq!(
+            commands,
+            [Command::Request(Request::SetTags {
+                path: PATH.into(),
+                tags: vec!["pub".into(), "scrim".into()],
+            })]
+        );
+        assert!(details.is_saving_tags());
+        // One change at a time
+        assert_eq!(
+            details.update(Msg::ToggleTag("pub".into()), &context(), Instant::now()),
+            []
+        );
+
+        let commands = details.reply(
+            Reply::TagsSet {
+                path: PATH.into(),
+                result: Ok(()),
+            },
+            Instant::now(),
+        );
+        assert!(matches!(
+            &commands[..],
+            [
+                Command::Request(Request::Demo { .. }),
+                Command::DemosChanged
+            ]
+        ));
+    }
+
+    #[test]
+    fn test_play_makes_the_option_preferred() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+
+        // RCON isn't connected: preferred, but not run
+        let commands = details.update(Msg::Play(PlayOption::Rcon), &context(), now);
+        assert_eq!(commands, []);
+
+        let commands = details.update(Msg::Play(PlayOption::CopyCommand), &context(), now);
+        assert_eq!(
+            commands,
+            [
+                Command::Request(Request::Settings(SettingsChange::PreferredPlayOption(
+                    PlayOption::CopyCommand
+                ))),
+                Command::Ui(UiEffect::Copy("playdemo \"/demos/match.dem\"".into())),
+            ]
+        );
+        assert!(details.next_deadline().is_some());
+
+        let mut connected = context();
+        connected.rcon = RconStatus::Connected;
+        let mut details = loaded(Vec::new());
+        assert_eq!(
+            details.update(Msg::Play(PlayOption::Rcon), &connected, now),
+            [Command::Request(Request::Rcon {
+                command: "playdemo \"/demos/match.dem\"".into()
+            })]
+        );
+    }
+
+    #[test]
+    fn test_bookmarks() {
+        let mut details = loaded(vec![bookmark(500, "late")]);
+        let now = Instant::now();
+
+        details.update(Msg::AddBookmark, &context(), now);
+        let Some(DetailsDialog::Bookmark(dialog)) = details.dialog() else {
+            panic!("no bookmark dialog")
+        };
+        assert_eq!((dialog.tick(), dialog.text()), ("0", "General"));
+
+        details.update(Msg::BookmarkTick("2000".into()), &context(), now);
+        let Some(DetailsDialog::Bookmark(dialog)) = details.dialog() else {
+            panic!("no bookmark dialog")
+        };
+        assert!(dialog.tick_error(1000).is_some());
+        assert_eq!(
+            details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now),
+            []
+        );
+
+        details.update(Msg::BookmarkTick("100".into()), &context(), now);
+        let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
+        assert_eq!(
+            commands,
+            [Command::Request(Request::SetEvents {
+                path: PATH.into(),
+                events: vec![bookmark(100, "General"), bookmark(500, "late")],
+            })]
+        );
+
+        // Saving failed: the dialog stays, with the error
+        details.reply(
+            Reply::EventsSet {
+                path: PATH.into(),
+                result: Err("invalid JSON".into()),
+            },
+            now,
+        );
+        let Some(DetailsDialog::Bookmark(dialog)) = details.dialog() else {
+            panic!("no bookmark dialog")
+        };
+        assert_eq!(dialog.error(), Some("invalid JSON"));
+    }
+
+    #[test]
+    fn test_killstreaks_can_only_be_deleted() {
+        let killstreak = DemoEvent {
+            name: DemoEventType::Killstreak,
+            value: "5".into(),
+            tick: 10,
+        };
+        let mut details = loaded(vec![killstreak]);
+        let now = Instant::now();
+
+        details.update(Msg::EditBookmark(0), &context(), now);
+        assert!(details.dialog().is_none());
+
+        details.update(Msg::DeleteBookmark(0), &context(), now);
+        let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
+        assert_eq!(
+            commands,
+            [Command::Request(Request::SetEvents {
+                path: PATH.into(),
+                events: Vec::new(),
+            })]
+        );
+        let commands = details.reply(
+            Reply::EventsSet {
+                path: PATH.into(),
+                result: Ok(()),
+            },
+            now,
+        );
+        assert!(details.dialog().is_none());
+        assert!(matches!(commands[..], [_, Command::DemosChanged]));
+    }
+
+    #[test]
+    fn test_a_rename_keeps_the_page() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+
+        details.update(Msg::Rename, &context(), now);
+        details.update(
+            Msg::Dialog(dialogs::Msg::Text("final".into())),
+            &context(),
+            now,
+        );
+        details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
+        let commands = details.reply(
+            Reply::Renamed {
+                path: PATH.into(),
+                new_path: "/demos/final.dem".into(),
+                result: Ok(()),
+            },
+            now,
+        );
+
+        assert_eq!(details.path(), "/demos/final.dem");
+        assert!(details.dialog().is_none());
+        assert!(matches!(
+            &commands[..],
+            [Command::Request(Request::Demo { path, .. }), Command::DemosChanged]
+                if path == "/demos/final.dem"
+        ));
+    }
+
+    #[test]
+    fn test_a_delete_closes_the_page() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+
+        details.update(Msg::Delete, &context(), now);
+        details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
+        let commands = details.reply(
+            Reply::Deleted {
+                path: PATH.into(),
+                result: Ok(()),
+            },
+            now,
+        );
+
+        assert_eq!(commands, [Command::Close, Command::DemosChanged]);
+    }
+}

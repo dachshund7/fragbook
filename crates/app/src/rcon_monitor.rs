@@ -81,61 +81,89 @@ pub(crate) struct Receivers {
 }
 
 /// Starts the monitor on `handle`, pinging `tf2` with the password in `settings`, and calling
-/// `set_paused` whenever background analysis should pause or resume. It pauses at once.
+/// `set_paused` whenever background analysis should pause or resume. It pauses at once, but
+/// pings only once [`Settings::first_launch`] is cleared: with TF2 running on the password of
+/// DemoMan, whose settings the first launch offers to import, each ping would be a failed login.
 ///
 /// It runs until the sender of `settings` is dropped.
 pub(crate) fn start(
     handle: &Handle,
     tf2: impl Tf2,
-    settings: watch::Receiver<Settings>,
+    mut settings: watch::Receiver<Settings>,
     set_paused: impl Fn(bool) + Send + Sync + 'static,
 ) -> Receivers {
-    let (password_sender, password) = watch::channel(settings.borrow().rcon_password.clone());
     let (status_sender, status) = watch::channel(RconStatus::Unknown);
 
     let first_pause = Some(AnalysisPause::WaitingForFirstPing);
     set_paused(true);
     let (pause_sender, pause) = watch::channel(first_pause);
 
-    let monitor = Monitor {
-        tf2,
-        set_paused: Box::new(set_paused),
-        password,
-        status: status_sender,
-        pause: pause_sender,
-        wanted_pause: first_pause,
-        failures_in_a_row: FAILURES_UNTIL_CLOSED,
-    };
-    handle.spawn(debounce_password(settings, password_sender));
-    handle.spawn(monitor.run());
+    handle.spawn(async move {
+        if settings
+            .wait_for(|settings| !settings.first_launch)
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        // The password as the first launch left it, without waiting for it to settle
+        let (password_sender, password) =
+            watch::channel(settings.borrow_and_update().rcon_password.clone());
+        let monitor = Monitor {
+            tf2,
+            set_paused: Box::new(set_paused),
+            password,
+            status: status_sender,
+            pause: pause_sender,
+            wanted_pause: first_pause,
+            failures_in_a_row: FAILURES_UNTIL_CLOSED,
+        };
+
+        tokio::spawn(debounce_password(settings, password_sender));
+        monitor.run().await;
+    });
 
     Receivers { status, pause }
 }
 
 /// Publishes the password of `settings` on `password` once it has stayed the same for
-/// [`PASSWORD_DELAY`]
+/// [`PASSWORD_DELAY`]. Changes to other settings don't count.
 async fn debounce_password(
     mut settings: watch::Receiver<Settings>,
     password: watch::Sender<String>,
 ) {
     loop {
-        if settings.changed().await.is_err() {
+        let current = password.borrow().clone();
+        if settings
+            .wait_for(|settings| settings.rcon_password != current)
+            .await
+            .is_err()
+        {
             return;
         }
+
         loop {
-            match tokio::time::timeout(PASSWORD_DELAY, settings.changed()).await {
-                Ok(Ok(())) => {}
+            let new_password = settings.borrow_and_update().rcon_password.clone();
+            let changed_again = tokio::time::timeout(
+                PASSWORD_DELAY,
+                settings.wait_for(|settings| settings.rcon_password != new_password),
+            )
+            .await;
+
+            match changed_again {
+                Ok(Ok(_changed)) => {}
                 Ok(Err(_closed)) => return,
-                Err(_elapsed) => break,
+                Err(_elapsed) => {
+                    password.send_if_modified(|password| {
+                        let changed = *password != new_password;
+                        *password = new_password;
+                        changed
+                    });
+                    break;
+                }
             }
         }
-
-        let new_password = settings.borrow_and_update().rcon_password.clone();
-        password.send_if_modified(|password| {
-            let changed = *password != new_password;
-            *password = new_password;
-            changed
-        });
     }
 }
 
@@ -317,6 +345,15 @@ mod tests {
     /// Runs `test` on a runtime whose clock moves only when everything waits, with the monitor
     /// started on it against a TF2 scripted by `script`
     fn run(script: impl FnOnce(&FakeTf2), test: impl AsyncFnOnce(Fixture)) {
+        run_with(false, script, test);
+    }
+
+    /// [`run`], on a first launch if `first_launch`
+    fn run_with(
+        first_launch: bool,
+        script: impl FnOnce(&FakeTf2),
+        test: impl AsyncFnOnce(Fixture),
+    ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
@@ -329,6 +366,7 @@ mod tests {
             *tf2.start.lock().unwrap() = Some(Instant::now());
             let settings = Settings {
                 rcon_password: "old".into(),
+                first_launch,
                 ..Settings::new()
             };
             let (settings_sender, settings_receiver) = watch::channel(settings);
@@ -484,6 +522,8 @@ mod tests {
             },
             async |fixture| {
                 let start = Instant::now();
+                // While the first ping waits
+                at_ms(start, 100).await;
                 fixture.set_password("new");
                 at_ms(start, 2000).await;
                 // The ping with the old password still waits for its answer
@@ -500,6 +540,51 @@ mod tests {
                     RconStatus::Failed("Connection refused".into())
                 );
                 assert_eq!(fixture.pause(), None);
+            },
+        );
+    }
+
+    #[test]
+    fn test_no_ping_until_the_first_launch_is_answered() {
+        run_with(
+            true,
+            |tf2| tf2.answer(0, OK),
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 20_000).await;
+                assert_eq!(fixture.tf2.pings(), []);
+                assert_eq!(fixture.pause(), Some(AnalysisPause::WaitingForFirstPing));
+
+                // The imported password is tried at once
+                fixture.settings.send_modify(|settings| {
+                    settings.first_launch = false;
+                    settings.rcon_password = "imported".into();
+                });
+                at_ms(start, 20_100).await;
+                assert_eq!(fixture.tf2.pings(), [(20_000, "imported".into())]);
+                assert_eq!(fixture.status(), RconStatus::Connected);
+            },
+        );
+    }
+
+    #[test]
+    fn test_other_settings_dont_delay_a_new_password() {
+        run(
+            |_tf2| {},
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 1000).await;
+                fixture.set_password("new");
+                at_ms(start, 1500).await;
+                fixture
+                    .settings
+                    .send_modify(|settings| settings.skip_trash = true);
+                at_ms(start, 2100).await;
+
+                assert_eq!(
+                    fixture.tf2.pings(),
+                    [(0, "old".into()), (2000, "new".into())]
+                );
             },
         );
     }

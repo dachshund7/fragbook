@@ -15,19 +15,36 @@
 //! }
 //! ```
 //!
-//! The file is read field by field: one that is missing or has the wrong type falls back to its
-//! default without the others, and keys this version doesn't know are kept and written back.
-//! Several instances can share the file, so each change is applied to the file as it is on disk,
-//! not to this instance's copy. A file that isn't a JSON object is moved aside, never overwritten,
-//! since it holds the RCON password, which would otherwise mean new launch options for TF2.
+//! The file holds the RCON password, and a new one would mean new launch options for TF2, so it
+//! is never overwritten in a way that loses what it held:
+//!
+//! - It's read field by field: one that is missing or invalid falls back to its default without
+//!   the others, and keys this version doesn't know are written back as they were. Before a field
+//!   that was there but invalid is overwritten, the file is copied aside
+//!   (`settings.json.invalid-…`), and so is a newer version's file before this one writes it in
+//!   its own layout (`settings.json.v2-…`). A newer version's file isn't written at all until a
+//!   setting changes. `demoDirs` is also read in DemoMan's form, an object of labels by path.
+//! - A file that isn't a JSON object is moved aside (`settings.json.corrupt-…`), and the settings
+//!   start over. Copies never replace a file.
+//! - Several instances share the file (each `.dem` opened starts one), so each change is applied
+//!   to the file as it is on disk, under a lock (`settings.json.lock`) that covers reading,
+//!   moving aside and writing.
+//!
+//! A new file is marked as a first launch (`"firstLaunch": true`) until the UI has asked whether
+//! to import DemoMan's settings, so that a launch that ends before the answer asks again.
 
 use std::{
-    fs, io,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Write as _},
     path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use fragbook_core::{paths, write_atomically};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 
 use crate::play::PlayOption;
@@ -43,6 +60,17 @@ pub struct DemoDir {
     pub label: String,
 }
 
+impl DemoDir {
+    /// The folder at `path`, labelled with its own name, for one whose label is missing
+    fn labelled_by_name(path: String) -> Self {
+        let label = Path::new(&path)
+            .file_name()
+            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+
+        Self { path, label }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// In the order they were added
@@ -53,6 +81,10 @@ pub struct Settings {
     pub preferred_play_option: PlayOption,
     /// Analyse the demos of each folder listed in the background
     pub background_analysis: bool,
+    /// Set from the first launch until the user has been asked whether to import DemoMan's
+    /// settings. The RCON monitor doesn't ping meanwhile: with TF2 running on DemoMan's password,
+    /// each ping with the new random one would be a failed login.
+    pub first_launch: bool,
 }
 
 impl Settings {
@@ -65,6 +97,7 @@ impl Settings {
             skip_trash: false,
             preferred_play_option: PlayOption::Rcon,
             background_analysis: true,
+            first_launch: true,
         }
     }
 }
@@ -134,49 +167,80 @@ pub fn default_path() -> Result<PathBuf, paths::UnknownDir> {
 pub struct SettingsFile {
     path: PathBuf,
     settings: Settings,
-    /// Whether [`Self::load`] found no file, as on a first launch
-    created: bool,
+    /// Where [`Self::load`] moved a file that wasn't a JSON object
+    moved_aside: Option<PathBuf>,
+}
+
+/// The fields of a file that weren't usable
+#[derive(Debug, Default)]
+struct Problems {
+    missing: Vec<&'static str>,
+    /// There, but of the wrong type or value
+    invalid: Vec<&'static str>,
 }
 
 /// The result of reading the file
 enum Read {
-    /// It holds a JSON object. `complete` is false if a field was missing or invalid.
+    /// It holds a JSON object, of the layout `version`
     Object {
         settings: Settings,
         object: Map<String, Value>,
-        complete: bool,
+        version: u64,
+        problems: Problems,
+        bytes: Vec<u8>,
     },
     Missing,
-    /// It isn't a JSON object, and has been moved aside
-    Corrupt,
+    /// It wasn't a JSON object, and was moved to this path
+    MovedAside(PathBuf),
 }
 
 impl SettingsFile {
     /// Reads the settings from the file at `path`
     ///
     /// Settings that are missing, as on a first launch, or invalid are written at once with
-    /// their defaults, so that the random RCON password stays the same.
+    /// their defaults, so that the random RCON password stays the same, unless the file is a
+    /// newer version's.
     ///
     /// # Errors
     /// If the file can't be read, or a corrupt file can't be moved aside. Failing to write the
     /// defaults is only logged.
     pub fn load(path: PathBuf) -> io::Result<Self> {
-        let (settings, write, created) = match read(&path, &Settings::new())? {
+        let lock = lock(&path);
+        if lock.is_some() {
+            remove_temporary_files(&path);
+        }
+
+        let mut moved_aside = None;
+        let (settings, write) = match read(&path, &Settings::new())? {
             Read::Object {
-                settings, complete, ..
-            } => (settings, !complete, false),
-            Read::Missing => (Settings::new(), true, true),
-            Read::Corrupt => (Settings::new(), true, false),
+                settings,
+                version,
+                problems,
+                ..
+            } => {
+                let complete = problems.missing.is_empty() && problems.invalid.is_empty();
+                (settings, version <= VERSION && !complete)
+            }
+            Read::Missing => (Settings::new(), true),
+            Read::MovedAside(aside) => {
+                moved_aside = Some(aside);
+                let settings = Settings {
+                    first_launch: false,
+                    ..Settings::new()
+                };
+                (settings, true)
+            }
         };
         let mut file = Self {
             path,
             settings,
-            created,
+            moved_aside,
         };
 
-        if write && let Err(error) = file.update(|_settings| {}) {
+        if write && let Err(error) = file.update_locked(|_settings| {}) {
             log::error!("Could not write {}: {error}", file.path.display());
         }
+        drop(lock);
 
         Ok(file)
     }
@@ -191,11 +255,11 @@ impl SettingsFile {
         &self.settings
     }
 
-    /// Whether there was no settings file before: the first launch, which offers to import
-    /// DemoMan's settings, or else adds TF2's demo folder ([`tf2_demo_dir`])
+    /// Where [`Self::load`] moved the file, if it wasn't a JSON object, so that the UI can say
+    /// where the old settings are
     #[must_use]
-    pub const fn was_created(&self) -> bool {
-        self.created
+    pub fn moved_aside(&self) -> Option<&Path> {
+        self.moved_aside.as_deref()
     }
 
     /// Applies `change` to the settings in the file as they are now, which another instance may
@@ -205,11 +269,31 @@ impl SettingsFile {
     /// If the file can't be read or written, or a corrupt one moved aside. The settings stay as
     /// they were then.
     pub fn update(&mut self, change: impl FnOnce(&mut Settings)) -> io::Result<()> {
+        let lock = lock(&self.path);
+        let result = self.update_locked(change);
+        drop(lock);
+
+        result
+    }
+
+    /// [`Self::update`], with the lock held, or none to be had
+    fn update_locked(&mut self, change: impl FnOnce(&mut Settings)) -> io::Result<()> {
         let (mut settings, mut object) = match read(&self.path, &self.settings)? {
             Read::Object {
-                settings, object, ..
-            } => (settings, object),
-            Read::Missing | Read::Corrupt => (self.settings.clone(), Map::new()),
+                settings,
+                object,
+                version,
+                problems,
+                bytes,
+            } => {
+                if version > VERSION {
+                    keep_copy(&self.path, &bytes, &format!("v{version}"))?;
+                } else if !problems.invalid.is_empty() {
+                    keep_copy(&self.path, &bytes, "invalid")?;
+                }
+                (settings, object)
+            }
+            Read::Missing | Read::MovedAside(_) => (self.settings.clone(), Map::new()),
         };
         change(&mut settings);
 
@@ -227,6 +311,94 @@ impl SettingsFile {
     }
 }
 
+/// The path next to `path` with `.suffix` after its name
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".");
+    name.push(suffix);
+
+    path.with_file_name(name)
+}
+
+/// Locks the settings file at `path` against other instances, until the lock is dropped. Without
+/// a lock, as on a file system that has none, the settings are used anyway.
+fn lock(path: &Path) -> Option<File> {
+    let lock_path = sibling(path, "lock");
+    let lock = || -> io::Result<File> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.lock()?;
+
+        Ok(file)
+    };
+
+    lock()
+        .inspect_err(|error| log::warn!("Could not lock {}: {error}", lock_path.display()))
+        .ok()
+}
+
+/// Removes what interrupted writes of the settings file at `path` left behind, which may hold
+/// the password. Only with the lock held: then no other instance is writing.
+fn remove_temporary_files(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name.starts_with(&prefix)
+            && file_name.ends_with(".tmp")
+            && let Err(error) = fs::remove_file(entry.path())
+        {
+            log::warn!("Could not remove {file_name}: {error}");
+        }
+    }
+}
+
+/// Writes `bytes`, the settings file at `path` as it was, to a new file next to it named after
+/// `kind` and the time, and returns its path. It never replaces a file.
+fn keep_copy(path: &Path, bytes: &[u8], kind: &str) -> io::Result<PathBuf> {
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    loop {
+        let copy = sibling(
+            path,
+            &format!(
+                "{kind}-{time}-{}-{}",
+                process::id(),
+                COPIES.fetch_add(1, Ordering::Relaxed)
+            ),
+        );
+
+        match OpenOptions::new().write(true).create_new(true).open(&copy) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                log::warn!("Kept a copy of {} as {}", path.display(), copy.display());
+
+                return Ok(copy);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Reads the file at `path`, with `fallback`'s values for fields that are missing or invalid
 fn read(path: &Path, fallback: &Settings) -> io::Result<Read> {
     let bytes = match fs::read(path) {
@@ -236,62 +408,79 @@ fn read(path: &Path, fallback: &Settings) -> io::Result<Read> {
     };
 
     let Ok(Value::Object(object)) = serde_json::from_slice(&bytes) else {
-        let aside = corrupt_path(path);
-        log::error!(
-            "{} isn't a JSON object; moving it to {}",
-            path.display(),
-            aside.display()
-        );
-        fs::rename(path, &aside)?;
+        log::error!("{} isn't a JSON object", path.display());
+        let aside = keep_copy(path, &bytes, "corrupt")?;
+        fs::remove_file(path)?;
 
-        return Ok(Read::Corrupt);
+        return Ok(Read::MovedAside(aside));
     };
 
-    let (settings, complete) = parse(&object, fallback);
-    if !complete {
+    let version = object.get("version").and_then(Value::as_u64).unwrap_or(1);
+    let (settings, problems) = parse(&object, &bytes, fallback);
+    if !problems.missing.is_empty() || !problems.invalid.is_empty() {
         log::warn!(
-            "Some settings in {} are missing or invalid, and use their defaults",
-            path.display()
+            "Settings in {} use their defaults: missing {:?}, invalid {:?}",
+            path.display(),
+            problems.missing,
+            problems.invalid
         );
     }
 
     Ok(Read::Object {
         settings,
         object,
-        complete,
+        version,
+        problems,
+        bytes,
     })
 }
 
-/// Where a corrupt settings file is moved to: next to it, named after the time
-fn corrupt_path(path: &Path) -> PathBuf {
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(format!(".corrupt-{time}"));
+/// The settings in `object`, parsed from `bytes`, with `fallback`'s values for the fields that
+/// are missing or invalid
+fn parse(object: &Map<String, Value>, bytes: &[u8], fallback: &Settings) -> (Settings, Problems) {
+    let mut problems = Problems::default();
 
-    path.with_file_name(name)
-}
+    let rcon_password =
+        field(object, "rconPassword", Value::is_string, &mut problems).and_then(Value::as_str);
+    let skip_trash =
+        field(object, "skipTrash", Value::is_boolean, &mut problems).and_then(Value::as_bool);
+    let preferred_play_option = field(
+        object,
+        "preferredPlayOption",
+        |value| value.as_str().and_then(PlayOption::from_key).is_some(),
+        &mut problems,
+    )
+    .and_then(Value::as_str)
+    .and_then(PlayOption::from_key);
+    let background_analysis = field(
+        object,
+        "backgroundAnalysis",
+        Value::is_boolean,
+        &mut problems,
+    )
+    .and_then(Value::as_bool);
 
-/// The settings in `object`, with `fallback`'s values for fields that are missing or invalid, and
-/// whether none were
-fn parse(object: &Map<String, Value>, fallback: &Settings) -> (Settings, bool) {
-    let field = |key: &str| object.get(key);
-
-    let demo_dirs = field("demoDirs").and_then(parse_demo_dirs);
-    let rcon_password = field("rconPassword").and_then(Value::as_str);
-    let skip_trash = field("skipTrash").and_then(Value::as_bool);
-    let preferred_play_option = field("preferredPlayOption")
-        .and_then(Value::as_str)
-        .and_then(PlayOption::from_key);
-    let background_analysis = field("backgroundAnalysis").and_then(Value::as_bool);
-
-    let complete = demo_dirs.is_some()
-        && rcon_password.is_some()
-        && skip_trash.is_some()
-        && preferred_play_option.is_some()
-        && background_analysis.is_some();
+    // From the text rather than `object`, whose keys are sorted: DemoMan's form is an object
+    let demo_dirs = if object.contains_key("demoDirs") {
+        let dirs = serde_json::from_slice::<TopLevel>(bytes)
+            .ok()
+            .and_then(|TopLevel(dirs)| dirs);
+        match dirs {
+            Some(DemoDirs::Folders(dirs, all_valid)) => {
+                if !all_valid {
+                    problems.invalid.push("demoDirs");
+                }
+                Some(dirs)
+            }
+            Some(DemoDirs::NotFolders) | None => {
+                problems.invalid.push("demoDirs");
+                None
+            }
+        }
+    } else {
+        problems.missing.push("demoDirs");
+        None
+    };
 
     let settings = Settings {
         demo_dirs: demo_dirs.unwrap_or_else(|| fallback.demo_dirs.clone()),
@@ -299,52 +488,179 @@ fn parse(object: &Map<String, Value>, fallback: &Settings) -> (Settings, bool) {
         skip_trash: skip_trash.unwrap_or(fallback.skip_trash),
         preferred_play_option: preferred_play_option.unwrap_or(fallback.preferred_play_option),
         background_analysis: background_analysis.unwrap_or(fallback.background_analysis),
+        // Not a problem when missing: only a new file has it
+        first_launch: object
+            .get("firstLaunch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
 
-    (settings, complete)
+    (settings, problems)
 }
 
-/// The folders in `value`, if it's an array, leaving out entries that aren't `{ path, label }`
-/// objects
-fn parse_demo_dirs(value: &Value) -> Option<Vec<DemoDir>> {
-    let entries = value.as_array()?;
+/// The field `key` of `object`, if it's there and `valid`, else none, noting the problem
+fn field<'a>(
+    object: &'a Map<String, Value>,
+    key: &'static str,
+    valid: fn(&Value) -> bool,
+    problems: &mut Problems,
+) -> Option<&'a Value> {
+    match object.get(key) {
+        Some(value) if valid(value) => Some(value),
+        Some(_value) => {
+            problems.invalid.push(key);
+            None
+        }
+        None => {
+            problems.missing.push(key);
+            None
+        }
+    }
+}
 
-    let demo_dirs = entries
-        .iter()
-        .filter_map(|entry| {
-            let dir = entry
-                .get("path")
-                .and_then(Value::as_str)
-                .zip(entry.get("label").and_then(Value::as_str))
-                .map(|(path, label)| DemoDir {
-                    path: path.to_owned(),
-                    label: label.to_owned(),
-                });
-            if dir.is_none() {
-                log::warn!("Leaving out the invalid demo folder {entry}");
+/// The `demoDirs` of a settings file, if it has them
+struct TopLevel(Option<DemoDirs>);
+
+impl<'de> Deserialize<'de> for TopLevel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TopLevelVisitor;
+
+        impl<'de> Visitor<'de> for TopLevelVisitor {
+            type Value = TopLevel;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object")
             }
-            dir
-        })
-        .collect();
 
-    Some(demo_dirs)
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut demo_dirs = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "demoDirs" {
+                        demo_dirs = Some(map.next_value::<DemoDirs>()?);
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+
+                Ok(TopLevel(demo_dirs))
+            }
+        }
+
+        deserializer.deserialize_map(TopLevelVisitor)
+    }
+}
+
+/// Demo folders as JSON, in the order it lists them: an array of `{ path, label }` objects, or
+/// DemoMan's object of labels by path. A folder without a label is labelled with its name, and
+/// entries without a path are left out.
+enum DemoDirs {
+    /// The folders, and whether every entry was valid
+    Folders(Vec<DemoDir>, bool),
+    /// Neither an array nor an object
+    NotFolders,
+}
+
+/// The demo folders in `json`, in DemoMan's form or the settings file's, and whether every entry
+/// was valid
+pub(crate) fn demo_dirs_from_json(json: &str) -> Option<(Vec<DemoDir>, bool)> {
+    match serde_json::from_str(json).ok()? {
+        DemoDirs::Folders(dirs, all_valid) => Some((dirs, all_valid)),
+        DemoDirs::NotFolders => None,
+    }
+}
+
+impl<'de> Deserialize<'de> for DemoDirs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DirsVisitor;
+
+        /// The folder at `path` with `label`, if it's a string. Whether it was valid comes second.
+        fn with_label(path: String, label: Option<&Value>) -> (DemoDir, bool) {
+            match label {
+                Some(Value::String(label)) => (
+                    DemoDir {
+                        path,
+                        label: label.clone(),
+                    },
+                    true,
+                ),
+                None => (DemoDir::labelled_by_name(path), true),
+                Some(_label) => (DemoDir::labelled_by_name(path), false),
+            }
+        }
+
+        impl<'de> Visitor<'de> for DirsVisitor {
+            type Value = DemoDirs;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("demo folders")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let (mut dirs, mut all_valid) = (Vec::new(), true);
+                while let Some(entry) = seq.next_element::<Value>()? {
+                    match entry.get("path").and_then(Value::as_str) {
+                        Some(path) => {
+                            let (dir, valid) = with_label(path.to_owned(), entry.get("label"));
+                            dirs.push(dir);
+                            all_valid &= valid;
+                        }
+                        None => all_valid = false,
+                    }
+                }
+
+                Ok(DemoDirs::Folders(dirs, all_valid))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut dirs, mut all_valid) = (Vec::new(), true);
+                while let Some((path, label)) = map.next_entry::<String, Value>()? {
+                    let (dir, valid) = with_label(path, Some(&label));
+                    dirs.push(dir);
+                    all_valid &= valid;
+                }
+
+                Ok(DemoDirs::Folders(dirs, all_valid))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+                Ok(DemoDirs::NotFolders)
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+                Ok(DemoDirs::NotFolders)
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+                Ok(DemoDirs::NotFolders)
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+                Ok(DemoDirs::NotFolders)
+            }
+
+            fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+                Ok(DemoDirs::NotFolders)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(DemoDirs::NotFolders)
+            }
+        }
+
+        deserializer.deserialize_any(DirsVisitor)
+    }
 }
 
 /// Puts `settings` into `object`, keeping its other keys
 fn write_fields(object: &mut Map<String, Value>, settings: &Settings) {
-    // A newer version's file keeps its version, so that it doesn't read this as older
-    let version = object
-        .get("version")
-        .and_then(Value::as_u64)
-        .unwrap_or_default()
-        .max(VERSION);
     let demo_dirs: Vec<Value> = settings
         .demo_dirs
         .iter()
         .map(|dir| json!({ "path": dir.path, "label": dir.label }))
         .collect();
 
-    object.insert("version".into(), version.into());
+    // In this version's layout: a newer version's file was copied aside first
+    object.insert("version".into(), VERSION.into());
     object.insert("demoDirs".into(), demo_dirs.into());
     object.insert(
         "rconPassword".into(),
@@ -359,24 +675,47 @@ fn write_fields(object: &mut Map<String, Value>, settings: &Settings) {
         "backgroundAnalysis".into(),
         settings.background_analysis.into(),
     );
+    if settings.first_launch {
+        object.insert("firstLaunch".into(), true.into());
+    } else {
+        object.remove("firstLaunch");
+    }
 }
 
 #[cfg(test)]
 #[expect(clippy::indexing_slicing, reason = "a missing key fails the test")]
 mod tests {
-    use std::fs;
+    use std::{fs, path::Path, sync::Barrier, thread};
 
     use serde_json::{Value, json};
 
     use super::{DemoDir, Settings, SettingsFile, random_password};
     use crate::play::PlayOption;
 
-    fn write_json(path: &std::path::Path, value: &Value) {
+    fn write_json(path: &Path, value: &Value) {
         fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
     }
 
-    fn read_json(path: &std::path::Path) -> Value {
+    fn read_json(path: &Path) -> Value {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The names of the files next to the settings that start with `prefix`
+    fn files_starting_with(dir: &Path, prefix: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn demo_dir(path: &str, label: &str) -> DemoDir {
+        DemoDir {
+            path: path.into(),
+            label: label.into(),
+        }
     }
 
     #[test]
@@ -395,16 +734,27 @@ mod tests {
 
         let file = SettingsFile::load(path.clone()).unwrap();
 
-        assert!(file.was_created());
         let settings = file.settings();
+        assert!(settings.first_launch);
         assert_eq!(settings.demo_dirs, []);
         assert!(!settings.skip_trash);
         assert!(settings.background_analysis);
         assert_eq!(settings.preferred_play_option, PlayOption::Rcon);
-        // The random password is kept
-        let again = SettingsFile::load(path).unwrap();
+        // The random password is kept, and it's still a first launch until it's answered
+        let mut again = SettingsFile::load(path.clone()).unwrap();
         assert_eq!(again.settings().rcon_password, settings.rcon_password);
-        assert!(!again.was_created());
+        assert!(again.settings().first_launch);
+
+        again
+            .update(|settings| settings.first_launch = false)
+            .unwrap();
+        assert!(
+            !SettingsFile::load(path.clone())
+                .unwrap()
+                .settings()
+                .first_launch
+        );
+        assert_eq!(read_json(&path).get("firstLaunch"), None);
     }
 
     #[test]
@@ -432,20 +782,12 @@ mod tests {
         assert_eq!(
             *file.settings(),
             Settings {
-                demo_dirs: vec![
-                    DemoDir {
-                        path: "/b".into(),
-                        label: "B".into()
-                    },
-                    DemoDir {
-                        path: "/a".into(),
-                        label: "A".into()
-                    },
-                ],
+                demo_dirs: vec![demo_dir("/b", "B"), demo_dir("/a", "A")],
                 rcon_password: "secret".into(),
                 skip_trash: true,
                 preferred_play_option: PlayOption::CopyCommand,
                 background_analysis: false,
+                first_launch: false,
             }
         );
         // A complete file isn't rewritten
@@ -453,33 +795,64 @@ mod tests {
     }
 
     #[test]
-    fn test_an_invalid_field_falls_back_alone() {
+    fn test_demo_dirs_in_demomans_form_and_without_labels() {
+        let dir_path = tempfile::tempdir().unwrap();
+        let path = dir_path.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"demoDirs": {"/z/b": "B", "/a": "A"}, "rconPassword": "secret"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            SettingsFile::load(path.clone())
+                .unwrap()
+                .settings()
+                .demo_dirs,
+            [demo_dir("/z/b", "B"), demo_dir("/a", "A")]
+        );
+
+        fs::write(
+            &path,
+            r#"{"demoDirs": [{"path": "/x/demos"}, {"label": "no path"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            SettingsFile::load(path).unwrap().settings().demo_dirs,
+            [demo_dir("/x/demos", "demos")]
+        );
+    }
+
+    #[test]
+    fn test_an_invalid_field_falls_back_alone_and_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        write_json(
-            &path,
-            &json!({
-                "rconPassword": "secret",
-                "skipTrash": "yes",
-                "preferredPlayOption": "telepathy",
-                "demoDirs": [{ "path": "/a", "label": "A" }, { "path": 5 }, "x"],
-                "unknownKey": [1, 2],
-            }),
-        );
+        let original = json!({
+            "rconPassword": 12345,
+            "skipTrash": true,
+            "preferredPlayOption": "telepathy",
+            "demoDirs": [{ "path": "/a", "label": "A" }],
+            "unknownKey": [1, 2],
+        });
+        write_json(&path, &original);
 
         let file = SettingsFile::load(path.clone()).unwrap();
 
         let settings = file.settings();
-        assert_eq!(settings.rcon_password, "secret");
-        assert!(!settings.skip_trash);
+        assert_ne!(settings.rcon_password, "12345");
+        assert!(settings.skip_trash);
         assert_eq!(settings.preferred_play_option, PlayOption::Rcon);
-        assert_eq!(settings.demo_dirs.len(), 1);
+        assert_eq!(settings.demo_dirs, [demo_dir("/a", "A")]);
         // Written back with the defaults, keeping the unknown key
         let json = read_json(&path);
-        assert_eq!(json["skipTrash"], false);
+        assert_eq!(json["rconPassword"], settings.rcon_password.as_str());
         assert_eq!(json["backgroundAnalysis"], true);
         assert_eq!(json["unknownKey"], json!([1, 2]));
-        assert_eq!(json["version"], 1);
+        // After keeping a copy of the file as it was
+        let copies = files_starting_with(dir.path(), "settings.json.invalid-");
+        let [copy] = copies.as_slice() else {
+            panic!("expected one copy, found {copies:?}");
+        };
+        assert_eq!(read_json(&dir.path().join(copy)), original);
     }
 
     #[test]
@@ -491,18 +864,47 @@ mod tests {
         let file = SettingsFile::load(path.clone()).unwrap();
 
         assert_ne!(file.settings().rcon_password, "secret");
-        let aside: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| name.starts_with("settings.json.corrupt-"))
-            .collect();
+        assert!(!file.settings().first_launch);
+        let aside = files_starting_with(dir.path(), "settings.json.corrupt-");
         let [aside] = aside.as_slice() else {
             panic!("expected one file moved aside, found {aside:?}");
         };
+        assert_eq!(file.moved_aside(), Some(dir.path().join(aside).as_path()));
         assert_eq!(
             fs::read_to_string(dir.path().join(aside)).unwrap(),
             r#"{"rconPassword": "secret""#
         );
+
+        // A second corrupt file doesn't replace the first copy
+        fs::write(&path, "[]").unwrap();
+        SettingsFile::load(path).unwrap();
+        assert_eq!(
+            files_starting_with(dir.path(), "settings.json.corrupt-").len(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_a_newer_versions_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let newer = json!({ "version": 2, "rconPassword": "secret", "demoDirs": "reshaped" });
+        write_json(&path, &newer);
+
+        let mut file = SettingsFile::load(path.clone()).unwrap();
+
+        // Not written at load
+        assert_eq!(read_json(&path), newer);
+        assert_eq!(file.settings().rcon_password, "secret");
+
+        // Copied aside before it's written in this version's layout
+        file.update(|settings| settings.skip_trash = true).unwrap();
+        assert_eq!(read_json(&path)["version"], 1);
+        let copies = files_starting_with(dir.path(), "settings.json.v2-");
+        let [copy] = copies.as_slice() else {
+            panic!("expected one copy, found {copies:?}");
+        };
+        assert_eq!(read_json(&dir.path().join(copy)), newer);
     }
 
     #[test]
@@ -529,13 +931,66 @@ mod tests {
         let path = dir.path().join("settings.json");
         let mut file = SettingsFile::load(path.clone()).unwrap();
         let password = file.settings().rcon_password.clone();
-        write_json(&path, &json!({ "rconPassword": 5, "version": 7 }));
+        write_json(&path, &json!({ "rconPassword": 5 }));
 
         file.update(|settings| settings.skip_trash = true).unwrap();
 
-        let json = read_json(&path);
-        assert_eq!(json["rconPassword"], password.as_str());
-        // A newer version's file isn't downgraded
-        assert_eq!(json["version"], 7);
+        assert_eq!(read_json(&path)["rconPassword"], password.as_str());
+        assert_eq!(
+            files_starting_with(dir.path(), "settings.json.invalid-").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_instances_starting_together() {
+        const INSTANCES: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let barrier = Barrier::new(INSTANCES);
+
+        let passwords: Vec<String> = thread::scope(|scope| {
+            let threads: Vec<_> = (0..INSTANCES)
+                .map(|instance| {
+                    let (path, barrier) = (path.clone(), &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut file = SettingsFile::load(path).unwrap();
+                        file.update(|settings| {
+                            settings
+                                .demo_dirs
+                                .push(demo_dir(&format!("/{instance}"), "x"));
+                        })
+                        .unwrap();
+                        file.settings().rcon_password.clone()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        });
+
+        // One password for all, and no change lost
+        let settings = SettingsFile::load(path).unwrap().settings().clone();
+        assert!(
+            passwords
+                .iter()
+                .all(|password| *password == settings.rcon_password)
+        );
+        assert_eq!(settings.demo_dirs.len(), INSTANCES);
+    }
+
+    #[test]
+    fn test_leftover_temporary_files_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let leftover = dir.path().join("settings.json.123-0.tmp");
+        fs::write(&leftover, "password").unwrap();
+
+        SettingsFile::load(path).unwrap();
+
+        assert!(!leftover.exists());
     }
 }

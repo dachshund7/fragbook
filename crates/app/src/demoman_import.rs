@@ -4,20 +4,22 @@
 //!
 //! DemoMan kept its settings in its webview's localStorage. On Linux that's WebKitGTK's: an
 //! SQLite database with a row per key, whose value is the JSON that DemoMan stored, in UTF-16.
-//! The import only reads it.
+//!
+//! The import only reads it, and through a copy: the database is in WAL mode, and SQLite would
+//! create its `-shm` and `-wal` files beside it even to read it. The copy includes the `-wal`,
+//! which may hold the newest values.
 
 use std::{
-    fmt,
+    fs, io,
     path::{Path, PathBuf},
 };
 
 use rusqlite::{Connection, OpenFlags};
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 
 use crate::{
     play::PlayOption,
-    settings::{DemoDir, Settings},
+    settings::{DemoDir, Settings, demo_dirs_from_json},
 };
 
 /// The localStorage of an installed DemoMan release, if there is one
@@ -33,8 +35,12 @@ pub fn find() -> Option<PathBuf> {
 
 /// Why DemoMan's settings couldn't be read
 #[derive(Debug, thiserror::Error)]
-#[error("could not read DemoMan's settings: {0}")]
-pub struct ImportError(#[from] rusqlite::Error);
+pub enum ImportError {
+    #[error("could not copy DemoMan's settings: {0}")]
+    Copy(#[from] io::Error),
+    #[error("could not read DemoMan's settings: {0}")]
+    Database(#[from] rusqlite::Error),
+}
 
 /// The settings found in DemoMan's storage. Those it didn't have, or had in a form Fragbook
 /// doesn't understand, are `None`.
@@ -82,14 +88,25 @@ impl Imported {
     }
 }
 
-/// Reads DemoMan's settings from its localStorage at `path`. A value that isn't valid is left
-/// out and logged.
+/// Reads DemoMan's settings from its localStorage at `path`. A value or a row that isn't valid
+/// is left out and logged.
 ///
 /// # Errors
-/// If the database can't be opened or read
+/// If the database can't be copied, opened or read
 pub fn read(path: &Path) -> Result<Imported, ImportError> {
+    let copy_dir = tempfile::tempdir()?;
+    let copy = copy_dir.path().join("storage");
+    fs::copy(path, &copy)?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    match fs::copy(&wal, copy_dir.path().join("storage-wal")) {
+        Ok(_bytes) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
     let connection = Connection::open_with_flags(
-        path,
+        &copy,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let mut statement = connection.prepare("SELECT key, value FROM ItemTable")?;
@@ -99,7 +116,13 @@ pub fn read(path: &Path) -> Result<Imported, ImportError> {
 
     let mut imported = Imported::default();
     for row in rows {
-        let (key, value) = row?;
+        let (key, value) = match row {
+            Ok(row) => row,
+            Err(error) => {
+                log::warn!("Leaving out a row of DemoMan's settings: {error}");
+                continue;
+            }
+        };
         let Some((text, json)) = decode(&value) else {
             log::warn!("DemoMan's setting {key} isn't valid JSON in UTF-16");
             continue;
@@ -107,10 +130,12 @@ pub fn read(path: &Path) -> Result<Imported, ImportError> {
 
         let known = match key.as_str() {
             "demoDirs" => {
-                // Parsed from the text, in its order: `serde_json::Map` sorts its keys
-                imported.demo_dirs = serde_json::from_str::<OrderedDirs>(&text)
-                    .ok()
-                    .map(|OrderedDirs(dirs)| dirs);
+                // From the text, in its order: `serde_json::Map` sorts its keys
+                let dirs = json
+                    .is_object()
+                    .then(|| demo_dirs_from_json(&text))
+                    .flatten();
+                imported.demo_dirs = dirs.map(|(dirs, _all_valid)| dirs);
                 imported.demo_dirs.is_some()
             }
             "rconPassword" => {
@@ -152,35 +177,6 @@ fn decode(value: &[u8]) -> Option<(String, Value)> {
     let json = serde_json::from_str(&text).ok()?;
 
     Some((text, json))
-}
-
-/// DemoMan's demo folders, from an object of labels by path, in the order the object lists them,
-/// which is the order they were added in
-struct OrderedDirs(Vec<DemoDir>);
-
-impl<'de> Deserialize<'de> for OrderedDirs {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct DirsVisitor;
-
-        impl<'de> Visitor<'de> for DirsVisitor {
-            type Value = OrderedDirs;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an object of labels by path")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut dirs = Vec::new();
-                while let Some((path, label)) = map.next_entry::<String, String>()? {
-                    dirs.push(DemoDir { path, label });
-                }
-
-                Ok(OrderedDirs(dirs))
-            }
-        }
-
-        deserializer.deserialize_map(DirsVisitor)
-    }
 }
 
 #[cfg(test)]
@@ -251,7 +247,7 @@ mod tests {
     #[test]
     fn test_invalid_values_are_left_out() {
         let dir = storage(&[
-            ("demoDirs", r#"{"/a": 5}"#),
+            ("demoDirs", "[]"),
             ("rconPassword", r#""secret""#),
             ("skipTrash", "not json"),
             ("preferredPlayOption", r#""telepathy""#),
@@ -285,5 +281,55 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod wal_tests {
+    use rusqlite::Connection;
+
+    use super::read;
+
+    #[test]
+    fn test_reads_a_wal_database_without_touching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB NOT NULL ON CONFLICT FAIL);",
+            )
+            .unwrap();
+        let password: Vec<u8> =
+            r#""in the wal""#.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        writer
+            .execute(
+                "INSERT INTO ItemTable VALUES ('rconPassword', ?1)",
+                [&password],
+            )
+            .unwrap();
+        let files_before = files(dir.path());
+
+        // The row is only in the WAL while the writer is open
+        let imported = read(&path).unwrap();
+
+        assert_eq!(imported.rcon_password.as_deref(), Some("in the wal"));
+        assert_eq!(files(dir.path()), files_before);
+        drop(writer);
+
+        // Without a WAL, nothing appears beside it
+        let files_after_close = files(dir.path());
+        read(&path).unwrap();
+        assert_eq!(files(dir.path()), files_after_close);
+    }
+
+    fn files(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 }

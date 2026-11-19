@@ -15,13 +15,14 @@ use std::{
     future::Future,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, mpsc},
+    thread,
 };
 
 use fragbook_core::{Backend, Progress, rcon};
 use tokio::{
     runtime::{Handle, Runtime},
-    sync::watch,
+    sync::{oneshot, watch},
     task::JoinHandle,
 };
 
@@ -40,21 +41,24 @@ pub enum StartError {
     Settings { path: PathBuf, error: io::Error },
 }
 
-/// The settings file and the latest settings, which every change goes through
-struct SettingsStore {
-    file: Mutex<SettingsFile>,
-    sender: watch::Sender<Settings>,
-}
+/// A change to the settings, and where its result goes
+type Change = (
+    Box<dyn FnOnce(&mut Settings) + Send>,
+    oneshot::Sender<io::Result<Settings>>,
+);
 
 /// The backend, the settings and the RCON monitor, for the life of the app
 pub struct Services {
-    /// Whether the settings file didn't exist
-    first_launch: bool,
     /// Always `Some` until dropped
     runtime: Option<Runtime>,
     handle: Handle,
     backend: Arc<Backend>,
-    settings: Arc<SettingsStore>,
+    /// The queue of the thread that writes the settings, in the order changes are made. Always
+    /// `Some` until dropped.
+    settings_changes: Option<mpsc::Sender<Change>>,
+    settings_writer: Option<thread::JoinHandle<()>>,
+    settings: watch::Receiver<Settings>,
+    settings_moved_aside: Option<PathBuf>,
     progress: watch::Receiver<Progress>,
     rcon: rcon_monitor::Receivers,
 }
@@ -87,7 +91,7 @@ impl Services {
                 error,
             })?;
         let settings = settings_file.settings().clone();
-        let first_launch = settings_file.was_created();
+        let settings_moved_aside = settings_file.moved_aside().map(Path::to_owned);
 
         let (progress_sender, progress) = watch::channel(Progress::default());
         let backend = Arc::new(
@@ -96,23 +100,35 @@ impl Services {
             })
             .map_err(StartError::Threads)?,
         );
+
+        let (settings_sender, settings_receiver) = watch::channel(settings.clone());
+        // Paused before it's enabled, so that no parse starts in between
+        let paused_backend = Arc::clone(&backend);
+        let rcon = rcon_monitor::start(
+            runtime.handle(),
+            tf2,
+            settings_receiver.clone(),
+            move |paused| paused_backend.set_background_analysis_paused(paused),
+        );
         backend.set_background_analysis_enabled(settings.background_analysis);
 
-        let (settings_sender, settings_receiver) = watch::channel(settings);
-        let paused_backend = Arc::clone(&backend);
-        let rcon = rcon_monitor::start(runtime.handle(), tf2, settings_receiver, move |paused| {
-            paused_backend.set_background_analysis_paused(paused);
-        });
+        let (settings_changes, changes) = mpsc::channel();
+        let settings_writer = thread::Builder::new()
+            .name("settings".into())
+            .spawn({
+                let backend = Arc::clone(&backend);
+                move || write_settings(settings_file, &changes, &settings_sender, &backend)
+            })
+            .map_err(StartError::Threads)?;
 
         Ok(Self {
-            first_launch,
             handle: runtime.handle().clone(),
             runtime: Some(runtime),
             backend,
-            settings: Arc::new(SettingsStore {
-                file: Mutex::new(settings_file),
-                sender: settings_sender,
-            }),
+            settings_changes: Some(settings_changes),
+            settings_writer: Some(settings_writer),
+            settings: settings_receiver,
+            settings_moved_aside,
             progress,
             rcon,
         })
@@ -133,73 +149,122 @@ impl Services {
         self.handle.spawn(future)
     }
 
-    /// Whether this is the first launch, which found no settings file. Then the UI offers to
+    /// Whether this is a first launch whose question hasn't been answered: the UI offers to
     /// import DemoMan's settings, if `demoman_import::find` finds them, or else adds TF2's demo
-    /// folder (`settings::tf2_demo_dir`).
+    /// folder (`settings::tf2_demo_dir`), and then clears [`Settings::first_launch`]. Until then
+    /// the RCON monitor doesn't ping.
     #[must_use]
-    pub const fn is_first_launch(&self) -> bool {
-        self.first_launch
+    pub fn is_first_launch(&self) -> bool {
+        self.settings.borrow().first_launch
+    }
+
+    /// Where the settings file was moved, if it wasn't a JSON object and the settings started
+    /// over, so that the UI can tell the user where the old ones are
+    #[must_use]
+    pub fn settings_moved_aside(&self) -> Option<&Path> {
+        self.settings_moved_aside.as_deref()
     }
 
     /// The settings, as the last change left them
     #[must_use]
     pub fn settings(&self) -> watch::Receiver<Settings> {
-        self.settings.sender.subscribe()
+        unchanged(&self.settings)
     }
 
     /// Applies `change` to the settings, merged with the file on disk, writes them, and returns
     /// them. A change to background analysis takes effect at once, and a new RCON password once
     /// it has stayed the same for a second.
     ///
-    /// Changes apply in the order they're made.
+    /// Changes apply in the order this is called, whether or not the futures are awaited, and
+    /// those made before `Services` is dropped are still written.
+    ///
+    /// # Errors
+    /// If the settings file can't be read or written, or a corrupt one moved aside. The settings
+    /// stay as they were then.
     pub fn update_settings(
         &self,
         change: impl FnOnce(&mut Settings) + Send + 'static,
-    ) -> JoinHandle<io::Result<Settings>> {
-        let store = Arc::clone(&self.settings);
-        let backend = Arc::clone(&self.backend);
+    ) -> impl Future<Output = io::Result<Settings>> + Send + 'static {
+        let (reply, result) = oneshot::channel();
+        if let Some(changes) = &self.settings_changes {
+            // If the writer has stopped, the reply is dropped with the change
+            let _not_sent = changes.send((Box::new(change), reply));
+        }
 
-        self.handle.spawn_blocking(move || {
-            let mut file = store.file.lock().unwrap_or_else(PoisonError::into_inner);
-            file.update(change)?;
-
-            let settings = file.settings().clone();
-            backend.set_background_analysis_enabled(settings.background_analysis);
-            store.sender.send_replace(settings.clone());
-
-            Ok(settings)
-        })
+        async move {
+            result
+                .await
+                .unwrap_or_else(|_dropped| Err(io::Error::other("the settings writer stopped")))
+        }
     }
 
     /// Background analysis's progress
     #[must_use]
     pub fn progress(&self) -> watch::Receiver<Progress> {
-        self.progress.clone()
+        unchanged(&self.progress)
     }
 
     /// What the last RCON ping found
     #[must_use]
     pub fn rcon_status(&self) -> watch::Receiver<RconStatus> {
-        self.rcon.status.clone()
+        unchanged(&self.rcon.status)
     }
 
     /// Why background analysis is paused, if it is
     #[must_use]
     pub fn analysis_pause(&self) -> watch::Receiver<Option<AnalysisPause>> {
-        self.rcon.pause.clone()
+        unchanged(&self.rcon.pause)
     }
 
     /// Sends `command` to TF2 over RCON with the current password, and returns TF2's answer
     pub fn send_rcon_command(&self, command: String) -> JoinHandle<Result<String, rcon::Error>> {
-        let password = self.settings.sender.borrow().rcon_password.clone();
+        let password = self.settings.borrow().rcon_password.clone();
 
         self.spawn(async move { rcon::send_command(&command, &password).await })
     }
 }
 
+/// A receiver of the channel of `receiver` that sees its current value as seen, as a new
+/// subscriber would
+fn unchanged<T>(receiver: &watch::Receiver<T>) -> watch::Receiver<T> {
+    let mut receiver = receiver.clone();
+    receiver.mark_unchanged();
+
+    receiver
+}
+
+/// Applies the settings changes from `changes` to `file`, one after another, until the queue
+/// closes, publishing the settings on `sender` and applying background analysis to `backend`
+fn write_settings(
+    mut file: SettingsFile,
+    changes: &mpsc::Receiver<Change>,
+    sender: &watch::Sender<Settings>,
+    backend: &Backend,
+) {
+    for (change, reply) in changes {
+        let result = file.update(change).map(|()| file.settings().clone());
+        if let Ok(settings) = &result {
+            backend.set_background_analysis_enabled(settings.background_analysis);
+            sender.send_replace(settings.clone());
+        }
+
+        // The caller may have stopped waiting
+        let _unanswered = reply.send(result);
+    }
+}
+
 impl Drop for Services {
-    /// Doesn't wait for the runtime's tasks: a parse for the details view can't be cancelled
+    /// Writes the settings changes made so far, but doesn't wait for the runtime's tasks: a parse
+    /// for the details view can't be cancelled
     fn drop(&mut self) {
+        // The writer ends once the changes queued before the queue closed are written
+        drop(self.settings_changes.take());
+        if let Some(writer) = self.settings_writer.take()
+            && writer.join().is_err()
+        {
+            log::error!("The settings writer panicked");
+        }
+
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
@@ -244,29 +309,24 @@ mod tests {
         (services, dir)
     }
 
+    /// Waits for `future` from the test's thread, which isn't one of the runtime's
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
     /// Waits for `receiver`'s value to pass `done`, for at most 10 s
-    fn wait_for<T>(
-        services: &Services,
-        mut receiver: tokio::sync::watch::Receiver<T>,
-        done: impl Fn(&T) -> bool + Send + 'static,
-    ) where
-        T: Send + Sync + 'static,
-    {
-        let waited = services.spawn(async move {
+    fn wait_for<T>(mut receiver: tokio::sync::watch::Receiver<T>, done: impl Fn(&T) -> bool) {
+        let waited = block_on(async move {
             tokio::time::timeout(Duration::from_secs(10), receiver.wait_for(done))
                 .await
                 .is_ok()
         });
 
-        assert!(block_on(waited).unwrap());
-    }
-
-    /// Waits for a task of the services from the test's thread, which isn't one of the runtime's
-    fn block_on<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, tokio::task::JoinError> {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(handle)
+        assert!(waited);
     }
 
     #[test]
@@ -274,9 +334,8 @@ mod tests {
         let (services, dir) = services();
         let receiver = services.settings();
 
-        let saved = block_on(services.update_settings(|settings| settings.skip_trash = true))
-            .unwrap()
-            .unwrap();
+        let saved =
+            block_on(services.update_settings(|settings| settings.skip_trash = true)).unwrap();
 
         assert!(saved.skip_trash);
         assert!(receiver.borrow().skip_trash);
@@ -285,17 +344,61 @@ mod tests {
     }
 
     #[test]
-    fn test_analysis_resumes_when_tf2_is_closed() {
-        let (services, _dir) = services();
+    fn test_settings_changes_apply_in_order() {
+        let (services, dir) = services();
 
-        wait_for(&services, services.analysis_pause(), Option::is_none);
+        let changes: Vec<_> = (0..200)
+            .map(|change| {
+                services.update_settings(move |settings| {
+                    settings.rcon_password = format!("password {change}");
+                })
+            })
+            .collect();
+        let results = block_on(async {
+            let mut results = Vec::new();
+            for change in changes {
+                results.push(change.await.unwrap().rcon_password);
+            }
+            results
+        });
+
+        assert_eq!(results.last().map(String::as_str), Some("password 199"));
+        assert_eq!(services.settings().borrow().rcon_password, "password 199");
+        let on_disk = SettingsFile::load(dir.path().join("settings.json")).unwrap();
+        assert_eq!(on_disk.settings().rcon_password, "password 199");
+    }
+
+    #[test]
+    fn test_drop_writes_the_changes_made() {
+        let (services, dir) = services();
+
+        drop(services.update_settings(|settings| settings.skip_trash = true));
+        drop(services);
+
+        let on_disk = SettingsFile::load(dir.path().join("settings.json")).unwrap();
+        assert!(on_disk.settings().skip_trash);
+    }
+
+    #[test]
+    fn test_first_launch() {
+        let (services, _dir) = services();
+        assert!(services.is_first_launch());
+        // No ping until the question is answered
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(*services.rcon_status().borrow(), RconStatus::Unknown);
+        assert_eq!(
+            *services.analysis_pause().borrow(),
+            Some(AnalysisPause::WaitingForFirstPing)
+        );
+
+        block_on(services.update_settings(|settings| settings.first_launch = false)).unwrap();
+
+        assert!(!services.is_first_launch());
+        // TF2 isn't running, so analysis resumes at the first ping
+        wait_for(services.analysis_pause(), Option::is_none);
         assert_eq!(
             *services.rcon_status().borrow(),
             RconStatus::Failed("Connection refused".into())
-        );
-        assert_ne!(
-            *services.analysis_pause().borrow(),
-            Some(AnalysisPause::Tf2Running)
         );
     }
 

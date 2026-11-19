@@ -114,6 +114,10 @@ impl Image {
 
     /// Writes the part at `x`, `y` of `width` by `height` pixels to `path`, as a PNG
     fn write_part(&self, [x, y, width, height]: [usize; 4], path: &Path) -> Result<()> {
+        // A row past the right edge would run on into the next one
+        if x + width > self.width {
+            return Err(format!("{} is outside its sheet", path.display()).into());
+        }
         let mut part = Vec::with_capacity(width * height * 4);
         for row in y..y + height {
             let start = (row * self.width + x) * 4;

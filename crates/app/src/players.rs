@@ -129,7 +129,11 @@ pub struct ClassTime {
 #[must_use]
 pub fn class_times(player: &PlayerSummary, interval_per_tick: f32) -> Vec<ClassTime> {
     let interval_per_tick = decimal_f64(interval_per_tick);
-    let total: usize = player.time_on_class.iter().sum();
+    // Saturating: the values come from a cache entry, which could be garbage that decodes
+    let total = player
+        .time_on_class
+        .iter()
+        .fold(0_usize, |total, &ticks| total.saturating_add(ticks));
 
     let mut classes: Vec<(Class, usize)> = CLASSES
         .into_iter()
@@ -180,6 +184,10 @@ pub enum ScoreboardTab {
     Round(u32),
 }
 
+/// The most round tabs shown, far more than a match has, so that a garbage round count can't
+/// make millions
+pub const MAX_ROUND_TABS: u32 = 1000;
+
 /// A tab for a round's scoreboard
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoundTab {
@@ -190,10 +198,11 @@ pub struct RoundTab {
     pub enabled: bool,
 }
 
-/// The round tabs to show for `player`, one for each round of the match
+/// The round tabs to show for `player`, one for each round of the match, but no more than
+/// [`MAX_ROUND_TABS`]
 #[must_use]
 pub fn round_tabs(summary: &GameSummary, player: &PlayerSummary) -> Vec<RoundTab> {
-    (0..summary.num_rounds)
+    (0..summary.num_rounds.min(MAX_ROUND_TABS))
         .map(|round| RoundTab {
             round,
             label: format!("Round {}", round + 1),

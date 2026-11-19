@@ -80,6 +80,9 @@ pub enum CommandError {
     /// The command buffer ends a command at a line break even inside quotes
     /// (`CCommandBuffer::GetNextCommandLength`), so the rest would run as commands of its own
     LineBreak,
+    /// The command would be longer than the tokenizer takes: `CCommand::Tokenize` skips one of
+    /// `COMMAND_MAX_LENGTH - 1` (511) bytes or more
+    TooLong,
 }
 
 impl fmt::Display for CommandError {
@@ -87,6 +90,7 @@ impl fmt::Display for CommandError {
         formatter.write_str(match self {
             Self::Quote => "TF2 can't play a demo whose path contains a \"",
             Self::LineBreak => "TF2 can't play a demo whose path contains a line break",
+            Self::TooLong => "TF2 can't play a demo whose path is longer than 499 bytes",
         })
     }
 }
@@ -98,12 +102,18 @@ impl std::error::Error for CommandError {}
 /// # Errors
 /// If TF2's console can't take the path
 pub fn playdemo_command(path: &str) -> Result<String, CommandError> {
+    /// The longest command TF2's console runs, in bytes
+    const MAX_LEN: usize = 510;
+
+    let command = format!("playdemo \"{path}\"");
     if path.contains('"') {
         Err(CommandError::Quote)
     } else if path.contains('\n') {
         Err(CommandError::LineBreak)
+    } else if command.len() > MAX_LEN {
+        Err(CommandError::TooLong)
     } else {
-        Ok(format!("playdemo \"{path}\""))
+        Ok(command)
     }
 }
 
@@ -200,6 +210,14 @@ mod tests {
         assert_eq!(
             playdemo_command("/a\nquit\n.dem"),
             Err(CommandError::LineBreak)
+        );
+        // 499 bytes of path fit, 500 don't
+        let path = format!("/{}.dem", "é".repeat(247));
+        assert_eq!(path.len(), 499);
+        assert!(playdemo_command(&path).is_ok());
+        assert_eq!(
+            playdemo_command(&format!("{path}x")),
+            Err(CommandError::TooLong)
         );
     }
 

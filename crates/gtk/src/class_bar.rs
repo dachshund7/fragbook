@@ -112,10 +112,10 @@ impl ClassBar {
         }
 
         for class in classes {
-            let icon = gtk::Picture::builder()
-                .can_shrink(true)
-                .width_request(20)
-                .height_request(20)
+            // An image, which keeps its size: a picture asks for the icon's 64 pixels, which a
+            // page shorter than the window gives it
+            let icon = gtk::Image::builder()
+                .pixel_size(20)
                 .halign(gtk::Align::Center)
                 .valign(gtk::Align::Center)
                 .build();

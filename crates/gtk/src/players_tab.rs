@@ -361,13 +361,11 @@ fn columns(
         .margin_start(6)
         .margin_end(6)
         .build();
-    let picture = gtk::Picture::builder()
-        .width_request(24)
-        .height_request(24)
-        .can_shrink(true)
-        .build();
-    picture.set_paintable(icon);
-    row.append(&picture);
+    // An image, not a picture: a picture of the square icon is as high as it is wide, so a row
+    // grew when its table had height to spare, which the shorter team's table does
+    let image = gtk::Image::builder().pixel_size(24).build();
+    image.set_paintable(icon);
+    row.append(&image);
     row.append(
         &gtk::Label::builder()
             .label(name)

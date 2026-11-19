@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::{
     play::PlayOption,
-    settings::{DemoDir, Settings, demo_dirs_from_json},
+    settings::{Imported, demo_dirs_from_json},
 };
 
 /// The localStorage of an installed DemoMan release, if there is one
@@ -40,52 +40,6 @@ pub enum ImportError {
     Copy(#[from] io::Error),
     #[error("could not read DemoMan's settings: {0}")]
     Database(#[from] rusqlite::Error),
-}
-
-/// The settings found in DemoMan's storage. Those it didn't have, or had in a form Fragbook
-/// doesn't understand, are `None`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Imported {
-    pub demo_dirs: Option<Vec<DemoDir>>,
-    pub rcon_password: Option<String>,
-    pub skip_trash: Option<bool>,
-    pub preferred_play_option: Option<PlayOption>,
-    pub background_analysis: Option<bool>,
-}
-
-impl Imported {
-    /// Whether no setting was found
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// Replaces the settings in `settings` that were found
-    pub fn apply_to(self, settings: &mut Settings) {
-        let Self {
-            demo_dirs,
-            rcon_password,
-            skip_trash,
-            preferred_play_option,
-            background_analysis,
-        } = self;
-
-        if let Some(demo_dirs) = demo_dirs {
-            settings.demo_dirs = demo_dirs;
-        }
-        if let Some(rcon_password) = rcon_password {
-            settings.rcon_password = rcon_password;
-        }
-        if let Some(skip_trash) = skip_trash {
-            settings.skip_trash = skip_trash;
-        }
-        if let Some(preferred_play_option) = preferred_play_option {
-            settings.preferred_play_option = preferred_play_option;
-        }
-        if let Some(background_analysis) = background_analysis {
-            settings.background_analysis = background_analysis;
-        }
-    }
 }
 
 /// Reads DemoMan's settings from its localStorage at `path`. A value or a row that isn't valid
@@ -183,7 +137,8 @@ fn decode(value: &[u8]) -> Option<(String, Value)> {
 mod tests {
     use rusqlite::Connection;
 
-    use super::{Imported, read};
+    use super::read;
+    use crate::settings::Imported;
     use crate::{
         play::PlayOption,
         settings::{DemoDir, Settings},

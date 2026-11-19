@@ -108,6 +108,107 @@ impl Default for Settings {
     }
 }
 
+/// The settings found in DemoMan's storage (`demoman_import`, on Linux). Those it didn't have, or had in a form Fragbook
+/// doesn't understand, are `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Imported {
+    pub demo_dirs: Option<Vec<DemoDir>>,
+    pub rcon_password: Option<String>,
+    pub skip_trash: Option<bool>,
+    pub preferred_play_option: Option<PlayOption>,
+    pub background_analysis: Option<bool>,
+}
+
+impl Imported {
+    /// Whether no setting was found
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Replaces the settings in `settings` that were found
+    pub fn apply_to(self, settings: &mut Settings) {
+        let Self {
+            demo_dirs,
+            rcon_password,
+            skip_trash,
+            preferred_play_option,
+            background_analysis,
+        } = self;
+
+        if let Some(demo_dirs) = demo_dirs {
+            settings.demo_dirs = demo_dirs;
+        }
+        if let Some(rcon_password) = rcon_password {
+            settings.rcon_password = rcon_password;
+        }
+        if let Some(skip_trash) = skip_trash {
+            settings.skip_trash = skip_trash;
+        }
+        if let Some(preferred_play_option) = preferred_play_option {
+            settings.preferred_play_option = preferred_play_option;
+        }
+        if let Some(background_analysis) = background_analysis {
+            settings.background_analysis = background_analysis;
+        }
+    }
+}
+
+/// A change the user makes to the settings, as data, so that the screens' tests can check it
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsChange {
+    /// Adds a folder at the end of the list
+    AddDemoDir(DemoDir),
+    RemoveDemoDir {
+        path: String,
+    },
+    RconPassword(String),
+    SkipTrash(bool),
+    PreferredPlayOption(PlayOption),
+    BackgroundAnalysis(bool),
+    /// Ends the first launch: DemoMan's settings are imported, or else TF2's demo folder is
+    /// added if it isn't listed
+    EndFirstLaunch {
+        import: Option<Imported>,
+        tf2_demo_dir: Option<DemoDir>,
+    },
+}
+
+impl SettingsChange {
+    /// Makes the change to `settings`. Adding a folder that's listed already does nothing.
+    pub fn apply(self, settings: &mut Settings) {
+        let add = |settings: &mut Settings, dir: DemoDir| {
+            if !settings
+                .demo_dirs
+                .iter()
+                .any(|listed| listed.path == dir.path)
+            {
+                settings.demo_dirs.push(dir);
+            }
+        };
+
+        match self {
+            Self::AddDemoDir(dir) => add(settings, dir),
+            Self::RemoveDemoDir { path } => settings.demo_dirs.retain(|dir| dir.path != path),
+            Self::RconPassword(password) => settings.rcon_password = password,
+            Self::SkipTrash(skip_trash) => settings.skip_trash = skip_trash,
+            Self::PreferredPlayOption(option) => settings.preferred_play_option = option,
+            Self::BackgroundAnalysis(enabled) => settings.background_analysis = enabled,
+            Self::EndFirstLaunch {
+                import,
+                tf2_demo_dir,
+            } => {
+                if let Some(import) = import {
+                    import.apply_to(settings);
+                } else if let Some(dir) = tf2_demo_dir {
+                    add(settings, dir);
+                }
+                settings.first_launch = false;
+            }
+        }
+    }
+}
+
 /// A new RCON password: 10 random letters and digits
 #[must_use]
 pub fn random_password() -> String {
@@ -690,8 +791,68 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{DemoDir, Settings, SettingsFile, random_password};
+    use super::{DemoDir, Imported, Settings, SettingsChange, SettingsFile, random_password};
     use crate::play::PlayOption;
+
+    fn dir(path: &str, label: &str) -> DemoDir {
+        DemoDir {
+            path: path.into(),
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn test_settings_changes() {
+        let mut settings = Settings::new();
+
+        SettingsChange::AddDemoDir(dir("/a", "A")).apply(&mut settings);
+        SettingsChange::AddDemoDir(dir("/b", "B")).apply(&mut settings);
+        // Listed already
+        SettingsChange::AddDemoDir(dir("/a", "Again")).apply(&mut settings);
+        assert_eq!(settings.demo_dirs, [dir("/a", "A"), dir("/b", "B")]);
+
+        SettingsChange::RemoveDemoDir { path: "/a".into() }.apply(&mut settings);
+        assert_eq!(settings.demo_dirs, [dir("/b", "B")]);
+
+        SettingsChange::RconPassword("secret".into()).apply(&mut settings);
+        SettingsChange::SkipTrash(true).apply(&mut settings);
+        SettingsChange::PreferredPlayOption(PlayOption::CopyCommand).apply(&mut settings);
+        SettingsChange::BackgroundAnalysis(false).apply(&mut settings);
+        assert_eq!(settings.rcon_password, "secret");
+        assert!(settings.skip_trash);
+        assert_eq!(settings.preferred_play_option, PlayOption::CopyCommand);
+        assert!(!settings.background_analysis);
+    }
+
+    #[test]
+    fn test_end_first_launch() {
+        let tf2 = || Some(dir("/tf2/tf/demos", "TF2 demos"));
+
+        // Without DemoMan's settings, TF2's folder is added
+        let mut settings = Settings::new();
+        SettingsChange::EndFirstLaunch {
+            import: None,
+            tf2_demo_dir: tf2(),
+        }
+        .apply(&mut settings);
+        assert!(!settings.first_launch);
+        assert_eq!(settings.demo_dirs, [dir("/tf2/tf/demos", "TF2 demos")]);
+
+        // With them, theirs replace it
+        let mut settings = Settings::new();
+        SettingsChange::EndFirstLaunch {
+            import: Some(Imported {
+                demo_dirs: Some(vec![dir("/old", "Old")]),
+                rcon_password: Some("demoman".into()),
+                ..Imported::default()
+            }),
+            tf2_demo_dir: tf2(),
+        }
+        .apply(&mut settings);
+        assert!(!settings.first_launch);
+        assert_eq!(settings.demo_dirs, [dir("/old", "Old")]);
+        assert_eq!(settings.rcon_password, "demoman");
+    }
 
     fn write_json(path: &Path, value: &Value) {
         fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();

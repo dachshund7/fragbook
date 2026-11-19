@@ -15,8 +15,12 @@ fragbook-core = { path = "../core" }
 getrandom = "0.4.3"
 log = "0.4"
 serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 # Random inputs for the property tests of the string code
 fastrand = "2.5"
 tempfile = "3"
+# A clock that moves only when everything waits, for the RCON monitor's timing
+tokio = { version = "1.43", features = ["test-util"] }

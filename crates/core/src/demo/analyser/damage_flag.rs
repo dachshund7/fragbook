@@ -8,7 +8,7 @@
     dead_code,
     reason = "the whole table of the game's bits, of which the analyser reads only a few"
 )]
-pub enum DamageFlag {
+pub(crate) enum DamageFlag {
     DMG_CRUSH,
     DMG_BULLET,
     DMG_SLASH,

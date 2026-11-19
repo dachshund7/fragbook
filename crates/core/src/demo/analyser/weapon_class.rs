@@ -5,7 +5,7 @@ use num_derive::FromPrimitive;
     non_camel_case_types,
     reason = "named after the constants in the TF2 source code"
 )]
-pub enum WeaponClass {
+pub(crate) enum WeaponClass {
     #[default]
     TF_WEAPON_NONE,
     TF_WEAPON_BAT,

@@ -33,7 +33,7 @@ pub enum Error {
     SerdeJson(#[from] serde_json::Error),
     /// A blocking task panicked, or the runtime shut down before it finished
     #[error("background task failed: {0}")]
-    Task(#[from] tauri::Error),
+    Task(#[from] tokio::task::JoinError),
     /// The error that another caller's parse of the same demo ended with
     #[error("{0}")]
     Shared(String),

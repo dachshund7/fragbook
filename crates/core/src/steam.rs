@@ -1,3 +1,5 @@
+//! Finding TF2 in the user's Steam libraries
+
 use serde::Serialize;
 use steamlocate::SteamDir;
 
@@ -15,7 +17,10 @@ impl From<steamlocate::Error> for TF2DirError {
     }
 }
 
-#[tauri::command]
+/// TF2's installation directory, in whichever Steam library holds it
+///
+/// # Errors
+/// If Steam or TF2 isn't installed
 pub fn get_tf2_dir() -> Result<String, TF2DirError> {
     const TF2_ID: u32 = 440;
 

@@ -1,8 +1,16 @@
 [workspace]
-members = ["src-tauri"]
+members = ["crates/core", "src-tauri"]
 # Vendored dependencies are not ours to lint, format or test
 exclude = ["vendor/tf-demo-parser"]
 resolver = "3"
+
+# One version for every crate. It's the app's version, and part of the parsed-demo cache's version
+# (`ParsedDemoCache::version`), whichever crate that code is compiled in.
+[workspace.package]
+version = "2.2.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-only"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

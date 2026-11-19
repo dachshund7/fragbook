@@ -383,7 +383,7 @@ impl StatTracker {
 
 impl Scoreboard {
     /// The stats gained since `earlier`, a scoreboard of the same player taken before this one.
-    pub fn since(&self, earlier: &Self) -> Self {
+    pub(crate) fn since(&self, earlier: &Self) -> Self {
         Self {
             points: self.points.saturating_sub(earlier.points),
             kills: self.kills.saturating_sub(earlier.kills),

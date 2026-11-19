@@ -974,19 +974,10 @@ dependencies = [
 name = "demoman"
 version = "2.2.0"
 dependencies = [
- "bitbuffer",
  "clap",
- "libc",
+ "fragbook-core",
  "log",
- "num-derive",
- "num-traits",
- "postcard",
- "rcon",
- "same-file",
- "serde",
  "serde_json",
- "steamid-ng",
- "steamlocate",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
@@ -996,13 +987,6 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
- "tempfile",
- "tf-demo-parser",
- "thiserror 2.0.21",
- "tokio",
- "trash",
- "windows-sys 0.61.2",
- "wyhash",
 ]
 
 [[package]]
@@ -1463,6 +1447,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fragbook-core"
+version = "2.2.0"
+dependencies = [
+ "bitbuffer",
+ "libc",
+ "log",
+ "num-derive",
+ "num-traits",
+ "postcard",
+ "rcon",
+ "same-file",
+ "serde",
+ "serde_json",
+ "steamid-ng",
+ "steamlocate",
+ "tempfile",
+ "tf-demo-parser",
+ "thiserror 2.0.21",
+ "tokio",
+ "trash",
+ "windows-sys 0.61.2",
+ "wyhash",
 ]
 
 [[package]]

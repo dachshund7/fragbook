@@ -13,7 +13,7 @@ use crate::{
     parsed_demo_cache::ParsedDemoCache,
 };
 
-/// The real POV demo that tests parse, relative to `src-tauri/`
+/// The real POV demo that tests parse, relative to `crates/core/`
 pub const TEST_DEMO: &str = "src/tests/data/demos/test_demo.dem";
 
 /// How old the demos of a [`SummariesFixture`] are: old enough for background analysis
@@ -72,6 +72,14 @@ impl SummariesFixture {
 
         path
     }
+}
+
+/// A runtime like the one Tauri runs commands on: multi-threaded, with timers
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_time()
+        .build()
+        .unwrap()
 }
 
 pub fn make_old(path: &Path) {

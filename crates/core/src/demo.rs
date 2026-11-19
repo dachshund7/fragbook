@@ -24,7 +24,7 @@ pub use self::error::Error;
 pub mod analyser;
 pub mod error;
 
-pub const HEADER_SIZE: usize = 8 + 4 + 4 + 260 + 260 + 260 + 260 + 4 + 4 + 4 + 4;
+pub(crate) const HEADER_SIZE: usize = 8 + 4 + 4 + 260 + 260 + 260 + 260 + 4 + 4 + 4 + 4;
 
 #[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,7 +59,7 @@ pub struct Demo {
 }
 
 impl Demo {
-    pub fn new(
+    pub(crate) fn new(
         name: String,
         path: String,
         header: tf_demo_parser::demo::header::Header,
@@ -90,7 +90,7 @@ impl Demo {
         }
     }
 
-    pub fn json_path(&self) -> PathBuf {
+    pub(crate) fn json_path(&self) -> PathBuf {
         Path::new(&self.path).with_extension("json")
     }
 }
@@ -98,7 +98,7 @@ impl Demo {
 // This uses `&'a Vec` instead of just `Vec` so we don't have to copy
 // the entire Vector to serialize it
 #[derive(Serialize)]
-pub struct DemoJsonFileSer<'a> {
+pub(crate) struct DemoJsonFileSer<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub events: &'a Vec<DemoEvent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -109,7 +109,7 @@ pub struct DemoJsonFileSer<'a> {
 // we have to do a bit of code duplication here and make a second
 // struct for deserializing
 #[derive(Deserialize)]
-pub struct DemoJsonFileDe {
+pub(crate) struct DemoJsonFileDe {
     pub events: Option<Vec<DemoEvent>>,
     pub tags: Option<Vec<String>>,
 }
@@ -118,7 +118,7 @@ pub struct DemoJsonFileDe {
 ///
 /// SourceTV writes the fixed client name "SourceTV Demo". Its server field holds the server's
 /// name, which is empty only in some older demos.
-pub fn is_stv_header(header: &tf_demo_parser::demo::header::Header) -> bool {
+pub(crate) fn is_stv_header(header: &tf_demo_parser::demo::header::Header) -> bool {
     header.nick == "SourceTV Demo" || header.server.is_empty()
 }
 
@@ -129,7 +129,7 @@ pub fn is_stv_header(header: &tf_demo_parser::demo::header::Header) -> bool {
 /// - The file is not able to be opened, possibly because it doesn't exist or the user has insufficient permissions
 /// - The file is incomplete or has an invalid header
 /// - The file header indicates that this demo was recorded for a game that is not TF2
-pub fn read_demo_header(path: &str) -> Result<tf_demo_parser::demo::header::Header> {
+pub(crate) fn read_demo_header(path: &str) -> Result<tf_demo_parser::demo::header::Header> {
     let mut file = File::open(path)?;
 
     let mut buf = [0u8; HEADER_SIZE];
@@ -152,7 +152,7 @@ pub fn read_demo_header(path: &str) -> Result<tf_demo_parser::demo::header::Head
 ///
 /// # Errors
 /// If the file can't be read, or doesn't hold valid JSON of the expected shape
-pub fn read_sidecar(json_path: &Path) -> Result<(Vec<DemoEvent>, Vec<String>)> {
+pub(crate) fn read_sidecar(json_path: &Path) -> Result<(Vec<DemoEvent>, Vec<String>)> {
     let bytes = match fs::read(json_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Default::default()),
@@ -166,7 +166,7 @@ pub fn read_sidecar(json_path: &Path) -> Result<(Vec<DemoEvent>, Vec<String>)> {
 
 /// Like [`read_sidecar`], but with empty lists for a file that can't be read or is invalid, for
 /// showing the demo
-pub fn read_events_and_tags(json_path: &Path) -> (Vec<DemoEvent>, Vec<String>) {
+pub(crate) fn read_events_and_tags(json_path: &Path) -> (Vec<DemoEvent>, Vec<String>) {
     read_sidecar(json_path).unwrap_or_else(|error| {
         warn!("Could not read {}: {error}", json_path.display());
         Default::default()
@@ -175,7 +175,7 @@ pub fn read_events_and_tags(json_path: &Path) -> (Vec<DemoEvent>, Vec<String>) {
 
 /// Read the demo at `path`.
 /// This will also read events and tags from the associated JSON file, if it exists.
-pub fn read_demo(path: &str) -> Result<Demo> {
+pub(crate) fn read_demo(path: &str) -> Result<Demo> {
     let name: String = Path::new(path)
         .file_stem()
         .ok_or(Error::BadFilename)?
@@ -204,7 +204,7 @@ pub fn read_demo(path: &str) -> Result<Demo> {
 /// The paths are the directory entries' own. Rebuilding one from the file stem would cut a name
 /// like `match v1.2.dem` at its last dot. The stamps come from the directory entries too, which
 /// on Windows costs no system call per file.
-pub fn read_demo_paths_in_directory(dir_path: &str) -> Result<Vec<(String, FileStamp)>> {
+pub(crate) fn read_demo_paths_in_directory(dir_path: &str) -> Result<Vec<(String, FileStamp)>> {
     let mut demos = Vec::new();
 
     for dir_entry in read_dir(dir_path)?.flatten() {
@@ -224,7 +224,7 @@ pub fn read_demo_paths_in_directory(dir_path: &str) -> Result<Vec<(String, FileS
     Ok(demos)
 }
 
-pub fn read_demos_in_directory(
+pub(crate) fn read_demos_in_directory(
     dir_path: &str,
     demo_cache: &mut DemoMetadataCache,
 ) -> Result<Vec<Arc<Demo>>> {
@@ -379,11 +379,11 @@ impl<'a> FromIterator<&'a Filter> for Filters {
     }
 }
 
-pub fn sort_demos(demos: &mut [Arc<Demo>], sort_key: SortKey, reverse: bool) {
+pub(crate) fn sort_demos(demos: &mut [Arc<Demo>], sort_key: SortKey, reverse: bool) {
     demos.sort_unstable_by(|d1, d2| compare_demos_by(sort_key, reverse, d1, d2));
 }
 
-pub fn filter_demos(demos: &[Arc<Demo>], filters: &[Filter]) -> Vec<Arc<Demo>> {
+pub(crate) fn filter_demos(demos: &[Arc<Demo>], filters: &[Filter]) -> Vec<Arc<Demo>> {
     let filters: Filters = filters.iter().collect();
 
     demos
@@ -393,7 +393,7 @@ pub fn filter_demos(demos: &[Arc<Demo>], filters: &[Filter]) -> Vec<Arc<Demo>> {
         .collect()
 }
 
-pub fn write_events_and_tags(
+pub(crate) fn write_events_and_tags(
     json_path: &Path,
     events: &Vec<DemoEvent>,
     tags: &Vec<String>,
@@ -420,7 +420,7 @@ pub fn write_events_and_tags(
 /// A demo file's modification time and size, which tell whether a parsed-demo cache entry still
 /// describes it
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct FileStamp {
+pub(crate) struct FileStamp {
     pub modified_time: SystemTime,
     pub file_size: u64,
 }
@@ -443,7 +443,7 @@ impl FileStamp {
 /// that is still being copied, can change during the parse, and the parser treats a truncated demo
 /// as a complete one. With a stamp taken afterwards, the summary of the partial demo would pass
 /// for the summary of the finished one.
-pub fn read_demo_details(
+pub(crate) fn read_demo_details(
     path: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(GameSummary, FileStamp)> {

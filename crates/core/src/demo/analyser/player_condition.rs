@@ -5,7 +5,7 @@ use num_derive::FromPrimitive;
     non_camel_case_types,
     reason = "named after the constants in the TF2 source code"
 )]
-pub enum PlayerCondition {
+pub(crate) enum PlayerCondition {
     TF_COND_AIMING,
     TF_COND_ZOOMED,
     TF_COND_DISGUISING,

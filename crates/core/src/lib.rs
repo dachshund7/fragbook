@@ -1,0 +1,23 @@
+//! Fragbook's backend: reading TF2 demos and their sidecar files, parsing them in full, and keeping
+//! both in caches, without any UI
+//!
+//! The apps use [`Backend`], which holds the caches and runs each operation they offer. Its
+//! results are the types in [`demo`] and [`demo::analyser`].
+
+pub mod backend;
+pub mod demo;
+pub mod rcon;
+pub mod steam;
+
+mod background_analysis;
+mod demo_cache;
+mod disk_cache;
+mod game_summaries;
+mod parsed_demo_cache;
+mod thread_priority;
+
+#[cfg(test)]
+mod tests;
+
+pub use backend::Backend;
+pub use background_analysis::Progress;

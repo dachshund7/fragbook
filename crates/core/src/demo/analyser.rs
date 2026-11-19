@@ -48,15 +48,15 @@ use tf_demo_parser::{
     },
 };
 
-pub use custom_damage::CustomDamage;
-pub use damage_flag::DamageFlag;
-pub use player_condition::PlayerCondition;
+use custom_damage::CustomDamage;
+use damage_flag::DamageFlag;
+use player_condition::PlayerCondition;
 use scoreboard::{Counts, EventStat, ResourceStat, SCORE_DATA_PROPS, StatSources, StatTracker};
-pub use weapon_class::WeaponClass;
+use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyser's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub const ANALYSER_VERSION: u32 = 5;
+pub(crate) const ANALYSER_VERSION: u32 = 5;
 
 // `death_flags` of the player_death event (TF_DEATH_* in tf_shareddefs.h)
 const DEATH_FLAG_DOMINATION: u16 = 0x0001;
@@ -265,7 +265,7 @@ enum ResourceProp {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, FromPrimitive)]
-pub enum PlayerLifeState {
+pub(crate) enum PlayerLifeState {
     #[default]
     Alive = 0,
     Dying = 1,
@@ -428,7 +428,7 @@ pub struct Scoreboard {
 
 /// Store something for each of the nine classes, and the "other" class
 #[derive(Debug, Default, PartialEq)]
-pub struct Classes<T>([T; 10]);
+pub(crate) struct Classes<T>([T; 10]);
 
 impl<T> Classes<T> {
     pub fn into_real_classes(self) -> [T; 9] {
@@ -454,7 +454,7 @@ impl<T> IndexMut<Class> for Classes<T> {
 
 /// Store something for each of the "real" teams, and the two other teams
 #[derive(Debug, Default, PartialEq)]
-pub struct Teams<T>([T; 4]);
+pub(crate) struct Teams<T>([T; 4]);
 
 impl<T> Teams<T> {
     pub fn into_real_teams(self) -> [T; 2] {
@@ -479,7 +479,7 @@ impl<T> IndexMut<Team> for Teams<T> {
 }
 
 #[derive(Debug, Default)]
-pub struct PlayerState {
+pub(crate) struct PlayerState {
     name: String,
     steam_id: u64,
     user_id: UserId,
@@ -679,7 +679,7 @@ pub struct PlayerSummary {
 }
 
 #[derive(Default, Debug)]
-pub struct Players {
+pub(crate) struct Players {
     // Indexed by user ID
     by_user_id: FastHashMap<UserId, PlayerState>,
 
@@ -888,7 +888,7 @@ impl Players {
     clippy::struct_excessive_bools,
     reason = "unrelated facts about the demo, each set and read in its own place"
 )]
-pub struct GameDetailsAnalyser {
+pub(crate) struct GameDetailsAnalyser {
     highlights: Vec<HighlightEvent>,
     interval_per_tick: f32,
     is_stv: bool,

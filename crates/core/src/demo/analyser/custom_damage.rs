@@ -6,7 +6,7 @@ use num_derive::FromPrimitive;
     reason = "named after the constants in the TF2 source code"
 )]
 // Indexed by the "custom" field of the player_hurt event
-pub enum CustomDamage {
+pub(crate) enum CustomDamage {
     TF_DMG_CUSTOM_NONE,
     TF_DMG_CUSTOM_HEADSHOT,
     TF_DMG_CUSTOM_BACKSTAB,

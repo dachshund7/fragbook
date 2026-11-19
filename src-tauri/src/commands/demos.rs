@@ -1,41 +1,14 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::sync::Arc;
 
-use tauri::{State, async_runtime::Mutex};
-
-use crate::{
-    background_analysis::{BackgroundAnalysis, Progress},
-    demo::{
-        Demo, DemoEvent, Filter, SortKey, analyser::GameSummary, error::Result, filter_demos,
-        read_demos_in_directory, sort_demos,
-    },
-    demo_cache::DemoMetadataCache,
-    game_summaries::GameSummaries,
+use fragbook_core::{
+    Backend, Progress,
+    demo::{Demo, DemoEvent, Filter, SortKey, analyser::GameSummary, error::Result},
 };
+use tauri::State;
 
 /// Log the invocation of a tauri command
 macro_rules! log_command {
     ($($arg:tt)+) => (log::trace!(target: "IPC", $($arg)+))
-}
-
-/// The demo list's cache, as Tauri manages it
-type DemoCache = Arc<Mutex<DemoMetadataCache>>;
-
-/// Runs `f` on the demo list's cache, on the blocking pool
-///
-/// Listing a folder reads every demo the cache doesn't hold yet, and most other operations read or
-/// write files, which would hold up other commands on the async runtime. The lock is taken before
-/// `f` moves to the blocking pool, so that commands waiting for it, such as a batch of tag changes,
-/// wait as tasks rather than each holding a thread.
-async fn with_demo_cache<T: Send + 'static>(
-    demo_cache: &DemoCache,
-    f: impl FnOnce(&mut DemoMetadataCache) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let mut demo_cache = Arc::clone(demo_cache).lock_owned().await;
-
-    tauri::async_runtime::spawn_blocking(move || f(&mut demo_cache)).await?
 }
 
 #[tauri::command]
@@ -44,198 +17,105 @@ pub async fn get_demos_in_directory(
     sort_key: SortKey,
     reverse: bool,
     filters: Vec<Filter>,
-    demo_cache: State<'_, DemoCache>,
-    background_analysis: State<'_, BackgroundAnalysis>,
+    backend: State<'_, Backend>,
 ) -> Result<Vec<Arc<Demo>>> {
     log_command!("get_demos_in_directory {dir_path}");
 
-    let path = dir_path.to_owned();
-    let demos = with_demo_cache(&demo_cache, move |demo_cache| {
-        read_demos_in_directory(&path, demo_cache)
-    })
-    .await?;
-    // Every demo of the folder, not only those the filters let through
-    background_analysis.enqueue(Path::new(dir_path), &demos);
-
-    let mut filtered_demos = filter_demos(&demos, &filters);
-    sort_demos(&mut filtered_demos, sort_key, reverse);
-
-    Ok(filtered_demos)
+    backend
+        .get_demos_in_directory(dir_path, sort_key, reverse, &filters)
+        .await
 }
 
 #[tauri::command]
 pub async fn set_demo_events(
     demo_path: String,
     new_events: Vec<DemoEvent>,
-    demo_cache: State<'_, DemoCache>,
+    backend: State<'_, Backend>,
 ) -> Result<()> {
     log_command!("set_demo_events {demo_path} {new_events:?}");
 
-    with_demo_cache(&demo_cache, move |demo_cache| {
-        demo_cache.set_events(&demo_path, new_events)
-    })
-    .await
+    backend.set_demo_events(demo_path, new_events).await
 }
 
 #[tauri::command]
 pub async fn set_demo_tags(
     demo_path: String,
     new_tags: Vec<String>,
-    demo_cache: State<'_, DemoCache>,
+    backend: State<'_, Backend>,
 ) -> Result<()> {
     log_command!("set_demo_tags {demo_path} {new_tags:?}");
 
-    with_demo_cache(&demo_cache, move |demo_cache| {
-        demo_cache.set_tags(&demo_path, new_tags)
-    })
-    .await
+    backend.set_demo_tags(demo_path, new_tags).await
 }
 
 #[tauri::command]
-pub async fn get_known_events(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
+pub async fn get_known_events(backend: State<'_, Backend>) -> Result<Vec<String>> {
     log_command!("get_known_events");
 
-    let demo_cache = demo_cache.lock().await;
-
-    Ok(demo_cache.get_known_events())
+    Ok(backend.get_known_events().await)
 }
 
 #[tauri::command]
-pub async fn get_known_demo_names(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
+pub async fn get_known_demo_names(backend: State<'_, Backend>) -> Result<Vec<String>> {
     log_command!("get_known_demo_names");
 
-    let demo_cache = demo_cache.lock().await;
-
-    Ok(demo_cache.get_known_demo_names())
+    Ok(backend.get_known_demo_names().await)
 }
 
 #[tauri::command]
-pub async fn get_known_tags(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
+pub async fn get_known_tags(backend: State<'_, Backend>) -> Result<Vec<String>> {
     log_command!("get_known_tags");
 
-    let demo_cache = demo_cache.lock().await;
-
-    Ok(demo_cache.get_known_tags())
+    Ok(backend.get_known_tags().await)
 }
 
 #[tauri::command]
-pub async fn get_known_maps(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
+pub async fn get_known_maps(backend: State<'_, Backend>) -> Result<Vec<String>> {
     log_command!("get_known_maps");
 
-    let demo_cache = demo_cache.lock().await;
-
-    Ok(demo_cache.get_known_maps())
+    Ok(backend.get_known_maps().await)
 }
 
 #[tauri::command]
-pub async fn get_known_players(demo_cache: State<'_, DemoCache>) -> Result<Vec<String>> {
+pub async fn get_known_players(backend: State<'_, Backend>) -> Result<Vec<String>> {
     log_command!("get_known_players");
 
-    let demo_cache = demo_cache.lock().await;
-
-    Ok(demo_cache.get_known_players())
+    Ok(backend.get_known_players().await)
 }
 
 #[tauri::command]
-pub async fn delete_demo(
-    demo_path: &str,
-    trash: bool,
-    demo_cache: State<'_, DemoCache>,
-    game_summaries: State<'_, Arc<GameSummaries>>,
-    background_analysis: State<'_, BackgroundAnalysis>,
-) -> Result<()> {
+pub async fn delete_demo(demo_path: &str, trash: bool, backend: State<'_, Backend>) -> Result<()> {
     log_command!("delete_demo {demo_path}");
 
-    let path = demo_path.to_owned();
-    with_demo_cache(&demo_cache, move |demo_cache| {
-        demo_cache.delete(&path, trash)
-    })
-    .await?;
-    demo_moved(demo_path, None, &game_summaries, &background_analysis).await;
-
-    Ok(())
+    backend.delete_demo(demo_path, trash).await
 }
 
 #[tauri::command]
 pub async fn rename_demo(
     demo_path: &str,
     new_path: &str,
-    demo_cache: State<'_, DemoCache>,
-    game_summaries: State<'_, Arc<GameSummaries>>,
-    background_analysis: State<'_, BackgroundAnalysis>,
+    backend: State<'_, Backend>,
 ) -> Result<()> {
     log_command!("rename_demo {demo_path} {new_path}");
 
-    let (path, renamed_path) = (demo_path.to_owned(), new_path.to_owned());
-    with_demo_cache(&demo_cache, move |demo_cache| {
-        demo_cache.rename(&path, &renamed_path)
-    })
-    .await?;
-    demo_moved(
-        demo_path,
-        Some(new_path),
-        &game_summaries,
-        &background_analysis,
-    )
-    .await;
-
-    Ok(())
-}
-
-/// Updates the cache and background analysis after the demo at `demo_path` was renamed to
-/// `new_path`, or deleted if that's `None`. Its cache entry moves with it, or is removed, and
-/// background analysis may queue the old path again. Runs without the demo list's lock, which
-/// neither needs.
-///
-/// The entry is dealt with before the path is forgotten. In the other order, a demo that appears
-/// at the old path in between could be queued and parsed, and its new entry then removed.
-///
-/// A failure is only logged: the command has already changed the demo itself, and a stale entry
-/// is never used, since its header names the old path.
-async fn demo_moved(
-    demo_path: &str,
-    new_path: Option<&str>,
-    game_summaries: &Arc<GameSummaries>,
-    background_analysis: &BackgroundAnalysis,
-) {
-    let path = PathBuf::from(demo_path);
-    let new_path = new_path.map(PathBuf::from);
-
-    let game_summaries = Arc::clone(game_summaries);
-    let old_path = path.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || match new_path {
-        Some(new_path) => game_summaries.cache().rename(&old_path, &new_path),
-        None => game_summaries.cache().remove(&old_path),
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => log::error!("Could not update the cache entry of {demo_path}: {error}"),
-        Err(error) => log::error!("Could not update the cache entry of {demo_path}: {error}"),
-    }
-
-    background_analysis.forget(&path);
+    backend.rename_demo(demo_path, new_path).await
 }
 
 #[tauri::command]
-pub async fn get_demo(demo_path: String, demo_cache: State<'_, DemoCache>) -> Result<Arc<Demo>> {
+pub async fn get_demo(demo_path: String, backend: State<'_, Backend>) -> Result<Arc<Demo>> {
     log_command!("get_demo {demo_path}");
 
-    with_demo_cache(&demo_cache, move |demo_cache| {
-        demo_cache.get_demo(&demo_path)
-    })
-    .await
+    backend.get_demo(demo_path).await
 }
 
 #[tauri::command]
 pub async fn get_demo_details(
     demo_path: &str,
-    game_summaries: State<'_, Arc<GameSummaries>>,
+    backend: State<'_, Backend>,
 ) -> Result<Arc<GameSummary>> {
     log_command!("get_demo_details {}", demo_path);
 
-    game_summaries.get(PathBuf::from(demo_path)).await
+    backend.get_demo_details(demo_path).await
 }
 
 /// Turns background analysis on or off, following the setting, which the backend can't read
@@ -248,13 +128,10 @@ pub async fn get_demo_details(
     clippy::needless_pass_by_value,
     reason = "Tauri passes managed state by value"
 )]
-pub fn set_background_analysis_enabled(
-    enabled: bool,
-    background_analysis: State<'_, BackgroundAnalysis>,
-) {
+pub fn set_background_analysis_enabled(enabled: bool, backend: State<'_, Backend>) {
     log_command!("set_background_analysis_enabled {enabled}");
 
-    background_analysis.set_enabled(enabled);
+    backend.set_background_analysis_enabled(enabled);
 }
 
 /// Pauses background analysis while TF2 is running, or resumes it. Not `async`, for the same
@@ -264,43 +141,17 @@ pub fn set_background_analysis_enabled(
     clippy::needless_pass_by_value,
     reason = "Tauri passes managed state by value"
 )]
-pub fn set_background_analysis_paused(
-    paused: bool,
-    background_analysis: State<'_, BackgroundAnalysis>,
-) {
+pub fn set_background_analysis_paused(paused: bool, backend: State<'_, Backend>) {
     log_command!("set_background_analysis_paused {paused}");
 
-    background_analysis.set_paused(paused);
+    backend.set_background_analysis_paused(paused);
 }
 
 /// The progress of background analysis, as last reported by the `background-analysis-progress`
 /// event, for a view that may have missed it
 #[tauri::command]
-pub async fn get_background_analysis_status(
-    background_analysis: State<'_, BackgroundAnalysis>,
-) -> Result<Progress> {
+pub async fn get_background_analysis_status(backend: State<'_, Backend>) -> Result<Progress> {
     log_command!("get_background_analysis_status");
 
-    Ok(background_analysis.progress())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use tauri::async_runtime::{Mutex, block_on};
-
-    use super::with_demo_cache;
-    use crate::demo_cache::DemoMetadataCache;
-
-    #[test]
-    fn test_with_demo_cache() {
-        let demo_cache = Arc::new(Mutex::new(DemoMetadataCache::new()));
-
-        let tags = block_on(with_demo_cache(&demo_cache, |demo_cache| {
-            Ok(demo_cache.get_known_tags())
-        }));
-
-        assert_eq!(tags.unwrap(), Vec::<String>::new());
-    }
+    Ok(backend.get_background_analysis_status())
 }

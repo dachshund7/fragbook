@@ -158,10 +158,8 @@ impl GameSummaries {
                     // async runtime. On the blocking pool, a panic in the analyser also becomes an
                     // error rather than a promise that never settles, and drops the owner, which
                     // releases the claim.
-                    return tauri::async_runtime::spawn_blocking(move || {
-                        owner.load_or_parse(&|| false)
-                    })
-                    .await?;
+                    return tokio::task::spawn_blocking(move || owner.load_or_parse(&|| false))
+                        .await?;
                 }
                 Claim::Wait(mut waiter) => {
                     let outcome = tokio::time::timeout(takeover_delay, waiter.outcome()).await;
@@ -272,7 +270,10 @@ mod tests {
     use std::{path::Path, sync::Arc, thread, time::Duration};
 
     use super::{Claim, Owner};
-    use crate::{demo::analyser::GameSummary, tests::SummariesFixture as Fixture};
+    use crate::{
+        demo::analyser::GameSummary,
+        tests::{SummariesFixture as Fixture, runtime},
+    };
 
     impl Fixture {
         fn owner(&self, path: &Path) -> Owner {
@@ -322,7 +323,7 @@ mod tests {
         let mut waiter = fixture.waiter(&path);
         drop(owner);
 
-        let outcome = tauri::async_runtime::block_on(waiter.outcome());
+        let outcome = runtime().block_on(waiter.outcome());
         assert!(outcome.unwrap().is_ok());
     }
 
@@ -347,7 +348,7 @@ mod tests {
         let mut waiter = fixture.waiter(&path);
         drop(owner);
 
-        assert!(tauri::async_runtime::block_on(waiter.outcome()).is_none());
+        assert!(runtime().block_on(waiter.outcome()).is_none());
         drop(fixture.owner(&path));
     }
 
@@ -387,12 +388,13 @@ mod tests {
         let path = fixture.cached_demo("a.dem");
 
         let owner = fixture.owner(&path);
+        let runtime = runtime();
         let summaries = Arc::clone(&fixture.summaries);
-        let get = tauri::async_runtime::spawn(async move { summaries.get(path).await });
+        let get = runtime.spawn(async move { summaries.get(path).await });
 
         owner.load_or_parse(&|| false).unwrap();
 
-        let summary = tauri::async_runtime::block_on(get).unwrap().unwrap();
+        let summary = runtime.block_on(get).unwrap().unwrap();
         assert_eq!(*summary, GameSummary::default());
     }
 
@@ -410,9 +412,8 @@ mod tests {
         });
 
         let summaries = Arc::clone(&fixture.summaries);
-        let summary = tauri::async_runtime::block_on(
-            summaries.get_with_takeover_delay(path.clone(), Duration::from_millis(50)),
-        );
+        let summary = runtime()
+            .block_on(summaries.get_with_takeover_delay(path.clone(), Duration::from_millis(50)));
 
         assert!(matches!(
             background.join().unwrap(),

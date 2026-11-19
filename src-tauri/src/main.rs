@@ -3,35 +3,20 @@
     windows_subsystem = "windows"
 )]
 
-use std::sync::Arc;
-
 use clap::Parser;
+use fragbook_core::Backend;
 use log::LevelFilter;
-use tauri::{Emitter, Manager, async_runtime::Mutex};
+use tauri::{Emitter, Manager};
 use tauri_plugin_log::{
     Target, TargetKind,
     fern::colors::{Color, ColoredLevelConfig},
 };
 use tauri_plugin_window_state::StateFlags;
 
-use background_analysis::BackgroundAnalysis;
 use cli::Args;
-use demo_cache::DemoMetadataCache;
-use game_summaries::GameSummaries;
-use parsed_demo_cache::ParsedDemoCache;
 
-mod background_analysis;
 mod cli;
 mod commands;
-mod demo;
-mod demo_cache;
-mod disk_cache;
-mod game_summaries;
-mod parsed_demo_cache;
-mod thread_priority;
-
-#[cfg(test)]
-mod tests;
 
 fn build_log_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     const COLORS: ColoredLevelConfig = ColoredLevelConfig {
@@ -64,22 +49,6 @@ fn build_log_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
             ));
         })
         .build()
-}
-
-/// Removes stale parsed-demo cache entries, on a thread of its own at a low priority
-fn clean_up_in_background(game_summaries: Arc<GameSummaries>) -> std::io::Result<()> {
-    thread_priority::spawn_background("cache-cleanup".into(), move || {
-        match game_summaries.cache().clean_up() {
-            Ok(counts) => log::info!(
-                "Cleaned up the parsed-demo cache: kept {}, removed {}",
-                counts.kept,
-                counts.removed
-            ),
-            Err(error) => log::error!("Could not clean up the parsed-demo cache: {error}"),
-        }
-    })?;
-
-    Ok(())
 }
 
 fn main() {
@@ -118,29 +87,12 @@ fn main() {
                 .app_cache_dir()
                 .map_err(|error| format!("Failed to resolve cache directory: {error}"))?;
 
-            // Debug builds keep their own entries. Their version differs from an installed
-            // release's, so each would otherwise delete the other's entries as stale.
-            let parsed_dir = if cfg!(debug_assertions) {
-                "parsed-dev"
-            } else {
-                "parsed"
-            };
-            let game_summaries = Arc::new(GameSummaries::new(ParsedDemoCache::new(
-                cache_path.join(parsed_dir),
-            )));
-            clean_up_in_background(Arc::clone(&game_summaries))?;
-
             let app_handle = app.handle().clone();
-            app.manage(BackgroundAnalysis::start(
-                Arc::clone(&game_summaries),
-                move |progress| {
-                    if let Err(error) = app_handle.emit("background-analysis-progress", progress) {
-                        log::warn!("Could not report background analysis progress: {error}");
-                    }
-                },
-            )?);
-            app.manage(game_summaries);
-            app.manage(Arc::new(Mutex::new(DemoMetadataCache::new())));
+            app.manage(Backend::start(&cache_path, move |progress| {
+                if let Err(error) = app_handle.emit("background-analysis-progress", progress) {
+                    log::warn!("Could not report background analysis progress: {error}");
+                }
+            })?);
 
             Ok(())
         })

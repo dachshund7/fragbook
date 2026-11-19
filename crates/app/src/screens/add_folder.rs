@@ -134,7 +134,7 @@ mod tests {
         assert_eq!(dialog.label_error(&listed), None);
         assert_eq!(
             dialog.path_error(&listed),
-            Some("A demo directory with this path already exists")
+            Some("A demo folder with this path already exists")
         );
 
         dialog.update(Msg::Label(String::new()), &listed);

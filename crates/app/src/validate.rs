@@ -40,7 +40,7 @@ pub fn demo_dir_label(label: &str, demo_dirs: &[DemoDir]) -> Result<(), &'static
     if label.is_empty() {
         Err("Label cannot be empty")
     } else if demo_dirs.iter().any(|dir| dir.label == label) {
-        Err("A demo directory with this label already exists")
+        Err("A demo folder with this label already exists")
     } else {
         Ok(())
     }
@@ -54,7 +54,7 @@ pub fn demo_dir_path(path: &str, demo_dirs: &[DemoDir]) -> Result<(), &'static s
     if path.is_empty() {
         Err("Path cannot be empty")
     } else if demo_dirs.iter().any(|dir| dir.path == path) {
-        Err("A demo directory with this path already exists")
+        Err("A demo folder with this path already exists")
     } else {
         Ok(())
     }

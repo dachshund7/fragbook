@@ -5,7 +5,9 @@ template $FragbookDemoRow: Gtk.Box {
   margin-top: 6;
   margin-bottom: 6;
   margin-start: 6;
-  margin-end: 6;
+  // Clear of the list's overlay scrollbar, about 14 pixels wide while hovered, so that it doesn't
+  // cover the menu button
+  margin-end: 18;
 
   styles [
     "demo-row",

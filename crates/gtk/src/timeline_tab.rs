@@ -212,6 +212,7 @@ impl Timeline {
             let check = gtk::CheckButton::new();
             let row = adw::ActionRow::builder()
                 .title(name.as_str())
+                .title_lines(1)
                 .use_markup(false)
                 .activatable_widget(&check)
                 .build();
@@ -258,10 +259,12 @@ fn factory(
             .css_classes(["tick", "dim-label"])
             .build();
         let content = gtk::Box::builder().hexpand(true).build();
+        // Wider at the end, where kill rows end in the victim's name: the scrolled window's
+        // overlay scrollbar takes about 14 pixels there while hovered
         let row = gtk::Box::builder()
             .spacing(12)
             .margin_start(12)
-            .margin_end(12)
+            .margin_end(24)
             .build();
         row.append(&tick);
         row.append(&content);

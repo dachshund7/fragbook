@@ -1,0 +1,144 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $FragbookDemoListPage: Adw.NavigationPage {
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      title-widget: Adw.Clamp {
+        maximum-size: 600;
+        tightening-threshold: 400;
+
+        child: Gtk.Entry search {
+          hexpand: true;
+          placeholder-text: "Search…";
+          primary-icon-name: "system-search-symbolic";
+        };
+      };
+
+      [end]
+      $FragbookHeaderEnd header_end {}
+
+      [end]
+      Gtk.MenuButton sort_button {
+        icon-name: "view-sort-descending-symbolic";
+        tooltip-text: "Sort";
+      }
+
+      [end]
+      Gtk.Button {
+        icon-name: "folder-open-symbolic";
+        tooltip-text: "Open Folder";
+        action-name: "list.open-folder";
+      }
+    }
+
+    content: Gtk.Stack stack {
+      Gtk.StackPage {
+        name: "loading";
+
+        child: Gtk.Spinner {
+          spinning: true;
+          halign: center;
+          valign: center;
+          width-request: 32;
+          height-request: 32;
+        };
+      }
+
+      Gtk.StackPage {
+        name: "error";
+
+        child: Adw.StatusPage error_page {
+          icon-name: "dialog-error-symbolic";
+          title: "Could Not List the Demos";
+
+          child: Gtk.Button {
+            label: "_Try Again";
+            use-underline: true;
+            halign: center;
+            action-name: "list.retry";
+
+            styles [
+              "pill",
+            ]
+          };
+        };
+      }
+
+      Gtk.StackPage {
+        name: "empty";
+
+        child: Adw.StatusPage empty_page {
+          icon-name: "folder-symbolic";
+          title: "No Demos";
+        };
+      }
+
+      Gtk.StackPage {
+        name: "list";
+
+        child: Gtk.ScrolledWindow {
+          hscrollbar-policy: never;
+
+          child: Gtk.ListView list_view {
+            single-click-activate: true;
+
+            styles [
+              "demo-list",
+            ]
+          };
+        };
+      }
+    };
+
+    [bottom]
+    Gtk.ActionBar bottom_bar {
+      [start]
+      Gtk.Label totals {}
+
+      [start]
+      Gtk.Label selected {
+        styles [
+          "heading",
+        ]
+      }
+
+      [start]
+      Gtk.Label progress {
+        styles [
+          "dim-label",
+        ]
+      }
+
+      [end]
+      Gtk.Button cancel {
+        label: "Cancel";
+        action-name: "list.deselect-all";
+      }
+
+      [end]
+      Gtk.Button delete_selected {
+        label: "_Delete…";
+        use-underline: true;
+        action-name: "list.delete-selected";
+
+        styles [
+          "destructive-action",
+        ]
+      }
+
+      [end]
+      Gtk.Button tag_selected {
+        label: "_Tags…";
+        use-underline: true;
+        action-name: "list.tag-selected";
+      }
+
+      [end]
+      Gtk.Button select_all {
+        use-underline: true;
+      }
+    }
+  };
+}

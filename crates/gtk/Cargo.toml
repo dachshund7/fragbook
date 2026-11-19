@@ -1,0 +1,28 @@
+[package]
+name = "fragbook-gtk"
+description = "Fragbook's app for Linux, in GTK 4 and libadwaita"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "fragbook"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+# Elsewhere the crate builds a stub, so that `cargo clippy --workspace` works on every platform
+[target.'cfg(target_os = "linux")'.dependencies]
+# GNOME 46, as Ubuntu 24.04 has: libadwaita 1.5 and GTK 4.14
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+async-channel = "2.5"
+clap = { version = "4.5", features = ["derive"] }
+fragbook-app = { path = "../app" }
+fragbook-assets = { path = "../assets" }
+fragbook-core = { path = "../core" }
+gtk = { package = "gtk4", version = "0.11", features = ["gnome_46"] }
+log = "0.4"
+tokio = { version = "1.43", features = ["sync"] }

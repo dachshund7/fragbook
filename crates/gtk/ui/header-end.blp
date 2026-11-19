@@ -1,0 +1,84 @@
+using Gtk 4.0;
+
+// What every page's header bar ends with: the RCON indicator, then the main menu
+template $FragbookHeaderEnd: Gtk.Box {
+  spacing: 6;
+
+  Gtk.MenuButton rcon_button {
+    icon-name: "network-wired-symbolic";
+
+    popover: Gtk.Popover rcon_popover {
+      child: Gtk.Box {
+        orientation: vertical;
+        spacing: 8;
+        margin-top: 6;
+        margin-bottom: 6;
+        margin-start: 6;
+        margin-end: 6;
+
+        Gtk.Label status {
+          xalign: 0;
+
+          styles [
+            "heading",
+          ]
+        }
+
+        Gtk.Label reason {
+          xalign: 0;
+          wrap: true;
+          max-width-chars: 40;
+          selectable: true;
+        }
+
+        Gtk.Label help {
+          xalign: 0;
+          wrap: true;
+          max-width-chars: 40;
+
+          styles [
+            "dim-label",
+          ]
+        }
+
+        Gtk.Button set_up {
+          label: "Set Up RCON";
+          action-name: "win.rcon-setup";
+          halign: start;
+        }
+
+        Gtk.LinkButton {
+          uri: "https://github.com/DemomanApp/DemoMan/wiki/All-about-the-RCON-connection-feature";
+          label: "What is this?";
+          halign: end;
+        }
+      };
+    };
+  }
+
+  Gtk.MenuButton {
+    icon-name: "open-menu-symbolic";
+    tooltip-text: "Main Menu";
+    primary: true;
+    menu-model: main_menu;
+  }
+}
+
+menu main_menu {
+  section {
+    item {
+      label: "_Settings";
+      action: "win.settings";
+    }
+
+    item {
+      label: "Set Up _RCON";
+      action: "win.rcon-setup";
+    }
+
+    item {
+      label: "_About Fragbook";
+      action: "win.about";
+    }
+  }
+}

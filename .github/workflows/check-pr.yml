@@ -12,7 +12,8 @@ on:
 jobs:
   check:
     name: Check PR
-    runs-on: ubuntu-latest
+    # Pinned: the GTK app's minimum GTK and libadwaita are this release's (GNOME 46)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -34,7 +35,28 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            gir1.2-gtk-4.0 \
+            gir1.2-adw-1 \
+            gir1.2-girepository-2.0 \
+            python3-gi
+
+      # The release crates/gtk/build.rs pins; Ubuntu 24.04 packages 0.12.0. It runs from its
+      # source tree, with the config.py its meson build would generate.
+      - name: Install blueprint-compiler
+        run: |
+          version=0.22.2
+          curl -sSfL -o blueprint-compiler.tar.gz \
+            "https://gitlab.gnome.org/GNOME/blueprint-compiler/-/archive/v$version/blueprint-compiler-v$version.tar.gz"
+          echo "ba4dddeb22a1929ed5987e74cb69c592e22bc74f0c04cfdb9028b907cf688af6  blueprint-compiler.tar.gz" \
+            | sha256sum --check
+          dir="$RUNNER_TEMP/blueprint-compiler"
+          mkdir -p "$dir"
+          tar xzf blueprint-compiler.tar.gz --strip-components=1 -C "$dir"
+          printf 'VERSION = "%s"\nDATADIR = ""\n' "$version" > "$dir/blueprintcompiler/config.py"
+          echo "BLUEPRINT_COMPILER=$dir/blueprint-compiler.py" >> "$GITHUB_ENV"
 
       - name: install frontend dependencies
         run: npm clean-install

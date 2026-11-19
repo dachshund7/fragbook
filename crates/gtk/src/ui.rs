@@ -1,0 +1,324 @@
+//! The views of the app's state: the window and its pages, which follow the model's stack, and
+//! the dialogs that belong to no page
+//!
+//! Each page carries its ID as its tag, so that a page the toolkit pops (the back button,
+//! Escape, a swipe) can be reported as [`Msg::Popped`].
+
+use std::{
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use adw::prelude::*;
+use async_channel::Sender;
+use fragbook_app::{
+    screens::{App, Effect, Msg, Page, PageId, Target, UiEffect, add_folder},
+    services::Services,
+};
+use gtk::{gio, glib};
+
+use crate::{demo_list::DemoListView, dialogs, folders::Folders, images::Images, window::Window};
+
+enum PageView {
+    Folders(Folders),
+    DemoList(Box<DemoListView>),
+}
+
+impl PageView {
+    fn page(&self) -> &adw::NavigationPage {
+        match self {
+            Self::Folders(folders) => folders.page(),
+            Self::DemoList(list) => list.page(),
+        }
+    }
+}
+
+pub struct Ui {
+    services: Rc<Services>,
+    sender: Sender<Msg>,
+    window: Window,
+    images: Rc<Images>,
+    pages: Vec<(PageId, PageView)>,
+    add_folder: Option<dialogs::AddFolderView>,
+    first_launch_asked: bool,
+    /// The deadline the timer is set for, and its source
+    timer: Option<(Instant, glib::SourceId)>,
+}
+
+impl Ui {
+    pub fn new(gtk_app: &adw::Application, services: Rc<Services>, sender: Sender<Msg>) -> Self {
+        let window = Window::new(gtk_app);
+        add_window_actions(&window, &sender);
+
+        window.navigation().connect_popped({
+            let sender = sender.clone();
+            move |_navigation, page| {
+                if let Some(id) = page.tag().and_then(|tag| tag.parse().ok()) {
+                    let _closed = sender.try_send(Msg::Popped(id));
+                }
+            }
+        });
+
+        Self {
+            services,
+            sender,
+            window,
+            images: Rc::new(Images::default()),
+            pages: Vec::new(),
+            add_folder: None,
+            first_launch_asked: false,
+            timer: None,
+        }
+    }
+
+    pub fn present(&self) {
+        self.window.present();
+    }
+
+    pub fn settings_moved_aside(&self, path: &Path) {
+        dialogs::settings_moved_aside(path, self.window.upcast_ref());
+    }
+
+    pub fn render(&mut self, app: &App) {
+        self.render_stack(app);
+
+        let context = app.context();
+        for (id, view) in &mut self.pages {
+            match (view, app.page(*id)) {
+                (PageView::Folders(folders), Some(Page::Folders)) => {
+                    folders.render(&context.settings.demo_dirs);
+                    folders.header_end().render(&context.rcon);
+                }
+                (PageView::DemoList(view), Some(Page::DemoList(list))) => {
+                    view.render(list, context);
+                    view.header_end().render(&context.rcon);
+                }
+                _ => {}
+            }
+        }
+
+        match (&self.add_folder, app.add_folder()) {
+            (None, Some(model)) => {
+                let sender = self.sender.clone();
+                let view =
+                    dialogs::AddFolderView::new(model, self.window.upcast_ref(), move |msg| {
+                        let _closed = sender.try_send(Msg::AddFolder(msg));
+                    });
+                view.render(model, &context.settings.demo_dirs);
+                self.add_folder = Some(view);
+            }
+            (Some(view), Some(model)) => view.render(model, &context.settings.demo_dirs),
+            (Some(view), None) => {
+                view.close();
+                self.add_folder = None;
+            }
+            (None, None) => {}
+        }
+
+        if let Some(imported) = app.first_launch_import()
+            && !self.first_launch_asked
+        {
+            self.first_launch_asked = true;
+            let sender = self.sender.clone();
+            dialogs::first_launch(imported, self.window.upcast_ref(), move |import| {
+                let _closed = sender.try_send(Msg::FirstLaunch { import });
+            });
+        }
+    }
+
+    /// Pops the pages the model no longer has and pushes the new ones
+    fn render_stack(&mut self, app: &App) {
+        let navigation = self.window.navigation();
+        let model = app.pages();
+        let kept = self
+            .pages
+            .iter()
+            .zip(model)
+            .take_while(|((view_id, _view), (model_id, _page))| view_id == model_id)
+            .count();
+
+        if kept < self.pages.len() {
+            self.pages.truncate(kept);
+            if let Some((_id, view)) = self.pages.last() {
+                navigation.pop_to_page(view.page());
+            }
+        }
+
+        let first_render = self.pages.is_empty();
+        for (id, page) in model.get(kept..).unwrap_or_default() {
+            let view = match page {
+                Page::Folders => PageView::Folders(Folders::new(self.sender.clone())),
+                Page::DemoList(list) => PageView::DemoList(Box::new(DemoListView::new(
+                    *id,
+                    list,
+                    self.sender.clone(),
+                    &self.images,
+                ))),
+            };
+            view.page().set_tag(Some(&id.to_string()));
+            if !first_render {
+                navigation.push(view.page());
+            }
+            self.pages.push((*id, view));
+        }
+
+        // The pages a launch starts with appear at once, without an animation
+        if first_render {
+            let pages: Vec<adw::NavigationPage> = self
+                .pages
+                .iter()
+                .map(|(_id, view)| view.page().clone())
+                .collect();
+            navigation.replace(&pages);
+        }
+    }
+
+    pub fn run(&self, effect: Effect) {
+        match effect {
+            Effect::Request { target, request } => {
+                let reply = self.services.run(request);
+                let sender = self.sender.clone();
+                glib::spawn_future_local(async move {
+                    match reply.await {
+                        Ok(reply) => {
+                            let _closed = sender.send(Msg::Reply(target, reply)).await;
+                        }
+                        Err(error) => log::error!("A request failed: {error}"),
+                    }
+                });
+            }
+            Effect::Ui { target, effect } => self.run_ui(target, effect),
+        }
+    }
+
+    fn run_ui(&self, target: Target, effect: UiEffect) {
+        let window = &self.window;
+        let log_error = |what: &'static str| {
+            move |result: Result<(), glib::Error>| {
+                if let Err(error) = result {
+                    log::error!("Could not {what}: {error}");
+                }
+            }
+        };
+
+        match effect {
+            UiEffect::Copy(text) => window.clipboard().set_text(&text),
+            UiEffect::OpenUri(uri) => gtk::UriLauncher::new(&uri).launch(
+                Some(window),
+                gio::Cancellable::NONE,
+                log_error("open a link"),
+            ),
+            UiEffect::OpenFolder(path) => {
+                gtk::FileLauncher::new(Some(&gio::File::for_path(path))).launch(
+                    Some(window),
+                    gio::Cancellable::NONE,
+                    log_error("open the folder"),
+                );
+            }
+            UiEffect::ShowInFolder(path) => {
+                gtk::FileLauncher::new(Some(&gio::File::for_path(path))).open_containing_folder(
+                    Some(window),
+                    gio::Cancellable::NONE,
+                    log_error("show the demo in its folder"),
+                );
+            }
+            UiEffect::PickFolder => self.pick_folder(),
+            UiEffect::SetSearchText { text, caret } => {
+                if let Target::Page(id) = target
+                    && let Some((_id, PageView::DemoList(view))) =
+                        self.pages.iter().find(|(page_id, _view)| *page_id == id)
+                {
+                    view.set_search_text(&text, caret);
+                }
+            }
+            UiEffect::Notify(text) => window.toasts().add_toast(adw::Toast::new(&text)),
+        }
+    }
+
+    fn pick_folder(&self) {
+        let start = fragbook_app::settings::tf2_demo_dir()
+            .map(|dir| gio::File::for_path(dir.path))
+            .or_else(|| glib::home_dir().to_str().map(gio::File::for_path));
+        let dialog = gtk::FileDialog::builder()
+            .title("Choose a Demo Folder")
+            .modal(true)
+            .build();
+        if let Some(start) = &start {
+            dialog.set_initial_folder(Some(start));
+        }
+
+        let sender = self.sender.clone();
+        dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            let path = match result {
+                Ok(folder) => folder
+                    .path()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                Err(error) => {
+                    if !error.matches(gtk::DialogError::Dismissed) {
+                        log::error!("Could not choose a folder: {error}");
+                    }
+                    None
+                }
+            };
+            let _closed = sender.try_send(Msg::AddFolder(add_folder::Msg::Picked(path)));
+        });
+    }
+
+    /// Sets the timer to send [`Msg::Tick`] at `deadline`
+    pub fn schedule(&mut self, deadline: Option<Instant>) {
+        let now = Instant::now();
+        if let Some((at, source)) = self.timer.take() {
+            // A timer whose time has come has fired, or will in a moment, and removed itself.
+            // An extra tick does no harm.
+            if at > now {
+                if Some(at) == deadline {
+                    self.timer = Some((at, source));
+                    return;
+                }
+                source.remove();
+            }
+        }
+        let Some(deadline) = deadline else {
+            return;
+        };
+
+        // GLib counts in milliseconds, rounding down
+        let delay = deadline.saturating_duration_since(now) + Duration::from_millis(1);
+        let sender = self.sender.clone();
+        let source = glib::timeout_add_local_once(delay, move || {
+            let _closed = sender.try_send(Msg::Tick);
+        });
+        self.timer = Some((deadline, source));
+    }
+}
+
+/// The `win.*` actions of the main menu and the folder page
+fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
+    let add_folder = gio::SimpleAction::new("add-folder", None);
+    add_folder.connect_activate({
+        let sender = sender.clone();
+        move |_action, _parameter| {
+            let _closed = sender.try_send(Msg::AddFolder(add_folder::Msg::Open));
+        }
+    });
+    window.add_action(&add_folder);
+
+    let about = gio::SimpleAction::new("about", None);
+    about.connect_activate({
+        let window = window.downgrade();
+        move |_action, _parameter| {
+            if let Some(window) = window.upgrade() {
+                crate::dialogs::about(window.upcast_ref());
+            }
+        }
+    });
+    window.add_action(&about);
+
+    // Their pages come with the next commits
+    for name in ["settings", "rcon-setup"] {
+        let action = gio::SimpleAction::new(name, None);
+        action.set_enabled(false);
+        window.add_action(&action);
+    }
+}

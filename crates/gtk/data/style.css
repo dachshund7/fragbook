@@ -1,0 +1,41 @@
+/* Loaded by libadwaita from the resources. Colours come from the theme, so that they follow
+   light and dark. */
+
+.demo-row check {
+  opacity: 0;
+}
+
+.demo-row:hover check,
+.demo-row check:checked {
+  opacity: 1;
+}
+
+.demo-row.selected-demo {
+  border-radius: 8px;
+  background-color: alpha(@accent_bg_color, 0.15);
+  box-shadow: 0 0 0 2px @accent_bg_color;
+}
+
+.thumbnail {
+  border-radius: 6px;
+}
+
+.no-thumbnail {
+  border: 1px solid alpha(currentColor, 0.15);
+  border-radius: 6px;
+}
+
+.tag {
+  border-radius: 999px;
+  padding: 1px 8px;
+  background-color: alpha(currentColor, 0.1);
+  font-size: smaller;
+}
+
+actionbar.selection-mode > revealer > box {
+  background-color: alpha(@accent_bg_color, 0.2);
+}
+
+.search-filter {
+  border-radius: 4px;
+}

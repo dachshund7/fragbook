@@ -1,0 +1,704 @@
+//! The demos of one folder
+//!
+//! The list is a `gtk::ListView` over a `gio::ListStore` of [`DemoItem`]s. A new list replaces
+//! only the items between the unchanged ends, so GTK keeps the rows and the scroll position
+//! around them. Rows follow their item's `selected` property.
+
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+use adw::{prelude::*, subclass::prelude::*};
+use async_channel::Sender;
+use fragbook_app::{
+    format,
+    list::{self, SORT_KEYS, Sort},
+    screens::{
+        Context, Msg, PageId, PageMsg,
+        demo_list::{self, DemoList},
+        dialogs as dialog_model,
+    },
+    selection::Selection,
+};
+use fragbook_core::demo::{Demo, DemoEventType};
+use gtk::{gdk, gio, glib};
+
+use crate::{
+    demo_item::DemoItem,
+    dialogs::{self, DemoDialog},
+    header::HeaderEnd,
+    images::Images,
+    search::{self, Search},
+};
+
+mod imp {
+    use adw::subclass::prelude::*;
+    use gtk::{CompositeTemplate, glib};
+
+    #[derive(CompositeTemplate, Default)]
+    #[template(resource = "/io/github/dachshund7/Fragbook/ui/demo-list.ui")]
+    pub struct DemoListPage {
+        #[template_child]
+        pub header_end: gtk::TemplateChild<crate::header::HeaderEnd>,
+        #[template_child]
+        pub search: gtk::TemplateChild<gtk::Entry>,
+        #[template_child]
+        pub sort_button: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub stack: gtk::TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub error_page: gtk::TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub empty_page: gtk::TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub list_view: gtk::TemplateChild<gtk::ListView>,
+        #[template_child]
+        pub bottom_bar: gtk::TemplateChild<gtk::ActionBar>,
+        #[template_child]
+        pub totals: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub selected: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub progress: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub select_all: gtk::TemplateChild<gtk::Button>,
+        #[template_child]
+        pub tag_selected: gtk::TemplateChild<gtk::Button>,
+        #[template_child]
+        pub delete_selected: gtk::TemplateChild<gtk::Button>,
+        #[template_child]
+        pub cancel: gtk::TemplateChild<gtk::Button>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for DemoListPage {
+        const NAME: &'static str = "FragbookDemoListPage";
+        type Type = super::DemoListPage;
+        type ParentType = adw::NavigationPage;
+
+        fn class_init(class: &mut Self::Class) {
+            <crate::header::HeaderEnd as glib::prelude::StaticTypeExt>::ensure_type();
+            class.bind_template();
+        }
+
+        fn instance_init(obj: &glib::subclass::InitializingObject<Self>) {
+            obj.init_template();
+        }
+    }
+
+    impl ObjectImpl for DemoListPage {}
+    impl WidgetImpl for DemoListPage {}
+    impl NavigationPageImpl for DemoListPage {}
+
+    #[derive(CompositeTemplate, Default)]
+    #[template(resource = "/io/github/dachshund7/Fragbook/ui/demo-row.ui")]
+    pub struct DemoRow {
+        #[template_child]
+        pub check: gtk::TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        pub thumbnail_stack: gtk::TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub thumbnail: gtk::TemplateChild<gtk::Picture>,
+        #[template_child]
+        pub map: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub name: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub stv: gtk::TemplateChild<gtk::Image>,
+        #[template_child]
+        pub tags: gtk::TemplateChild<gtk::Box>,
+        #[template_child]
+        pub client: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub time: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub bookmarks: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub menu: gtk::TemplateChild<gtk::MenuButton>,
+        /// The item shown, and its `notify::selected` handler
+        pub bound: std::cell::RefCell<Option<(super::DemoItem, glib::SignalHandlerId)>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for DemoRow {
+        const NAME: &'static str = "FragbookDemoRow";
+        type Type = super::DemoRow;
+        type ParentType = gtk::Box;
+
+        fn class_init(class: &mut Self::Class) {
+            class.bind_template();
+        }
+
+        fn instance_init(obj: &glib::subclass::InitializingObject<Self>) {
+            obj.init_template();
+        }
+    }
+
+    impl ObjectImpl for DemoRow {}
+    impl WidgetImpl for DemoRow {}
+    impl BoxImpl for DemoRow {}
+}
+
+glib::wrapper! {
+    pub struct DemoListPage(ObjectSubclass<imp::DemoListPage>)
+        @extends adw::NavigationPage, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+glib::wrapper! {
+    pub struct DemoRow(ObjectSubclass<imp::DemoRow>)
+        @extends gtk::Box, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
+impl DemoRow {
+    fn bind(&self, item: &DemoItem, images: &Images) {
+        let imp = self.imp();
+        let Some(demo) = item.demo() else {
+            return;
+        };
+
+        let thumbnail = images.thumbnail(&demo.map_name);
+        imp.thumbnail.set_paintable(thumbnail.as_ref());
+        imp.thumbnail_stack
+            .set_visible_child_name(if thumbnail.is_some() {
+                "thumbnail"
+            } else {
+                "none"
+            });
+        imp.map.set_label(&demo.map_name);
+        imp.name.set_label(&demo.name);
+        imp.stv.set_visible(demo.is_stv);
+        imp.client.set_label(&demo.client_name);
+        imp.client.set_visible(!demo.is_stv);
+        imp.time.set_label(&format!(
+            "{} · {}",
+            format_date(demo.birthtime),
+            format::duration(f64::from(demo.playback_time))
+        ));
+
+        while let Some(child) = imp.tags.first_child() {
+            imp.tags.remove(&child);
+        }
+        let (shown, more) = list::tag_badges(&demo.tags);
+        for tag in shown {
+            imp.tags.append(
+                &gtk::Label::builder()
+                    .label(tag)
+                    .css_classes(["tag"])
+                    .build(),
+            );
+        }
+        if let Some(more) = more {
+            imp.tags.append(
+                &gtk::Label::builder()
+                    .label(more)
+                    .css_classes(["dim-label"])
+                    .build(),
+            );
+        }
+
+        imp.bookmarks
+            .set_label(&list::bookmark_count(demo.events.len()));
+        imp.bookmarks.set_tooltip_text(
+            (!demo.events.is_empty())
+                .then(|| bookmark_tooltip(demo))
+                .as_deref(),
+        );
+
+        imp.menu.set_menu_model(Some(&row_menu(&demo.path)));
+
+        self.show_selected(item.selected());
+        let handler = item.connect_selected_notify({
+            let row = self.downgrade();
+            move |item| {
+                if let Some(row) = row.upgrade() {
+                    row.show_selected(item.selected());
+                }
+            }
+        });
+        if let Some((old, handler)) = imp.bound.replace(Some((item.clone(), handler))) {
+            old.disconnect(handler);
+        }
+    }
+
+    fn unbind(&self) {
+        if let Some((item, handler)) = self.imp().bound.take() {
+            item.disconnect(handler);
+        }
+    }
+
+    /// Styles the row itself: the list's widget around it must not be touched while the list
+    /// binds it, or GTK crashes (GTK 4.22, in `gtk_widget_set_state_flags`)
+    fn show_selected(&self, selected: bool) {
+        self.imp().check.set_active(selected);
+        if selected {
+            self.add_css_class("selected-demo");
+        } else {
+            self.remove_css_class("selected-demo");
+        }
+    }
+}
+
+/// The date and time in the user's locale
+fn format_date(unix_time: u64) -> String {
+    i64::try_from(unix_time)
+        .ok()
+        .and_then(|time| glib::DateTime::from_unix_local(time).ok())
+        .and_then(|time| time.format("%c").ok())
+        .map_or_default(Into::into)
+}
+
+fn bookmark_tooltip(demo: &Demo) -> String {
+    demo.events
+        .iter()
+        .map(|event| {
+            let kind = match event.name {
+                DemoEventType::Bookmark => "Bookmark",
+                DemoEventType::Killstreak => "Killstreak",
+            };
+            format!("{kind}: {} (tick {})", event.value, event.tick)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn row_menu(path: &str) -> gio::Menu {
+    let menu = gio::Menu::new();
+    for (label, action) in [
+        ("_Play", "list.play"),
+        ("_Show in Folder", "list.show-in-folder"),
+        ("_Rename…", "list.rename"),
+        ("_Delete…", "list.delete"),
+    ] {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some(action), Some(&path.to_variant()));
+        menu.append_item(&item);
+    }
+
+    menu
+}
+
+/// The menu of sort keys and directions, whose actions hold the sort shown
+fn sort_menu() -> gio::Menu {
+    let keys = gio::Menu::new();
+    for (index, (_key, label)) in (0_u32..).zip(SORT_KEYS) {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some("list.sort-key"), Some(&index.to_variant()));
+        keys.append_item(&item);
+    }
+    let directions = gio::Menu::new();
+    for (label, target) in [("Ascending", false), ("Descending", true)] {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some("list.descending"), Some(&target.to_variant()));
+        directions.append_item(&item);
+    }
+
+    let menu = gio::Menu::new();
+    menu.append_section(Some("Sort By"), &keys);
+    menu.append_section(Some("Sort Direction"), &directions);
+    menu
+}
+
+/// Sends the page's messages
+#[derive(Clone)]
+struct Emit {
+    sender: Sender<Msg>,
+    page: PageId,
+}
+
+impl Emit {
+    fn send(&self, msg: demo_list::Msg) {
+        // Only fails once the loop has ended, with the window
+        let _closed = self
+            .sender
+            .try_send(Msg::Page(self.page, PageMsg::DemoList(msg)));
+    }
+}
+
+/// The page and what it shows
+pub struct DemoListView {
+    page: DemoListPage,
+    search: Search,
+    store: gio::ListStore,
+    /// The demos in the store
+    shown: Arc<[Arc<Demo>]>,
+    /// The revision of the list the store holds, for selection clicks
+    revision: Rc<Cell<u64>>,
+    shown_selection: Option<Selection>,
+    sort_key: gio::SimpleAction,
+    descending: gio::SimpleAction,
+    dialog: Option<DemoDialog>,
+    send_dialog: Rc<dyn Fn(dialog_model::Msg)>,
+}
+
+impl DemoListView {
+    pub fn new(id: PageId, list: &DemoList, sender: Sender<Msg>, images: &Rc<Images>) -> Self {
+        let page: DemoListPage = glib::Object::new();
+        page.set_title(&list.dir().label);
+        let imp = page.imp();
+        let emit = Emit { sender, page: id };
+
+        let search = Search::new(&imp.search, {
+            let emit = emit.clone();
+            move |event| {
+                emit.send(match event {
+                    search::Event::Edited { text, caret } => demo_list::Msg::Edited { text, caret },
+                    search::Event::Suggest(index) => demo_list::Msg::Suggest(index),
+                });
+            }
+        });
+
+        let store = gio::ListStore::new::<DemoItem>();
+        let revision = Rc::new(Cell::new(0));
+        imp.list_view
+            .set_model(Some(&gtk::NoSelection::new(Some(store.clone()))));
+        imp.list_view
+            .set_factory(Some(&factory(&emit, &revision, images)));
+        imp.list_view.connect_activate({
+            let emit = emit.clone();
+            let store = store.clone();
+            move |_view, position| {
+                if let Some(demo) = store.item(position).and_downcast::<DemoItem>()
+                    && let Some(demo) = demo.demo()
+                {
+                    emit.send(demo_list::Msg::Open(demo.path.clone()));
+                }
+            }
+        });
+
+        let (sort_key, descending) = add_actions(&page, &emit);
+        imp.sort_button.set_menu_model(Some(&sort_menu()));
+
+        let send_dialog: Rc<dyn Fn(dialog_model::Msg)> = Rc::new({
+            let emit = emit.clone();
+            move |msg| emit.send(demo_list::Msg::Dialog(msg))
+        });
+
+        Self {
+            page,
+            search,
+            store,
+            shown: Arc::new([]),
+            revision,
+            shown_selection: None,
+            sort_key,
+            descending,
+            dialog: None,
+            send_dialog,
+        }
+    }
+
+    pub fn page(&self) -> &adw::NavigationPage {
+        self.page.upcast_ref()
+    }
+
+    pub fn header_end(&self) -> HeaderEnd {
+        self.page.imp().header_end.get()
+    }
+
+    pub fn set_search_text(&self, text: &str, caret: usize) {
+        self.search.set_text(text, caret);
+    }
+
+    pub fn render(&mut self, list: &DemoList, context: &Context) {
+        let imp = self.page.imp();
+
+        self.search.render(list.tokens(), list.suggestions());
+        self.render_sort(list.sort());
+
+        let visible = if let Some(error) = list.error() {
+            imp.error_page.set_description(Some(error));
+            "error"
+        } else if list.revision() == 0 {
+            "loading"
+        } else if list.demos().is_empty() {
+            imp.empty_page
+                .set_description(Some(if list.tokens().is_empty() {
+                    "This folder has no demos"
+                } else {
+                    "No demos match the search"
+                }));
+            "empty"
+        } else {
+            "list"
+        };
+        imp.stack.set_visible_child_name(visible);
+
+        if !Arc::ptr_eq(&self.shown, list.demos()) {
+            splice(&self.store, &self.shown, list.demos());
+            self.shown = Arc::clone(list.demos());
+        }
+        self.revision.set(list.revision());
+        if self.shown_selection.as_ref() != Some(list.selection()) {
+            for (position, selected) in
+                (0..self.store.n_items()).map(|position| (position, usize::try_from(position).ok()))
+            {
+                let selected = selected.is_some_and(|index| list.selection().is_selected(index));
+                if let Some(item) = self.store.item(position).and_downcast::<DemoItem>()
+                    && item.selected() != selected
+                {
+                    item.set_selected(selected);
+                }
+            }
+            self.shown_selection = Some(list.selection().clone());
+        }
+
+        self.render_bottom_bar(list, context);
+
+        dialogs::render_demo_dialog(
+            &mut self.dialog,
+            list.dialog(),
+            context.settings.skip_trash,
+            self.page.upcast_ref(),
+            &self.send_dialog,
+        );
+    }
+
+    fn render_sort(&self, sort: Sort) {
+        let index = SORT_KEYS
+            .iter()
+            .position(|(key, _label)| *key == sort.key)
+            .and_then(|index| u32::try_from(index).ok())
+            .unwrap_or_default();
+        if self.sort_key.state() != Some(index.to_variant()) {
+            self.sort_key.set_state(&index.to_variant());
+        }
+        if self.descending.state() != Some(sort.descending.to_variant()) {
+            self.descending.set_state(&sort.descending.to_variant());
+        }
+        self.page
+            .imp()
+            .sort_button
+            .set_icon_name(if sort.descending {
+                "view-sort-descending-symbolic"
+            } else {
+                "view-sort-ascending-symbolic"
+            });
+    }
+
+    fn render_bottom_bar(&self, list: &DemoList, context: &Context) {
+        let imp = self.page.imp();
+        let totals = list.totals();
+        let selecting = list.selection().is_active();
+
+        imp.totals.set_label(&totals.label());
+        imp.selected.set_label(&totals.selected_label());
+        imp.selected.set_visible(selecting);
+        let progress = list.progress_text(context);
+        imp.progress
+            .set_label(progress.as_deref().unwrap_or_default());
+        imp.progress.set_visible(progress.is_some());
+
+        if list.selection().all_selected() {
+            imp.select_all.set_label("_Deselect All");
+            imp.select_all.set_action_name(Some("list.deselect-all"));
+        } else {
+            imp.select_all.set_label("Select _All");
+            imp.select_all.set_action_name(Some("list.select-all"));
+        }
+        imp.select_all.set_sensitive(!list.demos().is_empty());
+        for button in [&imp.tag_selected, &imp.delete_selected, &imp.cancel] {
+            button.set_visible(selecting);
+        }
+        if selecting {
+            imp.bottom_bar.add_css_class("selection-mode");
+        } else {
+            imp.bottom_bar.remove_css_class("selection-mode");
+        }
+    }
+}
+
+/// Replaces the items of `store`, which shows `old`, between the ends that `new` shares with it
+fn splice(store: &gio::ListStore, old: &[Arc<Demo>], new: &[Arc<Demo>]) {
+    let prefix = old
+        .iter()
+        .zip(new)
+        .take_while(|(old, new)| Arc::ptr_eq(old, new))
+        .count();
+    let (old_rest, new_rest) = (
+        old.get(prefix..).unwrap_or_default(),
+        new.get(prefix..).unwrap_or_default(),
+    );
+    let suffix = old_rest
+        .iter()
+        .rev()
+        .zip(new_rest.iter().rev())
+        .take_while(|(old, new)| Arc::ptr_eq(old, new))
+        .count();
+
+    let removed = old_rest.len() - suffix;
+    let added: Vec<DemoItem> = new_rest
+        .get(..new_rest.len() - suffix)
+        .unwrap_or_default()
+        .iter()
+        .map(|demo| DemoItem::new(Arc::clone(demo)))
+        .collect();
+    store.splice(
+        u32::try_from(prefix).unwrap_or(u32::MAX),
+        u32::try_from(removed).unwrap_or(u32::MAX),
+        &added,
+    );
+}
+
+fn factory(
+    emit: &Emit,
+    revision: &Rc<Cell<u64>>,
+    images: &Rc<Images>,
+) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+
+    factory.connect_setup({
+        let emit = emit.clone();
+        let revision = Rc::clone(revision);
+        move |_factory, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let row: DemoRow = glib::Object::new();
+
+            // The click selects through the model, which then checks the box
+            let click = gtk::GestureClick::new();
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            click.connect_pressed({
+                let emit = emit.clone();
+                let revision = Rc::clone(&revision);
+                let item = item.downgrade();
+                move |gesture, _presses, _x, _y| {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    let Some(item) = item.upgrade() else {
+                        return;
+                    };
+                    let Ok(index) = usize::try_from(item.position()) else {
+                        return;
+                    };
+                    let shift = gesture
+                        .current_event_state()
+                        .contains(gdk::ModifierType::SHIFT_MASK);
+                    emit.send(demo_list::Msg::Select {
+                        revision: revision.get(),
+                        index,
+                        shift,
+                    });
+                }
+            });
+            row.imp().check.add_controller(click);
+
+            item.set_child(Some(&row));
+        }
+    });
+    factory.connect_bind({
+        let images = Rc::clone(images);
+        move |_factory, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            if let (Some(row), Some(demo)) = (
+                item.child().and_downcast::<DemoRow>(),
+                item.item().and_downcast::<DemoItem>(),
+            ) {
+                row.bind(&demo, &images);
+            }
+        }
+    });
+    factory.connect_unbind(|_factory, item| {
+        if let Some(row) = item
+            .downcast_ref::<gtk::ListItem>()
+            .and_then(|item| item.child().and_downcast::<DemoRow>())
+        {
+            row.unbind();
+        }
+    });
+
+    factory
+}
+
+/// A message about the demo at a path
+type WithPath = fn(String) -> demo_list::Msg;
+
+/// Installs the page's `list.*` actions, and returns the two that hold the sort
+fn add_actions(page: &DemoListPage, emit: &Emit) -> (gio::SimpleAction, gio::SimpleAction) {
+    let actions = gio::SimpleActionGroup::new();
+
+    for (name, msg) in [
+        ("open-folder", demo_list::Msg::OpenFolder),
+        ("retry", demo_list::Msg::Retry),
+        ("select-all", demo_list::Msg::SelectAll),
+        ("deselect-all", demo_list::Msg::DeselectAll),
+        ("tag-selected", demo_list::Msg::TagSelected),
+        ("delete-selected", demo_list::Msg::DeleteSelected),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        let emit = emit.clone();
+        action.connect_activate(move |_action, _parameter| emit.send(msg.clone()));
+        actions.add_action(&action);
+    }
+
+    let with_path: [(&str, WithPath); 4] = [
+        ("play", demo_list::Msg::Play),
+        ("show-in-folder", demo_list::Msg::ShowInFolder),
+        ("rename", demo_list::Msg::Rename),
+        ("delete", demo_list::Msg::Delete),
+    ];
+    for (name, msg) in with_path {
+        let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+        let emit = emit.clone();
+        action.connect_activate(move |_action, parameter| {
+            if let Some(path) = parameter.and_then(String::from_variant) {
+                emit.send(msg(path));
+            }
+        });
+        actions.add_action(&action);
+    }
+
+    let sort_key = gio::SimpleAction::new_stateful(
+        "sort-key",
+        Some(glib::VariantTy::UINT32),
+        &0_u32.to_variant(),
+    );
+    let descending = gio::SimpleAction::new_stateful(
+        "descending",
+        Some(glib::VariantTy::BOOLEAN),
+        &true.to_variant(),
+    );
+    sort_key.connect_activate({
+        let emit = emit.clone();
+        let descending = descending.clone();
+        move |_action, parameter| {
+            let key = parameter
+                .and_then(u32::from_variant)
+                .and_then(|index| SORT_KEYS.get(usize::try_from(index).ok()?));
+            if let Some((key, _label)) = key {
+                emit.send(demo_list::Msg::Sort(Sort {
+                    key: *key,
+                    descending: descending
+                        .state()
+                        .and_then(|state| state.get())
+                        .unwrap_or(true),
+                }));
+            }
+        }
+    });
+    descending.connect_activate({
+        let emit = emit.clone();
+        let sort_key = sort_key.clone();
+        move |_action, parameter| {
+            let key = sort_key
+                .state()
+                .and_then(|state| state.get::<u32>())
+                .and_then(|index| SORT_KEYS.get(usize::try_from(index).ok()?));
+            if let (Some((key, _label)), Some(descending)) =
+                (key, parameter.and_then(bool::from_variant))
+            {
+                emit.send(demo_list::Msg::Sort(Sort {
+                    key: *key,
+                    descending,
+                }));
+            }
+        }
+    });
+    actions.add_action(&sort_key);
+    actions.add_action(&descending);
+
+    page.insert_action_group("list", Some(&actions));
+
+    (sort_key, descending)
+}

@@ -1,0 +1,67 @@
+using Gtk 4.0;
+using Adw 1;
+
+// A dialog laid out like an alert, whose buttons send messages rather than responses, so that
+// it can stay open while its request runs or to show an error
+template $FragbookAlert: Adw.Dialog {
+  content-width: 400;
+  can-close: false;
+  default-widget: confirm;
+
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      show-title: false;
+    }
+
+    content: Gtk.Box {
+      orientation: vertical;
+      spacing: 12;
+      margin-start: 24;
+      margin-end: 24;
+      margin-bottom: 24;
+
+      Gtk.Label heading {
+        wrap: true;
+        justify: center;
+
+        styles [
+          "title-2",
+        ]
+      }
+
+      Gtk.Label body {
+        wrap: true;
+        justify: center;
+      }
+
+      Gtk.Box extra {
+        orientation: vertical;
+        spacing: 6;
+      }
+
+      Gtk.Box {
+        spacing: 12;
+        homogeneous: true;
+        margin-top: 12;
+
+        Gtk.Button cancel {
+          label: "_Cancel";
+          use-underline: true;
+
+          styles [
+            "pill",
+          ]
+        }
+
+        Gtk.Button confirm {
+          use-underline: true;
+
+          styles [
+            "pill",
+          ]
+        }
+      }
+    };
+  };
+}

@@ -1,0 +1,125 @@
+using Gtk 4.0;
+
+template $FragbookDemoRow: Gtk.Box {
+  spacing: 12;
+  margin-top: 6;
+  margin-bottom: 6;
+  margin-start: 6;
+  margin-end: 6;
+
+  styles [
+    "demo-row",
+  ]
+
+  Gtk.CheckButton check {
+    valign: center;
+    tooltip-text: "Select";
+  }
+
+  Gtk.Box {
+    orientation: vertical;
+    spacing: 4;
+    valign: center;
+
+    Gtk.Stack thumbnail_stack {
+      width-request: 160;
+      height-request: 90;
+
+      Gtk.StackPage {
+        name: "thumbnail";
+
+        child: Gtk.Picture thumbnail {
+          content-fit: cover;
+
+          styles [
+            "thumbnail",
+          ]
+        };
+      }
+
+      Gtk.StackPage {
+        name: "none";
+
+        child: Gtk.Label {
+          label: "No thumbnail\navailable.";
+          justify: center;
+
+          styles [
+            "dim-label",
+            "no-thumbnail",
+          ]
+        };
+      }
+    }
+
+    Gtk.Label map {
+      max-width-chars: 20;
+      ellipsize: end;
+
+      styles [
+        "caption-heading",
+        "dim-label",
+      ]
+    }
+  }
+
+  Gtk.Box {
+    orientation: vertical;
+    spacing: 4;
+    valign: center;
+    hexpand: true;
+
+    Gtk.Box {
+      spacing: 8;
+
+      Gtk.Label name {
+        xalign: 0;
+        ellipsize: end;
+
+        styles [
+          "heading",
+        ]
+      }
+
+      Gtk.Image stv {
+        icon-name: "camera-video-symbolic";
+        tooltip-text: "STV Demo";
+      }
+
+      Gtk.Box tags {
+        spacing: 4;
+      }
+    }
+
+    Gtk.Label client {
+      xalign: 0;
+      ellipsize: end;
+    }
+
+    Gtk.Label time {
+      xalign: 0;
+
+      styles [
+        "dim-label",
+      ]
+    }
+
+    Gtk.Label bookmarks {
+      xalign: 0;
+
+      styles [
+        "dim-label",
+      ]
+    }
+  }
+
+  Gtk.MenuButton menu {
+    icon-name: "view-more-symbolic";
+    tooltip-text: "Demo Actions";
+    valign: center;
+
+    styles [
+      "flat",
+    ]
+  }
+}

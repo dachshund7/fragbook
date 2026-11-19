@@ -354,13 +354,7 @@ async fn failures(tasks: Vec<(String, JoinHandle<Result<(), String>>)>) -> Vec<F
             Err(error) => error.to_string(),
         };
         log::error!("{path}: {error}");
-        // As the demo's name, its file name without `.dem`
-        failures.push(Failure {
-            name: Path::new(&path)
-                .file_stem()
-                .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned()),
-            error,
-        });
+        failures.push(Failure::of(&path, error));
     }
 
     failures

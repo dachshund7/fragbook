@@ -435,6 +435,11 @@ impl TagEach {
     }
 
     fn update(&mut self, msg: Msg) -> Outcome {
+        // The search may be typed while the tags load
+        if let Msg::Text(search) = msg {
+            self.search = search;
+            return Outcome::stay();
+        }
         let Some(tagger) = &mut self.tagger else {
             return Outcome::stay();
         };
@@ -443,7 +448,7 @@ impl TagEach {
         }
 
         match msg {
-            Msg::Text(search) => self.search = search,
+            Msg::Text(_) | Msg::Close => {}
             Msg::Toggle(tag) => tagger.toggle(&tag),
             Msg::Create(tag) => tagger.create(&tag),
             Msg::Confirm => {
@@ -454,7 +459,6 @@ impl TagEach {
                 self.saving = true;
                 return Outcome::request(Request::SetTagsOfEach(changes));
             }
-            Msg::Close => {}
         }
 
         Outcome::stay()

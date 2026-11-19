@@ -289,7 +289,15 @@ impl App {
             Msg::Reply(Target::Page(id), reply) => {
                 self.update_page(id, PageMsg::Reply(reply), now, &mut effects);
             }
-            Msg::Reply(Target::App, reply) => self.reply(reply),
+            Msg::Reply(Target::App, reply) => {
+                if let Reply::Settings(Err(error)) = reply {
+                    log::error!("Could not save the settings: {error}");
+                    effects.push(Effect::Ui {
+                        target: Target::App,
+                        effect: UiEffect::Notify(format!("Could not save the settings: {error}")),
+                    });
+                }
+            }
             Msg::Popped(id) => {
                 if let Some(index) = self.index(id) {
                     self.pages.truncate(index);
@@ -491,15 +499,6 @@ impl App {
                     effects.push(change_settings(SettingsChange::AddDemoDir(dir)));
                 }
             }
-        }
-    }
-
-    /// The reply to one of the app's own requests: only settings changes, whose results the
-    /// settings themselves show
-    #[expect(clippy::unused_self, reason = "the app may keep replies one day")]
-    fn reply(&mut self, reply: Reply) {
-        if let Reply::Settings(Err(error)) = reply {
-            log::error!("Could not save the settings: {error}");
         }
     }
 }

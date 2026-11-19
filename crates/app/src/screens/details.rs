@@ -4,6 +4,10 @@
 //! Each half loads with its own generation and shows its own error. Switching tabs doesn't load
 //! anything; tag and bookmark edits reload the header data, and a rename or delete changes the
 //! page itself: a renamed demo keeps its page under the new path, a deleted one closes it.
+//!
+//! A tag or bookmark change is written from the demo's tags or events as shown, so only one
+//! runs at a time, and the next waits until the demo has been read again after it. An edit or
+//! delete checks that the event is still the one the dialog opened on.
 
 use std::{sync::Arc, time::Instant};
 
@@ -25,6 +29,9 @@ use crate::{
     tags::TagPicker,
     timeline::{Category, TimelineFilter},
 };
+
+/// Why a bookmark edit or delete didn't run: the event moved since the dialog opened
+const CHANGED_MEANWHILE: &str = "The bookmarks changed meanwhile. Close this and try again.";
 
 /// The link the thumbnail's placeholder offers, to contribute one
 pub const CONTRIBUTE_THUMBNAIL_URL: &str =
@@ -85,6 +92,8 @@ pub enum Msg {
 pub struct BookmarkDialog {
     /// The event edited, `None` for a new one
     index: Option<usize>,
+    /// The event as it was when the dialog opened, to check it's still there
+    original: Option<DemoEvent>,
     tick: String,
     text: String,
     /// The backend's, if saving failed
@@ -96,6 +105,7 @@ impl BookmarkDialog {
     fn new(index: Option<usize>, event: &DemoEvent) -> Self {
         Self {
             index,
+            original: index.map(|_index| event.clone()),
             tick: event.tick.to_string(),
             text: event.value.clone(),
             error: None,
@@ -162,18 +172,31 @@ pub enum DetailsDialog {
     /// Rename or delete the demo
     Demo(Dialog),
     Bookmark(BookmarkDialog),
-    /// Delete the event at `index`, after asking this
+    /// Delete `event`, at `index`, after asking this
     DeleteBookmark {
         index: usize,
+        event: DemoEvent,
         question: String,
         deleting: bool,
     },
 }
 
+/// Where a tag or bookmark change is
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Write {
+    Idle,
+    Saving,
+    /// Saved: the demo is read again, and the next change waits for it
+    Reloading,
+}
+
 #[derive(Debug)]
 pub struct Details {
     path: String,
+    /// Of the last load of the header data
     generation: u64,
+    /// Of the last load of the parse
+    summary_generation: u64,
     demo: Option<Result<Arc<Demo>, String>>,
     summary: Option<Result<Arc<GameSummary>, String>>,
     tab: Tab,
@@ -187,7 +210,7 @@ pub struct Details {
     play: PlayButton,
     tag_picker: TagPicker,
     tag_search: String,
-    saving_tags: bool,
+    write: Write,
     dialog: Option<DetailsDialog>,
 }
 
@@ -198,6 +221,7 @@ impl Details {
         let mut details = Self {
             path,
             generation: 0,
+            summary_generation: 0,
             demo: None,
             summary: None,
             tab: Tab::default(),
@@ -209,7 +233,7 @@ impl Details {
             play: PlayButton::default(),
             tag_picker: TagPicker::default(),
             tag_search: String::new(),
-            saving_tags: false,
+            write: Write::Idle,
             dialog: None,
         };
         let commands = details.load_all();
@@ -293,10 +317,11 @@ impl Details {
         &self.tag_search
     }
 
-    /// Whether a tag change is being saved, which disables the picker
+    /// Whether a tag or bookmark change is being saved, or the demo read again after one, which
+    /// disables the tag picker and the bookmark dialogs' buttons
     #[must_use]
-    pub const fn is_saving_tags(&self) -> bool {
-        self.saving_tags
+    pub const fn is_writing(&self) -> bool {
+        !matches!(self.write, Write::Idle)
     }
 
     #[must_use]
@@ -413,16 +438,17 @@ impl Details {
                 }
             }
             Msg::DeleteBookmark(index) => {
-                let question = self
+                let event = self
                     .loaded_demo()
                     .and_then(|demo| demo.events.get(index))
-                    .map(bookmarks::delete_question);
+                    .cloned();
                 if self.dialog.is_none()
-                    && let Some(question) = question
+                    && let Some(event) = event
                 {
                     self.dialog = Some(DetailsDialog::DeleteBookmark {
                         index,
-                        question,
+                        question: bookmarks::delete_question(&event),
+                        event,
                         deleting: false,
                     });
                 }
@@ -451,8 +477,12 @@ impl Details {
                     log::error!("Could not read {}: {error}", self.path);
                 }
                 self.demo = Some(result);
+                // Read after the change, so the next one starts from what's on disk
+                if self.write == Write::Reloading {
+                    self.write = Write::Idle;
+                }
             }
-            Reply::Details { generation, result } if generation == self.generation => {
+            Reply::Details { generation, result } if generation == self.summary_generation => {
                 match &result {
                     Ok(summary) => {
                         if self.player.is_none() {
@@ -467,12 +497,14 @@ impl Details {
             }
             Reply::KnownTags(known) => self.tag_picker.set_known_tags(known),
             Reply::TagsSet { path, result } if path == self.path => {
-                self.saving_tags = false;
                 return match result {
-                    Ok(()) => self.changed(),
-                    Err(error) => vec![Command::Ui(UiEffect::Notify(format!(
-                        "Could not save the tags: {error}"
-                    )))],
+                    Ok(()) => self.written(),
+                    Err(error) => {
+                        self.write = Write::Idle;
+                        vec![Command::Ui(UiEffect::Notify(format!(
+                            "Could not save the tags: {error}"
+                        )))]
+                    }
                 };
             }
             Reply::EventsSet { path, result } if path == self.path => {
@@ -519,8 +551,9 @@ impl Details {
     fn load_all(&mut self) -> Vec<Command> {
         let mut commands = self.load_demo();
         self.summary = None;
+        self.summary_generation += 1;
         commands.push(Command::Request(Request::Details {
-            generation: self.generation,
+            generation: self.summary_generation,
             path: self.path.clone(),
         }));
 
@@ -543,6 +576,21 @@ impl Details {
         commands.push(Command::DemosChanged);
 
         commands
+    }
+
+    /// A tag or bookmark change was saved: the next waits until the demo is read again
+    fn written(&mut self) -> Vec<Command> {
+        self.write = Write::Reloading;
+        self.changed()
+    }
+
+    /// The events to change, if a change can start: the demo is loaded and no other change runs
+    fn writable_events(&self) -> Option<Vec<DemoEvent>> {
+        if self.write != Write::Idle {
+            return None;
+        }
+
+        self.loaded_demo().map(|demo| demo.events.clone())
     }
 
     fn filter_highlights(&mut self) {
@@ -589,10 +637,10 @@ impl Details {
     }
 
     fn save_tags(&mut self, tags: Vec<String>) -> Vec<Command> {
-        if self.saving_tags || self.loaded_demo().is_none() {
+        if self.write != Write::Idle || self.loaded_demo().is_none() {
             return Vec::new();
         }
-        self.saving_tags = true;
+        self.write = Write::Saving;
 
         vec![Command::Request(Request::SetTags {
             path: self.path.clone(),
@@ -610,9 +658,7 @@ impl Details {
 
     fn update_dialog(&mut self, msg: dialogs::Msg, context: &Context) -> Vec<Command> {
         let num_ticks = self.loaded_demo().map_or(0, |demo| demo.num_ticks);
-        let events = self
-            .loaded_demo()
-            .map_or_default(|demo| demo.events.clone());
+        let events = self.writable_events();
 
         match &mut self.dialog {
             Some(DetailsDialog::Demo(dialog)) => {
@@ -628,15 +674,22 @@ impl Details {
                     Vec::new()
                 }
                 dialogs::Msg::Confirm if dialog.can_save(num_ticks) => {
-                    let Ok(tick) = dialog.parsed_tick(num_ticks) else {
+                    let (Some(events), Ok(tick)) = (events, dialog.parsed_tick(num_ticks)) else {
                         return Vec::new();
                     };
+                    if let Some(index) = dialog.index
+                        && events.get(index) != dialog.original.as_ref()
+                    {
+                        dialog.error = Some(CHANGED_MEANWHILE.into());
+                        return Vec::new();
+                    }
                     let event = DemoEvent {
                         tick,
                         value: dialog.text.clone(),
                         ..bookmarks::new_bookmark()
                     };
                     dialog.saving = true;
+                    self.write = Write::Saving;
                     vec![Command::Request(Request::SetEvents {
                         path: self.path.clone(),
                         events: bookmarks::saved(&events, dialog.index, event),
@@ -645,14 +698,25 @@ impl Details {
                 _ => Vec::new(),
             },
             Some(DetailsDialog::DeleteBookmark {
-                index, deleting, ..
+                index,
+                event,
+                deleting,
+                ..
             }) => match msg {
                 dialogs::Msg::Close if !*deleting => {
                     self.dialog = None;
                     Vec::new()
                 }
                 dialogs::Msg::Confirm if !*deleting => {
+                    let Some(events) = events else {
+                        return Vec::new();
+                    };
+                    if events.get(*index) != Some(event) {
+                        self.dialog = None;
+                        return vec![Command::Ui(UiEffect::Notify(CHANGED_MEANWHILE.into()))];
+                    }
                     *deleting = true;
+                    self.write = Write::Saving;
                     vec![Command::Request(Request::SetEvents {
                         path: self.path.clone(),
                         events: bookmarks::deleted(&events, *index),
@@ -665,6 +729,10 @@ impl Details {
     }
 
     fn events_set(&mut self, result: Result<(), String>) -> Vec<Command> {
+        if result.is_err() {
+            self.write = Write::Idle;
+        }
+
         match (&mut self.dialog, result) {
             (Some(DetailsDialog::Bookmark(dialog)), Err(error)) => {
                 dialog.saving = false;
@@ -682,7 +750,7 @@ impl Details {
             )))],
             (_, Ok(())) => {
                 self.dialog = None;
-                self.changed()
+                self.written()
             }
         }
     }
@@ -711,6 +779,17 @@ mod tests {
             Some(Command::Request(Request::Demo { generation, .. })) => *generation,
             _ => panic!("not a load: {commands:?}"),
         }
+    }
+
+    /// The generation of the header load among `commands`
+    fn generation_of(commands: &[Command]) -> u64 {
+        commands
+            .iter()
+            .find_map(|command| match command {
+                Command::Request(Request::Demo { generation, .. }) => Some(*generation),
+                _ => None,
+            })
+            .expect("a load")
     }
 
     fn match_demo(events: Vec<DemoEvent>) -> Arc<Demo> {
@@ -773,7 +852,7 @@ mod tests {
                 tags: vec!["pub".into(), "scrim".into()],
             })]
         );
-        assert!(details.is_saving_tags());
+        assert!(details.is_writing());
         // One change at a time
         assert_eq!(
             details.update(Msg::ToggleTag("pub".into()), &context(), Instant::now()),
@@ -794,6 +873,136 @@ mod tests {
                 Command::DemosChanged
             ]
         ));
+    }
+
+    #[test]
+    fn test_a_change_doesnt_drop_the_parse() {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into());
+        let Some(Command::Request(Request::Details { generation, .. })) = commands.get(1) else {
+            panic!("no parse: {commands:?}")
+        };
+        let parse = *generation;
+        details.reply(
+            Reply::Demo {
+                generation: 1,
+                result: Ok(match_demo(Vec::new())),
+            },
+            now,
+        );
+
+        // A tag saved, and the demo read again, while the parse runs
+        details.update(Msg::ToggleTag("scrim".into()), &context(), now);
+        let commands = details.reply(
+            Reply::TagsSet {
+                path: PATH.into(),
+                result: Ok(()),
+            },
+            now,
+        );
+        details.reply(
+            Reply::Demo {
+                generation: generation_of(&commands),
+                result: Ok(match_demo(Vec::new())),
+            },
+            now,
+        );
+        details.reply(
+            Reply::Details {
+                generation: parse,
+                result: Err("parsing failed".into()),
+            },
+            now,
+        );
+
+        assert!(details.summary().is_some());
+    }
+
+    #[test]
+    fn test_a_change_waits_for_the_last_one() {
+        let now = Instant::now();
+        let mut details = loaded(Vec::new());
+
+        details.update(Msg::ToggleTag("scrim".into()), &context(), now);
+        let commands = details.reply(
+            Reply::TagsSet {
+                path: PATH.into(),
+                result: Ok(()),
+            },
+            now,
+        );
+        // Saved, but not read again yet: another change would start from the old tags
+        assert!(details.is_writing());
+        assert_eq!(
+            details.update(Msg::ToggleTag("fun".into()), &context(), now),
+            []
+        );
+
+        let mut saved = Arc::unwrap_or_clone(match_demo(Vec::new()));
+        saved.tags.push("scrim".into());
+        details.reply(
+            Reply::Demo {
+                generation: generation_of(&commands),
+                result: Ok(Arc::new(saved)),
+            },
+            now,
+        );
+        assert!(!details.is_writing());
+        assert_eq!(
+            details.update(Msg::ToggleTag("fun".into()), &context(), now),
+            [Command::Request(Request::SetTags {
+                path: PATH.into(),
+                tags: vec!["pub".into(), "scrim".into(), "fun".into()],
+            })]
+        );
+    }
+
+    #[test]
+    fn test_an_edit_checks_the_event_is_still_there() {
+        let now = Instant::now();
+        let mut details = loaded(vec![bookmark(100, "first"), bookmark(200, "second")]);
+
+        details.update(Msg::EditBookmark(1), &context(), now);
+        // Another page removed the first bookmark meanwhile
+        let commands = details.demos_changed();
+        details.reply(
+            Reply::Demo {
+                generation: generation_of(&commands),
+                result: Ok(match_demo(vec![bookmark(200, "second")])),
+            },
+            now,
+        );
+
+        assert_eq!(
+            details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now),
+            []
+        );
+        let Some(DetailsDialog::Bookmark(dialog)) = details.dialog() else {
+            panic!("no bookmark dialog")
+        };
+        assert!(dialog.error().is_some());
+    }
+
+    #[test]
+    fn test_no_change_without_the_demo() {
+        let now = Instant::now();
+        let mut details = loaded(vec![bookmark(100, "first")]);
+
+        details.update(Msg::AddBookmark, &context(), now);
+        // Reading the demo again failed
+        let commands = details.demos_changed();
+        details.reply(
+            Reply::Demo {
+                generation: generation_of(&commands),
+                result: Err("gone".into()),
+            },
+            now,
+        );
+
+        assert_eq!(
+            details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now),
+            []
+        );
     }
 
     #[test]

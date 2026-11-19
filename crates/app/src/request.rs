@@ -118,6 +118,68 @@ pub enum Reply {
     Settings(Result<(), String>),
 }
 
+impl Request {
+    /// The reply for this request when it couldn't run, for `error`, so that nothing waits for
+    /// a reply that never comes
+    #[must_use]
+    pub fn failed(self, error: &str) -> Reply {
+        let error = error.to_owned();
+        match self {
+            Self::Demos { generation, .. } => Reply::Demos {
+                generation,
+                result: Err(error),
+            },
+            Self::KnownValues { generation } => Reply::KnownValues {
+                generation,
+                values: KnownValues::default(),
+            },
+            Self::Demo { generation, .. } => Reply::Demo {
+                generation,
+                result: Err(error),
+            },
+            Self::Details { generation, .. } => Reply::Details {
+                generation,
+                result: Err(error),
+            },
+            Self::KnownTags => Reply::KnownTags(Vec::new()),
+            Self::SetTags { path, .. } => Reply::TagsSet {
+                path,
+                result: Err(error),
+            },
+            Self::SetEvents { path, .. } => Reply::EventsSet {
+                path,
+                result: Err(error),
+            },
+            Self::Rename { path, new_path } => Reply::Renamed {
+                path,
+                new_path,
+                result: Err(error),
+            },
+            Self::Delete { path, .. } => Reply::Deleted {
+                path,
+                result: Err(error),
+            },
+            Self::SetTagsOfEach(changes) => Reply::Batch(
+                changes
+                    .into_iter()
+                    .map(|(path, _tags)| Failure::of(&path, error.clone()))
+                    .collect(),
+            ),
+            Self::DeleteEach { paths, .. } => Reply::Batch(
+                paths
+                    .iter()
+                    .map(|path| Failure::of(path, error.clone()))
+                    .collect(),
+            ),
+            Self::Rcon { command } => Reply::Rcon {
+                command,
+                result: Err(error),
+            },
+            Self::Settings(_) => Reply::Settings(Err(error)),
+        }
+    }
+}
+
 impl Reply {
     /// Whether this reply changed demos on disk, so that the lists showing them must refresh
     #[must_use]

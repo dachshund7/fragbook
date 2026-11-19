@@ -38,8 +38,11 @@ pub enum Msg {
         text: String,
         caret: usize,
     },
-    /// Applies the suggestion at this index
-    Suggest(usize),
+    /// Applies the suggestion at `index` of the suggestions of `revision`
+    Suggest {
+        revision: u64,
+        index: usize,
+    },
     Sort(Sort),
     /// A click on the checkbox of the row at `index` of the list of `revision`
     Select {
@@ -47,7 +50,10 @@ pub enum Msg {
         index: usize,
         shift: bool,
     },
-    SelectAll,
+    /// Selects every demo of the list of `revision`
+    SelectAll {
+        revision: u64,
+    },
     DeselectAll,
     /// Opens the details of the demo at this path
     Open(String),
@@ -73,6 +79,8 @@ pub struct DemoList {
     caret: usize,
     tokens: Vec<Token>,
     suggestions: Vec<Suggestion>,
+    /// Bumped whenever `suggestions` changes
+    suggestions_revision: u64,
     /// The query the list shows, or is loading
     query: String,
     /// When the text applies
@@ -99,6 +107,7 @@ impl DemoList {
         let mut list = Self {
             dir,
             suggestions: autocomplete::suggest("", Some(0), &known),
+            suggestions_revision: 0,
             text: String::new(),
             caret: 0,
             tokens: Vec::new(),
@@ -136,6 +145,12 @@ impl DemoList {
     #[must_use]
     pub fn suggestions(&self) -> &[Suggestion] {
         &self.suggestions
+    }
+
+    /// Changes whenever [`Self::suggestions`] does
+    #[must_use]
+    pub const fn suggestions_revision(&self) -> u64 {
+        self.suggestions_revision
     }
 
     #[must_use]
@@ -203,7 +218,10 @@ impl DemoList {
                 self.edited(text, caret, now);
                 Vec::new()
             }
-            Msg::Suggest(index) => {
+            Msg::Suggest { revision, index } => {
+                if revision != self.suggestions_revision {
+                    return Vec::new();
+                }
                 let Some(suggestion) = self.suggestions.get(index).cloned() else {
                     return Vec::new();
                 };
@@ -230,8 +248,10 @@ impl DemoList {
                 }
                 Vec::new()
             }
-            Msg::SelectAll => {
-                self.selection.select_all();
+            Msg::SelectAll { revision } => {
+                if revision == self.revision {
+                    self.selection.select_all();
+                }
                 Vec::new()
             }
             Msg::DeselectAll => {
@@ -357,7 +377,16 @@ impl DemoList {
             self.search_due = Some(now + SEARCH_DELAY);
         }
         self.caret = text::floor_boundary(&self.text, caret);
-        self.suggestions = autocomplete::suggest(&self.text, Some(self.caret), &self.known);
+        self.suggest();
+    }
+
+    /// The completions at the caret, a new revision of them if they changed
+    fn suggest(&mut self) {
+        let suggestions = autocomplete::suggest(&self.text, Some(self.caret), &self.known);
+        if suggestions != self.suggestions {
+            self.suggestions = suggestions;
+            self.suggestions_revision += 1;
+        }
     }
 
     fn load(&mut self) -> Vec<Command> {
@@ -549,7 +578,8 @@ mod tests {
             .position(|suggestion| suggestion.label == "map:")
             .unwrap();
 
-        let commands = list.update(Msg::Suggest(index), &context(), now);
+        let revision = list.suggestions_revision();
+        let commands = list.update(Msg::Suggest { revision, index }, &context(), now);
 
         assert_eq!(
             commands,

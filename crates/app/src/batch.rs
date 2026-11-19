@@ -12,6 +12,20 @@ pub struct Failure {
     pub error: String,
 }
 
+impl Failure {
+    /// The failure of the demo at `path`, named by its file name without `.dem`
+    #[must_use]
+    pub fn of(path: &str, error: String) -> Self {
+        Self {
+            name: std::path::Path::new(path).file_stem().map_or_else(
+                || path.to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
+            error,
+        }
+    }
+}
+
 /// The heading of the failure list, for an `action` such as "delete": "Could not delete 2 demos:"
 #[must_use]
 pub fn heading(action: &str, failures: usize) -> String {

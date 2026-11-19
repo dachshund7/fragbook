@@ -1,0 +1,15 @@
+[package]
+name = "fragbook-assets"
+description = "The images Fragbook's native apps show: map thumbnails, and kill, class and killstreak icons"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[build-dependencies]
+# Cuts the kill icons out of their sprite sheets
+png = "0.18"

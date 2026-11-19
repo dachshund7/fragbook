@@ -1464,6 +1464,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fragbook-assets"
+version = "2.2.0"
+dependencies = [
+ "png",
+]
+
+[[package]]
 name = "fragbook-core"
 version = "2.2.0"
 dependencies = [

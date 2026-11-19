@@ -82,6 +82,12 @@ actionbar.selection-mode > revealer > box {
   font-size: 110%;
 }
 
+/* The server's monospace: libadwaita's sets the desktop's monospace size, an absolute one, which
+   would leave it a size smaller than its neighbours */
+.demo-info .monospace {
+  font-size: inherit;
+}
+
 .timeline row {
   min-height: 40px;
 }

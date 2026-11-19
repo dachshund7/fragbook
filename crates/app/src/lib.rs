@@ -9,12 +9,22 @@
 #![warn(clippy::string_slice, clippy::indexing_slicing)]
 
 pub mod autocomplete;
+pub mod batch;
+pub mod bookmarks;
 pub mod describe;
 pub mod format;
+pub mod list;
+pub mod play;
 pub mod players;
+pub mod progress;
 pub mod query;
+pub mod rcon_setup;
+pub mod selection;
+pub mod settings;
+pub mod tags;
 pub mod text;
 pub mod timeline;
+pub mod validate;
 
 #[cfg(test)]
 mod tests;

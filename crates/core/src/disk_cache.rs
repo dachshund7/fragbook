@@ -19,6 +19,9 @@ const TEMPORARY_EXTENSION: &str = "tmp";
 /// concurrent writers to one path don't corrupt it. Without the sync, a power cut could leave the
 /// renamed file empty on file systems that don't flush a file that replaces another before the
 /// rename itself.
+///
+/// # Errors
+/// If the temporary file can't be written, or renamed over the file at `path`
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary_path = temporary_path(path);
     let result = File::create(&temporary_path)

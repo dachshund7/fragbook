@@ -12,9 +12,11 @@ workspace = true
 
 [dependencies]
 fragbook-core = { path = "../core" }
+getrandom = "0.4.3"
 log = "0.4"
 serde_json = "1.0"
 
 [dev-dependencies]
 # Random inputs for the property tests of the string code
 fastrand = "2.5"
+tempfile = "3"

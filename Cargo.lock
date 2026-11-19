@@ -1455,8 +1455,10 @@ version = "2.2.0"
 dependencies = [
  "fastrand",
  "fragbook-core",
+ "getrandom 0.4.3",
  "log",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

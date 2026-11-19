@@ -19,6 +19,7 @@ pub mod add_folder;
 pub mod demo_list;
 pub mod details;
 pub mod dialogs;
+pub mod rcon_pages;
 
 use std::time::Instant;
 
@@ -58,6 +59,9 @@ pub enum Route {
     DemoList(DemoDir),
     /// The details of the demo at this path
     Details(String),
+    RconSetup,
+    /// The console, which only debug builds offer
+    RconConsole,
 }
 
 /// A page of the stack
@@ -67,6 +71,8 @@ pub enum Page {
     Folders,
     DemoList(Box<demo_list::DemoList>),
     Details(Box<details::Details>),
+    RconSetup(rcon_pages::RconSetup),
+    RconConsole(rcon_pages::RconConsole),
 }
 
 /// What a page asks for, which [`App`] turns into [`Effect`]s or carries out itself
@@ -121,6 +127,8 @@ pub enum Effect {
 pub enum PageMsg {
     DemoList(demo_list::Msg),
     Details(details::Msg),
+    RconSetup(rcon_pages::SetupMsg),
+    RconConsole(rcon_pages::ConsoleMsg),
     /// The reply to one of the page's requests
     Reply(Reply),
 }
@@ -148,6 +156,8 @@ pub enum Msg {
     ChangeSettings(SettingsChange),
     /// For the "Add demo folder" dialog
     AddFolder(add_folder::Msg),
+    /// Opens or closes the settings dialog
+    ShowSettings(bool),
     /// The answer to the first launch's question: whether to import DemoMan's settings
     FirstLaunch {
         import: bool,
@@ -170,6 +180,7 @@ pub struct App {
     pages: Vec<(PageId, Page)>,
     next_id: PageId,
     add_folder: Option<add_folder::AddFolder>,
+    settings_open: bool,
     /// DemoMan's settings, while the first launch asks whether to import them
     first_launch: Option<FirstLaunch>,
 }
@@ -190,6 +201,7 @@ impl App {
             pages: Vec::new(),
             next_id: 1,
             add_folder: None,
+            settings_open: false,
             first_launch: None,
         };
         let mut effects = Vec::new();
@@ -244,6 +256,12 @@ impl App {
         self.add_folder.as_ref()
     }
 
+    /// Whether the settings dialog is open
+    #[must_use]
+    pub const fn is_settings_open(&self) -> bool {
+        self.settings_open
+    }
+
     /// DemoMan's settings, while the first launch asks whether to import them
     #[must_use]
     pub fn first_launch_import(&self) -> Option<&Imported> {
@@ -256,7 +274,7 @@ impl App {
         self.pages
             .iter()
             .filter_map(|(_id, page)| match page {
-                Page::Folders => None,
+                Page::Folders | Page::RconSetup(_) | Page::RconConsole(_) => None,
                 Page::DemoList(list) => list.next_deadline(),
                 Page::Details(details) => details.next_deadline(),
             })
@@ -277,7 +295,17 @@ impl App {
                     self.pages.truncate(index);
                 }
             }
-            Msg::Open(route) => self.push(route, now, &mut effects),
+            Msg::Open(route) => {
+                // The menu opens these over any page, but not over themselves
+                let open = matches!(
+                    (&route, self.pages.last()),
+                    (Route::RconSetup, Some((_, Page::RconSetup(_))))
+                        | (Route::RconConsole, Some((_, Page::RconConsole(_))))
+                );
+                if !open {
+                    self.push(route, now, &mut effects);
+                }
+            }
             Msg::Settings(settings) => {
                 self.context.settings = settings;
                 self.context_changed(now);
@@ -294,6 +322,7 @@ impl App {
             Msg::Tick => self.tick(now, &mut effects),
             Msg::ChangeSettings(change) => effects.push(change_settings(change)),
             Msg::AddFolder(msg) => self.update_add_folder(msg, &mut effects),
+            Msg::ShowSettings(open) => self.settings_open = open,
             Msg::FirstLaunch { import } => {
                 if let Some(found) = self.first_launch.take() {
                     effects.push(change_settings(SettingsChange::EndFirstLaunch {
@@ -327,6 +356,14 @@ impl App {
                 let (details, commands) = details::Details::new(path);
                 (Page::Details(Box::new(details)), commands)
             }
+            Route::RconSetup => (
+                Page::RconSetup(rcon_pages::RconSetup::default()),
+                Vec::new(),
+            ),
+            Route::RconConsole => (
+                Page::RconConsole(rcon_pages::RconConsole::default()),
+                Vec::new(),
+            ),
         };
         self.pages.push((id, page));
         self.run(id, commands, now, effects);
@@ -347,10 +384,19 @@ impl App {
             (Page::DemoList(list), PageMsg::Reply(reply)) => list.reply(reply, context, now),
             (Page::Details(details), PageMsg::Details(msg)) => details.update(msg, context, now),
             (Page::Details(details), PageMsg::Reply(reply)) => details.reply(reply, now),
-            // The folder list has no messages of its own, and IDs aren't reused
-            (Page::Folders, _)
-            | (Page::DemoList(_), PageMsg::Details(_))
-            | (Page::Details(_), PageMsg::DemoList(_)) => Vec::new(),
+            (Page::RconSetup(setup), PageMsg::RconSetup(msg)) => setup.update(msg, context),
+            (Page::RconSetup(setup), PageMsg::Reply(reply)) => {
+                setup.reply(reply);
+                Vec::new()
+            }
+            (Page::RconConsole(console), PageMsg::RconConsole(msg)) => console.update(msg),
+            (Page::RconConsole(console), PageMsg::Reply(reply)) => {
+                console.reply(reply);
+                Vec::new()
+            }
+            // The folder list has no messages of its own, and IDs aren't reused, so a message
+            // for another kind of page can't happen
+            _ => Vec::new(),
         };
         self.run(id, commands, now, effects);
     }
@@ -386,7 +432,7 @@ impl App {
                 continue;
             }
             let commands = match page {
-                Page::Folders => Vec::new(),
+                Page::Folders | Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
                 Page::DemoList(list) => list.demos_changed(&self.context, now),
                 Page::Details(details) => details.demos_changed(),
             };
@@ -401,7 +447,7 @@ impl App {
     fn context_changed(&mut self, now: Instant) {
         for (_id, page) in &mut self.pages {
             match page {
-                Page::Folders | Page::Details(_) => {}
+                Page::Folders | Page::Details(_) | Page::RconSetup(_) | Page::RconConsole(_) => {}
                 Page::DemoList(list) => list.context_changed(&self.context, now),
             }
         }
@@ -411,7 +457,7 @@ impl App {
         let mut all_commands = Vec::new();
         for (id, page) in &mut self.pages {
             match page {
-                Page::Folders => {}
+                Page::Folders | Page::RconSetup(_) | Page::RconConsole(_) => {}
                 Page::DemoList(list) => all_commands.push((*id, list.tick(&self.context, now))),
                 Page::Details(details) => details.tick(now),
             }
@@ -575,6 +621,18 @@ pub(crate) mod tests {
         let (mut app, _effects) = App::new(context(), None, Some(found()), Instant::now());
         let effects = app.update(Msg::FirstLaunch { import: false }, Instant::now());
         assert_eq!(effects, [end(None)]);
+    }
+
+    #[test]
+    fn test_the_menu_doesnt_open_a_page_twice() {
+        let now = Instant::now();
+        let (mut app, _effects) = App::new(context(), None, None, now);
+
+        app.update(Msg::Open(Route::RconSetup), now);
+        app.update(Msg::Open(Route::RconSetup), now);
+        assert_eq!(app.pages().len(), 2);
+        app.update(Msg::Open(Route::RconConsole), now);
+        assert_eq!(app.pages().len(), 3);
     }
 
     #[test]

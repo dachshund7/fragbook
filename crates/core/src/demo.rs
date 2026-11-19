@@ -26,15 +26,13 @@ pub mod error;
 
 pub(crate) const HEADER_SIZE: usize = 8 + 4 + 4 + 260 + 260 + 260 + 260 + 4 + 4 + 4 + 4;
 
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DemoEventType {
     Bookmark,
     Killstreak,
 }
 
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DemoEvent {
     pub name: DemoEventType,
     pub value: String,
@@ -241,7 +239,7 @@ pub(crate) fn read_demos_in_directory(
     Ok(demos)
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SortKey {
     #[default]
@@ -270,7 +268,7 @@ fn compare_demos_by(key: SortKey, reverse: bool, d1: &Demo, d2: &Demo) -> Orderi
     }
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Filter {
     DemoType(String),

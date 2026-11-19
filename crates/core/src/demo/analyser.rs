@@ -21,7 +21,7 @@ use steamid_ng::SteamID;
 use tf_demo_parser::{
     MessageType, ParserState, Stream,
     demo::{
-        data::{DemoTick, UserInfo},
+        data::UserInfo,
         gameevent_gen::{
             CrossbowHealEvent, ObjectDestroyedEvent, PlayerChargeDeployedEvent,
             PlayerConnectClientEvent, PlayerDeathEvent, PlayerDisconnectEvent, PlayerHurtEvent,
@@ -40,12 +40,15 @@ use tf_demo_parser::{
             datatable::{ClassId, ParseSendTable, ServerClass},
             stringtable::StringTableEntry,
         },
-        parser::{
-            MessageHandler,
-            analyser::{Class, Team, UserId},
-        },
+        parser::MessageHandler,
         sendprop::{SendProp, SendPropIdentifier, SendPropValue},
     },
+};
+
+/// The parser's types that appear in a [`GameSummary`]
+pub use tf_demo_parser::demo::{
+    data::DemoTick,
+    parser::analyser::{Class, Team, UserId},
 };
 
 use custom_damage::CustomDamage;
@@ -280,10 +283,11 @@ impl TryFrom<&SendPropValue> for PlayerLifeState {
     }
 }
 
+/// Something that happened in the game, for the timeline
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct HighlightEvent {
-    tick: DemoTick,
-    event: Highlight,
+    pub tick: DemoTick,
+    pub event: Highlight,
 }
 
 /// Snapshot of a player at the time a highlight occurred so highlights will display using the
@@ -291,14 +295,14 @@ pub struct HighlightEvent {
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct HighlightPlayerSnapshot {
     /// The ID of the player.
-    user_id: UserId,
+    pub user_id: UserId,
 
     /// The name of the player at the time the highlight occurred.
-    name: String,
+    pub name: String,
 
     /// What team the player was on at the time.
     /// NOTE: This can sometimes be `Team::Other` (probably when an `m_iTeam` update is missing)
-    team: Team,
+    pub team: Team,
 }
 
 impl Default for HighlightPlayerSnapshot {
@@ -662,20 +666,25 @@ impl PlayerState {
     }
 }
 
+/// A player of the match, with what they did in it
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct PlayerSummary {
-    name: String,
-    steam_id: String,
-    user_id: UserId,
+    pub name: String,
+    /// The 64-bit Steam ID, as text: as a number it would lose precision in JavaScript. `"0"` for a
+    /// bot, or an ID that doesn't parse.
+    pub steam_id: String,
+    pub user_id: UserId,
 
-    time_on_class: [usize; 9],
-    time_on_team: [usize; 2],
+    /// Ticks played as each class, from Scout to Engineer ([`Class`] minus one)
+    pub time_on_class: [usize; 9],
+    /// Ticks played on RED and on BLU
+    pub time_on_team: [usize; 2],
 
     /// The scoreboard for the entire match
-    scoreboard: Scoreboard,
+    pub scoreboard: Scoreboard,
 
-    /// Per-round scoreboards
-    round_scoreboards: HashMap<u32, Scoreboard>,
+    /// Per-round scoreboards, by the round's number counted from 0
+    pub round_scoreboards: HashMap<u32, Scoreboard>,
 }
 
 #[derive(Default, Debug)]

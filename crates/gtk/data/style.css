@@ -77,6 +77,11 @@ actionbar.selection-mode > revealer > box {
   font-family: monospace;
 }
 
+/* The details page's client, server, date, size and length, a little larger than body text */
+.demo-info {
+  font-size: 110%;
+}
+
 .timeline row {
   min-height: 40px;
 }

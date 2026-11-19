@@ -120,8 +120,8 @@ template $FragbookDetailsPage: Adw.NavigationPage {
         child: Gtk.Box {
           orientation: vertical;
 
-          // The info lines up with the top of the thumbnail and the play button with its bottom,
-          // the map's name below them both
+          // Beside the thumbnail, the info lines up with its top and the play button with its
+          // bottom; the map's name is below it
           Gtk.Grid {
             column-spacing: 24;
             row-spacing: 4;
@@ -198,44 +198,51 @@ template $FragbookDetailsPage: Adw.NavigationPage {
               ]
             }
 
-            Gtk.Grid info {
-              row-spacing: 6;
-              column-spacing: 12;
-              valign: start;
+            // The info expands to push the button down; set here, `vexpand` keeps it from making
+            // the whole header expand. (A `CenterBox` would ask for twice the info's height.)
+            Gtk.Box {
+              orientation: vertical;
               hexpand: true;
+              vexpand: false;
 
               layout {
                 column: 1;
                 row: 0;
               }
-            }
 
-            Gtk.Box {
-              valign: end;
-
-              layout {
-                column: 2;
-                row: 0;
-              }
-
-              styles [
-                "linked",
-              ]
-
-              Gtk.Button play {
-                child: Adw.ButtonContent play_content {};
+              Gtk.Grid info {
+                row-spacing: 6;
+                column-spacing: 12;
+                vexpand: true;
+                valign: start;
 
                 styles [
-                  "suggested-action",
+                  "demo-info",
                 ]
               }
 
-              Gtk.MenuButton play_menu {
-                tooltip-text: "More Ways to Play";
+              Gtk.Box {
+                halign: start;
 
                 styles [
-                  "suggested-action",
+                  "linked",
                 ]
+
+                Gtk.Button play {
+                  child: Adw.ButtonContent play_content {};
+
+                  styles [
+                    "suggested-action",
+                  ]
+                }
+
+                Gtk.MenuButton play_menu {
+                  tooltip-text: "More Ways to Play";
+
+                  styles [
+                    "suggested-action",
+                  ]
+                }
               }
             }
           }

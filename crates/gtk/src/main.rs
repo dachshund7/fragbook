@@ -34,6 +34,8 @@ mod images;
 #[cfg(target_os = "linux")]
 mod players_tab;
 #[cfg(target_os = "linux")]
+mod pointer;
+#[cfg(target_os = "linux")]
 mod rcon_pages;
 #[cfg(target_os = "linux")]
 mod search;

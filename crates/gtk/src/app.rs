@@ -72,7 +72,10 @@ pub fn main() -> ExitCode {
     gtk_app.set_accels_for_action("window.close", &["<Control>w", "<Control>q"]);
     // The icon X11 window managers show; Wayland's take it from the `.desktop` file. GTK finds it
     // in the resource's `icons/`, so it shows even when the app isn't installed.
-    gtk_app.connect_startup(|_gtk_app| gtk::Window::set_default_icon_name(paths::APP_ID));
+    gtk_app.connect_startup(|_gtk_app| {
+        gtk::Window::set_default_icon_name(paths::APP_ID);
+        crate::pointer::install();
+    });
     let state: State = Rc::new(RefCell::new(None));
     let file = RefCell::new(args.file.map(|file| file.to_string_lossy().into_owned()));
     gtk_app.connect_activate({

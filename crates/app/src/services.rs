@@ -27,8 +27,11 @@ use tokio::{
 };
 
 use crate::{
+    autocomplete::KnownValues,
+    batch::Failure,
     progress::AnalysisPause,
     rcon_monitor::{self, RconStatus},
+    request::{Reply, Request},
     settings::{Settings, SettingsFile},
 };
 
@@ -222,6 +225,145 @@ impl Services {
 
         self.spawn(async move { rcon::send_command(&command, &password).await })
     }
+
+    /// Runs `request` on the runtime. Requests run concurrently, in no particular order, except
+    /// settings changes, which apply in the order they're run.
+    pub fn run(&self, request: Request) -> JoinHandle<Reply> {
+        match request {
+            Request::Settings(change) => {
+                let update = self.update_settings(move |settings| change.apply(settings));
+                self.spawn(async move {
+                    Reply::Settings(update.await.map(drop).map_err(|error| error.to_string()))
+                })
+            }
+            Request::Rcon { command } => {
+                let answer = self.send_rcon_command(command.clone());
+                self.spawn(async move {
+                    let result = match answer.await {
+                        Ok(result) => result.map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    Reply::Rcon { command, result }
+                })
+            }
+            request => self.spawn(run(Arc::clone(&self.backend), request)),
+        }
+    }
+}
+
+/// Runs a request that only needs the backend
+async fn run(backend: Arc<Backend>, request: Request) -> Reply {
+    let message = |error: fragbook_core::demo::error::Error| error.to_string();
+
+    match request {
+        Request::Demos {
+            generation,
+            dir,
+            sort,
+            filters,
+        } => Reply::Demos {
+            generation,
+            result: backend
+                .get_demos_in_directory(&dir, sort.key, sort.descending, &filters)
+                .await
+                .map(Arc::from)
+                .map_err(message),
+        },
+        Request::KnownValues { generation } => Reply::KnownValues {
+            generation,
+            values: KnownValues::new(
+                backend.get_known_events().await,
+                backend.get_known_demo_names().await,
+                backend.get_known_maps().await,
+                backend.get_known_players().await,
+                backend.get_known_tags().await,
+            ),
+        },
+        Request::Demo { generation, path } => Reply::Demo {
+            generation,
+            result: backend.get_demo(path).await.map_err(message),
+        },
+        Request::Details { generation, path } => Reply::Details {
+            generation,
+            result: backend.get_demo_details(&path).await.map_err(message),
+        },
+        Request::KnownTags => Reply::KnownTags(backend.get_known_tags().await),
+        Request::SetTags { path, tags } => Reply::TagsSet {
+            result: backend
+                .set_demo_tags(path.clone(), tags)
+                .await
+                .map_err(message),
+            path,
+        },
+        Request::SetEvents { path, events } => Reply::EventsSet {
+            result: backend
+                .set_demo_events(path.clone(), events)
+                .await
+                .map_err(message),
+            path,
+        },
+        Request::Rename { path, new_path } => Reply::Renamed {
+            result: backend.rename_demo(&path, &new_path).await.map_err(message),
+            path,
+            new_path,
+        },
+        Request::Delete { path, trash } => Reply::Deleted {
+            result: backend.delete_demo(&path, trash).await.map_err(message),
+            path,
+        },
+        Request::SetTagsOfEach(changes) => {
+            let tasks = changes.into_iter().map(|(path, tags)| {
+                let backend = Arc::clone(&backend);
+                let task = tokio::spawn({
+                    let path = path.clone();
+                    async move { backend.set_demo_tags(path, tags).await.map_err(message) }
+                });
+                (path, task)
+            });
+            Reply::Batch(failures(tasks.collect()).await)
+        }
+        Request::DeleteEach { paths, trash } => {
+            let tasks = paths.into_iter().map(|path| {
+                let backend = Arc::clone(&backend);
+                let task = {
+                    let path = path.clone();
+                    tokio::spawn(
+                        async move { backend.delete_demo(&path, trash).await.map_err(message) },
+                    )
+                };
+                (path, task)
+            });
+            Reply::Batch(failures(tasks.collect()).await)
+        }
+        // `Services::run` runs these itself, since they need more than the backend
+        Request::Settings(_) => Reply::Settings(Err("not a backend request".into())),
+        Request::Rcon { command } => Reply::Rcon {
+            command,
+            result: Err("not a backend request".into()),
+        },
+    }
+}
+
+/// Waits for every task, and lists the demos they failed for, logging why
+async fn failures(tasks: Vec<(String, JoinHandle<Result<(), String>>)>) -> Vec<Failure> {
+    let mut failures = Vec::new();
+    for (path, task) in tasks {
+        let error = match task.await {
+            Ok(Ok(())) => continue,
+            Ok(Err(error)) => error,
+            Err(error) => error.to_string(),
+        };
+        log::error!("{path}: {error}");
+        // As the demo's name, its file name without `.dem`
+        failures.push(Failure {
+            name: Path::new(&path)
+                .file_stem()
+                .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned()),
+            error,
+        });
+    }
+
+    failures
 }
 
 /// A receiver of the channel of `receiver` that sees its current value as seen, as a new

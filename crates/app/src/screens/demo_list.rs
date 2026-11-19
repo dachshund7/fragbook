@@ -686,14 +686,14 @@ mod tests {
             commands,
             [Command::Request(Request::Rename {
                 path: "/demos/a.dem".into(),
-                new_path: "/demos/b.dem".into(),
+                new_path: dialogs::tests::in_demos("b.dem"),
             })]
         );
 
         let commands = list.reply(
             Reply::Renamed {
                 path: "/demos/a.dem".into(),
-                new_path: "/demos/b.dem".into(),
+                new_path: dialogs::tests::in_demos("b.dem"),
                 result: Ok(()),
             },
             &context(),

@@ -466,8 +466,8 @@ impl TagEach {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
+pub(crate) mod tests {
+    use std::{path::Path, sync::Arc};
 
     use super::{Dialog, Done, Msg, Outcome};
     use crate::{
@@ -476,6 +476,15 @@ mod tests {
         request::{Reply, Request},
         selection::tests::demo,
     };
+
+    /// The path of `name` in `/demos`, joined as `validate::renamed_path` joins it: with `\` on
+    /// Windows
+    pub(crate) fn in_demos(name: &str) -> String {
+        Path::new("/demos")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
 
     fn rename_dialog() -> Dialog {
         let mut demo = Arc::unwrap_or_clone(demo("match", 1, &[]));
@@ -501,7 +510,7 @@ mod tests {
         dialog.update(Msg::Text("final".into()), false);
         let rename = Request::Rename {
             path: "/demos/match.dem".into(),
-            new_path: "/demos/final.dem".into(),
+            new_path: in_demos("final.dem"),
         };
         assert_eq!(dialog.update(Msg::Confirm, false), Outcome::request(rename));
         assert!(dialog.is_busy());
@@ -511,7 +520,7 @@ mod tests {
         // The backend refuses: the error shows, and the dialog stays
         let refused = Reply::Renamed {
             path: "/demos/match.dem".into(),
-            new_path: "/demos/final.dem".into(),
+            new_path: in_demos("final.dem"),
             result: Err("a file named final.dem already exists".into()),
         };
         assert_eq!(dialog.reply(&refused), Outcome::stay());
@@ -531,7 +540,7 @@ mod tests {
         dialog.update(Msg::Confirm, false);
         let renamed = Reply::Renamed {
             path: "/demos/match.dem".into(),
-            new_path: "/demos/final2.dem".into(),
+            new_path: in_demos("final2.dem"),
             result: Ok(()),
         };
         assert_eq!(
@@ -541,7 +550,7 @@ mod tests {
                 close: true,
                 done: Some(Done::Renamed {
                     path: "/demos/match.dem".into(),
-                    new_path: "/demos/final2.dem".into(),
+                    new_path: in_demos("final2.dem"),
                 }),
             }
         );

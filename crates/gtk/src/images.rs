@@ -1,14 +1,20 @@
 //! The embedded images as textures, each decoded once, since many rows show the same one
+//!
+//! Icons drawn in two variants, light on dark and dark on light, are [`ThemedTexture`]s, which
+//! draw the one for the current style and redraw when it changes, so that rows built before a
+//! change follow it too.
 
 use std::{cell::RefCell, collections::HashMap};
 
 use fragbook_core::demo::analyser::Class;
-use gtk::{gdk, glib};
+use gtk::{gdk, glib, subclass::prelude::*};
 
 #[derive(Default)]
 pub struct Images {
     /// By the address of the PNG's bytes, which are static
     textures: RefCell<HashMap<usize, Option<gdk::Texture>>>,
+    /// By the address of the light variant's bytes
+    themed: RefCell<HashMap<usize, Option<ThemedTexture>>>,
 }
 
 impl Images {
@@ -17,20 +23,19 @@ impl Images {
         self.texture(fragbook_assets::map_thumbnail(map_name)?)
     }
 
-    /// A kill icon in the variant for the theme, and its size at 32 pixels high
-    pub fn kill_icon(&self, name: &str) -> (Option<gdk::Texture>, i32, i32) {
+    /// A kill icon, and its size at 32 pixels high
+    pub fn kill_icon(&self, name: &str) -> (Option<ThemedTexture>, i32, i32) {
         let icon = fragbook_assets::kill_icon(name);
-        let png = if is_dark() { icon.dark } else { icon.light };
         let height = 32;
         let width = i32::try_from(u64::from(icon.width) * 32 / u64::from(icon.height.max(1)))
             .unwrap_or(height);
 
-        (self.texture(png), width, height)
+        (self.themed(icon.light, icon.dark), width, height)
     }
 
-    pub fn killstreak_icon(&self) -> Option<gdk::Texture> {
+    pub fn killstreak_icon(&self) -> Option<ThemedTexture> {
         let icon = &fragbook_assets::KILLSTREAK_ICON;
-        self.texture(if is_dark() { icon.dark } else { icon.light })
+        self.themed(icon.light, icon.dark)
     }
 
     pub fn class_icon(&self, class: Class) -> Option<gdk::Texture> {
@@ -38,6 +43,21 @@ impl Images {
             .iter()
             .position(|known| *known == class)?;
         self.texture(fragbook_assets::CLASS_ICONS.get(index)?)
+    }
+
+    fn themed(&self, light: &'static [u8], dark: &'static [u8]) -> Option<ThemedTexture> {
+        if let Some(themed) = self.themed.borrow().get(&(light.as_ptr() as usize)) {
+            return themed.clone();
+        }
+
+        let themed = self
+            .texture(light)
+            .zip(self.texture(dark))
+            .map(|(light, dark)| ThemedTexture::new(light, dark));
+        self.themed
+            .borrow_mut()
+            .insert(light.as_ptr() as usize, themed.clone());
+        themed
     }
 
     fn texture(&self, png: &'static [u8]) -> Option<gdk::Texture> {
@@ -53,8 +73,86 @@ impl Images {
     }
 }
 
-/// Whether the theme is dark, which picks the kill icons' variant: light on dark, or dark on
-/// light
-fn is_dark() -> bool {
-    adw::StyleManager::default().is_dark()
+mod imp {
+    use std::cell::{OnceCell, RefCell};
+
+    use adw::prelude::*;
+    use gtk::{gdk, glib, subclass::prelude::*};
+
+    #[derive(Default)]
+    pub struct ThemedTexture {
+        /// Dark on light, and light on dark
+        pub variants: OnceCell<(gdk::Texture, gdk::Texture)>,
+        /// The style manager's `notify::dark`, which redraws the texture
+        pub dark_changed: RefCell<Option<glib::SignalHandlerId>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for ThemedTexture {
+        const NAME: &'static str = "FragbookThemedTexture";
+        type Type = super::ThemedTexture;
+        type Interfaces = (gdk::Paintable,);
+    }
+
+    impl ObjectImpl for ThemedTexture {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let texture = self.obj().downgrade();
+            let handler = adw::StyleManager::default().connect_dark_notify(move |_manager| {
+                if let Some(texture) = texture.upgrade() {
+                    texture.invalidate_contents();
+                }
+            });
+            self.dark_changed.replace(Some(handler));
+        }
+
+        fn dispose(&self) {
+            if let Some(handler) = self.dark_changed.take() {
+                adw::StyleManager::default().disconnect(handler);
+            }
+        }
+    }
+
+    impl PaintableImpl for ThemedTexture {
+        fn intrinsic_width(&self) -> i32 {
+            self.current().map_or(0, TextureExt::width)
+        }
+
+        fn intrinsic_height(&self) -> i32 {
+            self.current().map_or(0, TextureExt::height)
+        }
+
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            if let Some(texture) = self.current() {
+                texture.snapshot(snapshot, width, height);
+            }
+        }
+    }
+
+    impl ThemedTexture {
+        /// The variant for the current style
+        fn current(&self) -> Option<&gdk::Texture> {
+            let (light, dark) = self.variants.get()?;
+            Some(if adw::StyleManager::default().is_dark() {
+                dark
+            } else {
+                light
+            })
+        }
+    }
+}
+
+glib::wrapper! {
+    /// An icon in two variants, which draws the one for the current style: the light variant
+    /// (dark on light) in a light style, the dark one (light on dark) in a dark style
+    pub struct ThemedTexture(ObjectSubclass<imp::ThemedTexture>)
+        @implements gdk::Paintable;
+}
+
+impl ThemedTexture {
+    fn new(light: gdk::Texture, dark: gdk::Texture) -> Self {
+        let themed: Self = glib::Object::new();
+        let _set = themed.imp().variants.set((light, dark));
+        themed
+    }
 }

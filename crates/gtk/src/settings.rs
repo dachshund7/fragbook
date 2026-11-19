@@ -9,7 +9,7 @@ use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
     screens::Msg,
-    settings::{self, DemoDir, Settings, SettingsChange},
+    settings::{self, ColorScheme, DemoDir, Settings, SettingsChange},
 };
 use gtk::glib;
 
@@ -20,6 +20,8 @@ mod imp {
     #[derive(CompositeTemplate, Default)]
     #[template(resource = "/io/github/dachshund7/Fragbook/ui/settings.ui")]
     pub struct SettingsDialog {
+        #[template_child]
+        pub color_scheme: gtk::TemplateChild<adw::ComboRow>,
         #[template_child]
         pub password: gtk::TemplateChild<adw::EntryRow>,
         #[template_child]
@@ -82,6 +84,24 @@ impl SettingsView {
             }
         };
 
+        // The model first, as setting one selects its first item
+        imp.color_scheme.set_model(Some(&gtk::StringList::new(
+            &ColorScheme::ALL.map(ColorScheme::label),
+        )));
+        imp.color_scheme.connect_selected_notify({
+            let change = change.clone();
+            let rendering = Rc::clone(&rendering);
+            move |row| {
+                let scheme = usize::try_from(row.selected())
+                    .ok()
+                    .and_then(|index| ColorScheme::ALL.get(index));
+                if let Some(scheme) = scheme
+                    && !rendering.get()
+                {
+                    change(SettingsChange::ColorScheme(*scheme));
+                }
+            }
+        });
         imp.password.connect_apply({
             let change = change.clone();
             move |row| change(SettingsChange::RconPassword(row.text().into()))
@@ -142,6 +162,13 @@ impl SettingsView {
             .is_none_or(|shown| shown.rcon_password != settings.rcon_password)
         {
             imp.password.set_text(&settings.rcon_password);
+        }
+        if let Some(index) = ColorScheme::ALL
+            .iter()
+            .position(|scheme| *scheme == settings.color_scheme)
+            .and_then(|index| u32::try_from(index).ok())
+        {
+            imp.color_scheme.set_selected(index);
         }
         imp.skip_trash.set_active(settings.skip_trash);
         imp.background_analysis

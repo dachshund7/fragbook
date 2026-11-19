@@ -6,6 +6,15 @@ template $FragbookSettingsDialog: Adw.PreferencesDialog {
 
   Adw.PreferencesPage {
     Adw.PreferencesGroup {
+      title: "Appearance";
+
+      // Its options are `ColorScheme::ALL`, set in code
+      Adw.ComboRow color_scheme {
+        title: "Style";
+      }
+    }
+
+    Adw.PreferencesGroup {
       title: "RCON";
       description: "Set or generate your own RCON password";
 

@@ -2,11 +2,12 @@
 //!
 //! Debug builds keep their own file (`settings-dev.json`), as dev and release builds of the Tauri
 //! app kept their own webview storage. The keys are those the Tauri app stored, so that importing
-//! its settings maps one to one:
+//! its settings maps one to one, plus `colorScheme`, which it didn't have (it was always dark):
 //!
 //! ```json
 //! {
 //!   "backgroundAnalysis": true,
+//!   "colorScheme": "system",
 //!   "demoDirs": [{ "path": "/home/me/tf/demos", "label": "My demos" }],
 //!   "preferredPlayOption": "rcon",
 //!   "rconPassword": "aB3dE5gH7j",
@@ -71,6 +72,42 @@ impl DemoDir {
     }
 }
 
+/// Whether the app looks light or dark
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorScheme {
+    /// As the system prefers, and light if it has no preference
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ColorScheme {
+    /// In the order the settings offer them
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "Follow System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|scheme| scheme.key() == key)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// In the order they were added
@@ -81,6 +118,7 @@ pub struct Settings {
     pub preferred_play_option: PlayOption,
     /// Analyse the demos of each folder listed in the background
     pub background_analysis: bool,
+    pub color_scheme: ColorScheme,
     /// Set from the first launch until the user has been asked whether to import DemoMan's
     /// settings. The RCON monitor doesn't ping meanwhile: with TF2 running on DemoMan's password,
     /// each ping with the new random one would be a failed login.
@@ -97,6 +135,7 @@ impl Settings {
             skip_trash: false,
             preferred_play_option: PlayOption::Rcon,
             background_analysis: true,
+            color_scheme: ColorScheme::System,
             first_launch: true,
         }
     }
@@ -166,6 +205,7 @@ pub enum SettingsChange {
     SkipTrash(bool),
     PreferredPlayOption(PlayOption),
     BackgroundAnalysis(bool),
+    ColorScheme(ColorScheme),
     /// Ends the first launch: DemoMan's settings are imported, or else TF2's demo folder is
     /// added if it isn't listed
     EndFirstLaunch {
@@ -194,6 +234,7 @@ impl SettingsChange {
             Self::SkipTrash(skip_trash) => settings.skip_trash = skip_trash,
             Self::PreferredPlayOption(option) => settings.preferred_play_option = option,
             Self::BackgroundAnalysis(enabled) => settings.background_analysis = enabled,
+            Self::ColorScheme(scheme) => settings.color_scheme = scheme,
             Self::EndFirstLaunch {
                 import,
                 tf2_demo_dir,
@@ -560,6 +601,14 @@ fn parse(object: &Map<String, Value>, bytes: &[u8], fallback: &Settings) -> (Set
         &mut problems,
     )
     .and_then(Value::as_bool);
+    let color_scheme = field(
+        object,
+        "colorScheme",
+        |value| value.as_str().and_then(ColorScheme::from_key).is_some(),
+        &mut problems,
+    )
+    .and_then(Value::as_str)
+    .and_then(ColorScheme::from_key);
 
     // From the text rather than `object`, whose keys are sorted: DemoMan's form is an object
     let demo_dirs = if object.contains_key("demoDirs") {
@@ -589,6 +638,7 @@ fn parse(object: &Map<String, Value>, bytes: &[u8], fallback: &Settings) -> (Set
         skip_trash: skip_trash.unwrap_or(fallback.skip_trash),
         preferred_play_option: preferred_play_option.unwrap_or(fallback.preferred_play_option),
         background_analysis: background_analysis.unwrap_or(fallback.background_analysis),
+        color_scheme: color_scheme.unwrap_or(fallback.color_scheme),
         // Not a problem when missing: only a new file has it
         first_launch: object
             .get("firstLaunch")
@@ -777,6 +827,7 @@ fn write_fields(object: &mut Map<String, Value>, settings: &Settings) {
         "backgroundAnalysis".into(),
         settings.background_analysis.into(),
     );
+    object.insert("colorScheme".into(), settings.color_scheme.key().into());
     if settings.first_launch {
         object.insert("firstLaunch".into(), true.into());
     } else {
@@ -791,7 +842,9 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{DemoDir, Imported, Settings, SettingsChange, SettingsFile, random_password};
+    use super::{
+        ColorScheme, DemoDir, Imported, Settings, SettingsChange, SettingsFile, random_password,
+    };
     use crate::play::PlayOption;
 
     fn dir(path: &str, label: &str) -> DemoDir {
@@ -818,10 +871,20 @@ mod tests {
         SettingsChange::SkipTrash(true).apply(&mut settings);
         SettingsChange::PreferredPlayOption(PlayOption::CopyCommand).apply(&mut settings);
         SettingsChange::BackgroundAnalysis(false).apply(&mut settings);
+        SettingsChange::ColorScheme(ColorScheme::Dark).apply(&mut settings);
         assert_eq!(settings.rcon_password, "secret");
         assert!(settings.skip_trash);
         assert_eq!(settings.preferred_play_option, PlayOption::CopyCommand);
         assert!(!settings.background_analysis);
+        assert_eq!(settings.color_scheme, ColorScheme::Dark);
+    }
+
+    #[test]
+    fn test_color_scheme_keys() {
+        for scheme in ColorScheme::ALL {
+            assert_eq!(ColorScheme::from_key(scheme.key()), Some(scheme));
+        }
+        assert_eq!(ColorScheme::from_key("System"), None);
     }
 
     #[test]
@@ -902,6 +965,8 @@ mod tests {
         assert!(!settings.skip_trash);
         assert!(settings.background_analysis);
         assert_eq!(settings.preferred_play_option, PlayOption::Rcon);
+        assert_eq!(settings.color_scheme, ColorScheme::System);
+        assert_eq!(read_json(&path)["colorScheme"], "system");
         // The random password is kept, and it's still a first launch until it's answered
         let mut again = SettingsFile::load(path.clone()).unwrap();
         assert_eq!(again.settings().rcon_password, settings.rcon_password);
@@ -935,6 +1000,7 @@ mod tests {
                 "skipTrash": true,
                 "preferredPlayOption": "copyCommand",
                 "backgroundAnalysis": false,
+                "colorScheme": "dark",
             }),
         );
         let before = fs::read(&path).unwrap();
@@ -949,6 +1015,7 @@ mod tests {
                 skip_trash: true,
                 preferred_play_option: PlayOption::CopyCommand,
                 background_analysis: false,
+                color_scheme: ColorScheme::Dark,
                 first_launch: false,
             }
         );
@@ -992,6 +1059,7 @@ mod tests {
             "rconPassword": 12345,
             "skipTrash": true,
             "preferredPlayOption": "telepathy",
+            "colorScheme": "sepia",
             "demoDirs": [{ "path": "/a", "label": "A" }],
             "unknownKey": [1, 2],
         });
@@ -1003,6 +1071,7 @@ mod tests {
         assert_ne!(settings.rcon_password, "12345");
         assert!(settings.skip_trash);
         assert_eq!(settings.preferred_play_option, PlayOption::Rcon);
+        assert_eq!(settings.color_scheme, ColorScheme::System);
         assert_eq!(settings.demo_dirs, [demo_dir("/a", "A")]);
         // Written back with the defaults, keeping the unknown key
         let json = read_json(&path);

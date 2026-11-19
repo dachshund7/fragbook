@@ -32,7 +32,7 @@ pub fn render(content: &gtk::Box, row: &Row, images: &Images) {
             Segment::Player { name, team } => label(name, &[team_class(*team)]).upcast(),
             Segment::Team(team) => label(describe::team_name(*team), &[team_class(*team)]).upcast(),
             Segment::KillIcon(name) => {
-                let (texture, width, height) = images.kill_icon(name);
+                let (icon, width, height) = images.kill_icon(name);
                 let picture = gtk::Picture::builder()
                     .width_request(width)
                     .height_request(height)
@@ -41,7 +41,7 @@ pub fn render(content: &gtk::Box, row: &Row, images: &Images) {
                     .margin_start(4)
                     .margin_end(4)
                     .build();
-                picture.set_paintable(texture.as_ref());
+                picture.set_paintable(icon.as_ref());
                 picture.upcast()
             }
             Segment::Killstreak(count) => {

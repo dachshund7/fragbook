@@ -16,6 +16,7 @@ use async_channel::Sender;
 use fragbook_app::{
     screens::{App, Effect, Msg, Page, PageId, Route, Target, UiEffect, add_folder},
     services::Services,
+    settings::ColorScheme,
 };
 use gtk::{gio, glib};
 
@@ -60,6 +61,8 @@ pub struct Ui {
     add_folder: Option<dialogs::AddFolderView>,
     settings: Option<SettingsView>,
     first_launch_asked: bool,
+    /// The style last applied, since applying one restyles every widget
+    color_scheme: Option<ColorScheme>,
     /// The deadline the timer is set for, and its source
     timer: Option<(Instant, glib::SourceId)>,
     /// Set once the window's close request has passed
@@ -99,6 +102,7 @@ impl Ui {
             add_folder: None,
             settings: None,
             first_launch_asked: false,
+            color_scheme: None,
             timer: None,
             closed,
         }
@@ -118,9 +122,20 @@ impl Ui {
     }
 
     pub fn render(&mut self, app: &App) {
-        self.render_stack(app);
-
         let context = app.context();
+        // Before the first render presents the window, so that it doesn't show in the wrong style
+        let scheme = context.settings.color_scheme;
+        if self.color_scheme != Some(scheme) {
+            adw::StyleManager::default().set_color_scheme(match scheme {
+                // libadwaita's own default: the system's preference, else light
+                ColorScheme::System => adw::ColorScheme::Default,
+                ColorScheme::Light => adw::ColorScheme::ForceLight,
+                ColorScheme::Dark => adw::ColorScheme::ForceDark,
+            });
+            self.color_scheme = Some(scheme);
+        }
+
+        self.render_stack(app);
         for (id, view) in &mut self.pages {
             match (view, app.page(*id)) {
                 (PageView::Folders(folders), Some(Page::Folders)) => {

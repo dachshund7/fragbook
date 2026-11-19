@@ -1,0 +1,103 @@
+//! Numbers as the UIs show them
+//!
+//! Dates aren't here: their format follows the platform's locale, so each UI formats them with
+//! its toolkit (`glib::DateTime::format`, the Windows date APIs).
+
+/// `count` and the noun for it, in the singular for 1: "1 demo", "3 demos"
+#[must_use]
+pub fn count(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+/// A playing time, to the second under a minute, else to the minute: "45 seconds",
+/// "1 minute", "2 hours, 0 minutes". Negative and non-finite values count as 0.
+#[must_use]
+pub fn duration(seconds: f64) -> String {
+    let seconds = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a finite, non-negative value, and one too large for u64 saturates"
+    )]
+    let whole_seconds = seconds.floor() as u64;
+
+    if whole_seconds < 60 {
+        return count_u64(whole_seconds, "second");
+    }
+
+    let minutes = count_u64(whole_seconds / 60 % 60, "minute");
+    if whole_seconds < 3600 {
+        return minutes;
+    }
+
+    format!("{}, {minutes}", count_u64(whole_seconds / 3600, "hour"))
+}
+
+fn count_u64(count: u64, unit: &str) -> String {
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+/// A file size in SI units with one decimal, halves rounded up: "999.0 B", "1.5 kB", "56.3 MB"
+#[must_use]
+pub fn file_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+
+    let mut unit = "B";
+    let mut divisor: u128 = 1;
+    for next_unit in UNITS.into_iter().skip(1) {
+        if u128::from(bytes) / divisor < 1000 {
+            break;
+        }
+        unit = next_unit;
+        divisor *= 1000;
+    }
+
+    let tenths = (u128::from(bytes) * 10 + divisor / 2) / divisor;
+
+    format!("{}.{} {unit}", tenths / 10, tenths % 10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{count, duration, file_size};
+
+    #[test]
+    fn test_count() {
+        assert_eq!(count(1, "Bookmark", "Bookmarks"), "1 Bookmark");
+        assert_eq!(count(0, "demo", "demos"), "0 demos");
+    }
+
+    #[test]
+    fn test_duration() {
+        assert_eq!(duration(0.0), "0 seconds");
+        assert_eq!(duration(1.9), "1 second");
+        assert_eq!(duration(59.99), "59 seconds");
+        // Seconds are dropped from a minute on
+        assert_eq!(duration(60.0), "1 minute");
+        assert_eq!(duration(3599.0), "59 minutes");
+        assert_eq!(duration(3600.0), "1 hour, 0 minutes");
+        assert_eq!(duration(7321.0), "2 hours, 2 minutes");
+        assert_eq!(duration(90_061.0), "25 hours, 1 minute");
+        assert_eq!(duration(-5.0), "0 seconds");
+        assert_eq!(duration(f64::NAN), "0 seconds");
+    }
+
+    #[test]
+    fn test_file_size() {
+        assert_eq!(file_size(0), "0.0 B");
+        assert_eq!(file_size(999), "999.0 B");
+        assert_eq!(file_size(1000), "1.0 kB");
+        // Halves round up, as JavaScript's `toFixed` did
+        assert_eq!(file_size(1250), "1.3 kB");
+        assert_eq!(file_size(1249), "1.2 kB");
+        assert_eq!(file_size(56_312_345), "56.3 MB");
+        // Rounding doesn't move to the next unit
+        assert_eq!(file_size(999_999), "1000.0 kB");
+        assert_eq!(file_size(4_200_000_000_000_000), "4200.0 TB");
+        assert_eq!(file_size(u64::MAX), "18446744.1 TB");
+    }
+}

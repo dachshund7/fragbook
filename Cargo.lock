@@ -1450,6 +1450,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fragbook-app"
+version = "2.2.0"
+dependencies = [
+ "fastrand",
+ "fragbook-core",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "fragbook-core"
 version = "2.2.0"
 dependencies = [

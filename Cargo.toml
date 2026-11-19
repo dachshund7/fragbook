@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "src-tauri"]
+members = ["crates/app", "crates/core", "src-tauri"]
 # Vendored dependencies are not ours to lint, format or test
 exclude = ["vendor/tf-demo-parser"]
 resolver = "3"

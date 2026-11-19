@@ -1,0 +1,408 @@
+//! The details view's players tab: the teams, a player's classes, and their scoreboards
+
+use fragbook_core::demo::analyser::{Class, GameSummary, PlayerSummary, Scoreboard, Team};
+
+use crate::format;
+
+/// The classes in the order of [`PlayerSummary::time_on_class`]
+pub const CLASSES: [Class; 9] = [
+    Class::Scout,
+    Class::Sniper,
+    Class::Soldier,
+    Class::Demoman,
+    Class::Medic,
+    Class::Heavy,
+    Class::Pyro,
+    Class::Spy,
+    Class::Engineer,
+];
+
+/// The name of a class, as the game writes it
+#[must_use]
+pub const fn class_name(class: Class) -> &'static str {
+    match class {
+        Class::Scout => "Scout",
+        Class::Sniper => "Sniper",
+        Class::Soldier => "Soldier",
+        Class::Demoman => "Demoman",
+        Class::Medic => "Medic",
+        Class::Heavy => "Heavy",
+        Class::Pyro => "Pyro",
+        Class::Spy => "Spy",
+        Class::Engineer => "Engineer",
+        Class::Other => "Other",
+    }
+}
+
+/// The team a player spent the most time on, or [`Team::Other`] if neither, such as a spectator
+#[must_use]
+pub fn primary_team(player: &PlayerSummary) -> Team {
+    let [red, blue] = player.time_on_team;
+
+    match blue.cmp(&red) {
+        std::cmp::Ordering::Greater => Team::Blue,
+        std::cmp::Ordering::Less => Team::Red,
+        std::cmp::Ordering::Equal => Team::Other,
+    }
+}
+
+/// The class a player played longest, the first of them on a tie, or none if they played none
+#[must_use]
+pub fn primary_class(player: &PlayerSummary) -> Option<Class> {
+    let mut primary = None;
+    let mut longest = 0;
+
+    for (class, &time) in CLASSES.iter().zip(&player.time_on_class) {
+        if time > longest {
+            longest = time;
+            primary = Some(*class);
+        }
+    }
+
+    primary
+}
+
+/// The players by the team they spent the most time on
+#[derive(Debug)]
+pub struct Teams<'a> {
+    /// By points, the most first
+    pub blue: Vec<&'a PlayerSummary>,
+    /// By points, the most first
+    pub red: Vec<&'a PlayerSummary>,
+    /// Spectators, and players who spent as much time on both teams, in the demo's order
+    pub others: Vec<&'a PlayerSummary>,
+}
+
+impl<'a> Teams<'a> {
+    #[must_use]
+    pub fn of(summary: &'a GameSummary) -> Self {
+        let mut teams = Self {
+            blue: Vec::new(),
+            red: Vec::new(),
+            others: Vec::new(),
+        };
+
+        for player in &summary.players {
+            match primary_team(player) {
+                Team::Blue => teams.blue.push(player),
+                Team::Red => teams.red.push(player),
+                Team::Other | Team::Spectator => teams.others.push(player),
+            }
+        }
+        for team in [&mut teams.blue, &mut teams.red] {
+            team.sort_by_key(|player| std::cmp::Reverse(player.scoreboard.points));
+        }
+
+        teams
+    }
+}
+
+/// The player the details view shows first: the one who recorded the demo, or the first one
+#[must_use]
+pub fn main_player(summary: &GameSummary) -> Option<&PlayerSummary> {
+    summary
+        .players
+        .iter()
+        .find(|player| player.user_id == summary.local_user_id)
+        .or_else(|| summary.players.first())
+}
+
+/// The link to a player's Steam profile, or none for a bot
+#[must_use]
+pub fn steam_profile_url(player: &PlayerSummary) -> Option<String> {
+    (player.steam_id != "0")
+        .then(|| format!("https://steamcommunity.com/profiles/{}", player.steam_id))
+}
+
+/// A part of the class playtime bar
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassTime {
+    pub class: Class,
+    /// The share of the player's time, from 0 to 1
+    pub fraction: f64,
+    /// "Soldier: 12 minutes"
+    pub tooltip: String,
+}
+
+/// A player's classes for the playtime bar, the longest played first. Classes played for a
+/// second or less are left out, but count towards the total that the fractions divide.
+#[must_use]
+pub fn class_times(player: &PlayerSummary, interval_per_tick: f32) -> Vec<ClassTime> {
+    let interval_per_tick = decimal_f64(interval_per_tick);
+    let total: usize = player.time_on_class.iter().sum();
+
+    let mut classes: Vec<(Class, usize)> = CLASSES
+        .into_iter()
+        .zip(player.time_on_class)
+        // Some demos have classes played for less than a second
+        .filter(|&(_class, ticks)| as_f64(ticks) * interval_per_tick > 1.0)
+        .collect();
+    classes.sort_by_key(|&(_class, ticks)| std::cmp::Reverse(ticks));
+
+    classes
+        .into_iter()
+        .map(|(class, ticks)| ClassTime {
+            class,
+            fraction: as_f64(ticks) / as_f64(total),
+            tooltip: format!(
+                "{}: {}",
+                class_name(class),
+                format::duration(as_f64(ticks) * interval_per_tick)
+            ),
+        })
+        .collect()
+}
+
+/// `value` as the decimal it stands for: `0.015` for `0.015f32`, which is `0.01499999966…`, and
+/// would put 4000 ticks at 59.99 seconds. JSON passed the shortest decimal to the old UI, too.
+fn decimal_f64(value: f32) -> f64 {
+    value
+        .to_string()
+        .parse()
+        .unwrap_or_else(|_| f64::from(value))
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a count of ticks, far below 2^52"
+)]
+fn as_f64(ticks: usize) -> f64 {
+    ticks as f64
+}
+
+/// Which scoreboard of a player the details view shows
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScoreboardTab {
+    /// The whole match
+    #[default]
+    Match,
+    /// A round, counted from 0
+    Round(u32),
+}
+
+/// A tab for a round's scoreboard
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoundTab {
+    pub round: u32,
+    /// "Round 1" for round 0
+    pub label: String,
+    /// Whether the player has a scoreboard for the round
+    pub enabled: bool,
+}
+
+/// The round tabs to show for `player`, one for each round of the match
+#[must_use]
+pub fn round_tabs(summary: &GameSummary, player: &PlayerSummary) -> Vec<RoundTab> {
+    (0..summary.num_rounds)
+        .map(|round| RoundTab {
+            round,
+            label: format!("Round {}", round + 1),
+            enabled: player.round_scoreboards.contains_key(&round),
+        })
+        .collect()
+}
+
+/// The scoreboard of `player` that `tab` chooses, with the tab it's really from: the match's, if
+/// the player has none for the round, as after choosing another player
+#[must_use]
+pub fn scoreboard(player: &PlayerSummary, tab: ScoreboardTab) -> (&Scoreboard, ScoreboardTab) {
+    match tab {
+        ScoreboardTab::Round(round) => match player.round_scoreboards.get(&round) {
+            Some(scoreboard) => (scoreboard, tab),
+            None => (&player.scoreboard, ScoreboardTab::Match),
+        },
+        ScoreboardTab::Match => (&player.scoreboard, tab),
+    }
+}
+
+/// A value of a scoreboard, with its label
+pub type Stat = (&'static str, fn(&Scoreboard) -> u32);
+
+/// The scoreboard's 16 values, by row, as the game's scoreboard lays them out
+pub const SCOREBOARD_STATS: [[Stat; 4]; 4] = [
+    [
+        ("Kills", |scoreboard| scoreboard.kills),
+        ("Captures", |scoreboard| scoreboard.captures),
+        ("Invulns", |scoreboard| scoreboard.ubercharges),
+        ("Backstabs", |scoreboard| scoreboard.backstabs),
+    ],
+    [
+        ("Deaths", |scoreboard| scoreboard.deaths),
+        ("Defenses", |scoreboard| scoreboard.defenses),
+        ("Headshots", |scoreboard| scoreboard.headshots),
+        ("Bonus", |scoreboard| scoreboard.bonus_points),
+    ],
+    [
+        ("Assists", |scoreboard| scoreboard.assists),
+        ("Domination", |scoreboard| scoreboard.dominations),
+        ("Teleports", |scoreboard| scoreboard.teleports),
+        ("Support", |scoreboard| scoreboard.support),
+    ],
+    [
+        ("Destruction", |scoreboard| scoreboard.buildings_destroyed),
+        ("Revenge", |scoreboard| scoreboard.revenges),
+        ("Healing", |scoreboard| scoreboard.healing),
+        ("Damage", |scoreboard| scoreboard.damage_dealt),
+    ],
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use fragbook_core::demo::analyser::{Class, GameSummary, PlayerSummary, Scoreboard, Team};
+
+    use super::{
+        ClassTime, ScoreboardTab, Teams, class_times, main_player, primary_class, primary_team,
+        round_tabs, scoreboard, steam_profile_url,
+    };
+
+    fn player(user_id: u16, time_on_team: [usize; 2], points: u32) -> PlayerSummary {
+        PlayerSummary {
+            name: format!("player {user_id}"),
+            steam_id: "76561197960287930".into(),
+            user_id: user_id.into(),
+            time_on_team,
+            scoreboard: Scoreboard {
+                points,
+                ..Scoreboard::default()
+            },
+            ..PlayerSummary::default()
+        }
+    }
+
+    fn ids(players: &[&PlayerSummary]) -> Vec<u16> {
+        players.iter().map(|player| player.user_id.into()).collect()
+    }
+
+    #[test]
+    fn test_primary_team() {
+        assert_eq!(primary_team(&player(1, [10, 20], 0)), Team::Blue);
+        assert_eq!(primary_team(&player(1, [20, 10], 0)), Team::Red);
+        // Spectators and ties
+        assert_eq!(primary_team(&player(1, [0, 0], 0)), Team::Other);
+        assert_eq!(primary_team(&player(1, [5, 5], 0)), Team::Other);
+    }
+
+    #[test]
+    fn test_teams() {
+        let summary = GameSummary {
+            players: vec![
+                player(1, [10, 0], 5),
+                player(2, [0, 10], 3),
+                player(3, [10, 0], 9),
+                player(4, [0, 0], 99),
+                player(5, [0, 10], 7),
+                player(6, [10, 0], 5),
+            ],
+            ..GameSummary::default()
+        };
+
+        let teams = Teams::of(&summary);
+
+        assert_eq!(ids(&teams.red), [3, 1, 6]);
+        assert_eq!(ids(&teams.blue), [5, 2]);
+        assert_eq!(ids(&teams.others), [4]);
+    }
+
+    #[test]
+    fn test_primary_class() {
+        let mut scout = player(1, [0, 0], 0);
+        assert_eq!(primary_class(&scout), None);
+
+        scout.time_on_class = [5, 0, 0, 0, 0, 0, 0, 0, 5];
+        assert_eq!(primary_class(&scout), Some(Class::Scout));
+        scout.time_on_class = [5, 0, 0, 0, 0, 0, 0, 0, 6];
+        assert_eq!(primary_class(&scout), Some(Class::Engineer));
+    }
+
+    #[test]
+    fn test_class_times() {
+        let mut medic = player(1, [0, 0], 0);
+        // 0.015 s per tick: 1 s is 66.7 ticks
+        medic.time_on_class = [0, 60, 4000, 0, 6000, 0, 0, 0, 0];
+
+        let times = class_times(&medic, 0.015);
+
+        assert_eq!(
+            times,
+            [
+                ClassTime {
+                    class: Class::Medic,
+                    fraction: 6000.0 / 10060.0,
+                    tooltip: "Medic: 1 minute".into(),
+                },
+                ClassTime {
+                    class: Class::Soldier,
+                    fraction: 4000.0 / 10060.0,
+                    tooltip: "Soldier: 1 minute".into(),
+                },
+            ]
+        );
+        assert_eq!(class_times(&player(1, [0, 0], 0), 0.015), []);
+    }
+
+    #[test]
+    fn test_main_player() {
+        let mut summary = GameSummary {
+            players: vec![player(1, [0, 0], 0), player(2, [0, 0], 0)],
+            local_user_id: 2u16.into(),
+            ..GameSummary::default()
+        };
+        assert_eq!(
+            main_player(&summary).map(|player| player.user_id),
+            Some(2u16.into())
+        );
+
+        summary.local_user_id = 9u16.into();
+        assert_eq!(
+            main_player(&summary).map(|player| player.user_id),
+            Some(1u16.into())
+        );
+
+        summary.players.clear();
+        assert_eq!(main_player(&summary), None);
+    }
+
+    #[test]
+    fn test_scoreboards() {
+        let mut player = player(1, [0, 0], 10);
+        let round = Scoreboard {
+            points: 4,
+            ..Scoreboard::default()
+        };
+        player.round_scoreboards = HashMap::from([(1, round.clone())]);
+        let summary = GameSummary {
+            num_rounds: 2,
+            ..GameSummary::default()
+        };
+
+        let tabs: Vec<_> = round_tabs(&summary, &player)
+            .into_iter()
+            .map(|tab| (tab.label, tab.enabled))
+            .collect();
+        assert_eq!(tabs, [("Round 1".into(), false), ("Round 2".into(), true)]);
+
+        assert_eq!(
+            scoreboard(&player, ScoreboardTab::Round(1)),
+            (&round, ScoreboardTab::Round(1))
+        );
+        // A round without a scoreboard falls back to the match
+        assert_eq!(
+            scoreboard(&player, ScoreboardTab::Round(0)),
+            (&player.scoreboard, ScoreboardTab::Match)
+        );
+    }
+
+    #[test]
+    fn test_steam_profile_url() {
+        let mut bot = player(1, [0, 0], 0);
+        assert_eq!(
+            steam_profile_url(&bot).as_deref(),
+            Some("https://steamcommunity.com/profiles/76561197960287930")
+        );
+
+        bot.steam_id = "0".into();
+        assert_eq!(steam_profile_url(&bot), None);
+    }
+}

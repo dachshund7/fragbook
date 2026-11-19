@@ -81,8 +81,22 @@ actionbar.selection-mode > revealer > box {
   min-height: 40px;
 }
 
+/* The teams' tables, as dark as a view rather than a card in a dark style, as DemoMan's are, and
+   white in a light one */
+.team-table {
+  background-color: @view_bg_color;
+}
+
 row.chosen-player {
   background-color: alpha(@accent_bg_color, 0.15);
+}
+
+/* The chosen player's scoreboard, a shade darker than the window, as DemoMan's: more so in a
+   dark style, whose shade colour is stronger */
+.scoreboard {
+  background-color: @shade_color;
+  border-radius: 12px;
+  padding: 12px;
 }
 
 .console-request {

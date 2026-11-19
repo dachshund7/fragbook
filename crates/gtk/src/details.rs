@@ -441,9 +441,7 @@ impl DetailsView {
                 }
                 DemoEventType::Killstreak => {
                     let picture = gtk::Picture::builder()
-                        .width_request(17)
-                        .height_request(16)
-                        .can_shrink(true)
+                        .can_shrink(false)
                         .valign(gtk::Align::Center)
                         .build();
                     picture.set_paintable(self.images.killstreak_icon().as_ref());

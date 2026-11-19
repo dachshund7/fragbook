@@ -32,10 +32,9 @@ pub fn render(content: &gtk::Box, row: &Row, images: &Images) {
             Segment::Player { name, team } => label(name, &[team_class(*team)]).upcast(),
             Segment::Team(team) => label(describe::team_name(*team), &[team_class(*team)]).upcast(),
             Segment::KillIcon(name) => {
-                let (icon, width, height) = images.kill_icon(name);
+                // The icon keeps its own size
+                let icon = images.kill_icon(name);
                 let picture = gtk::Picture::builder()
-                    .width_request(width)
-                    .height_request(height)
                     .can_shrink(false)
                     .valign(gtk::Align::Center)
                     .margin_start(4)
@@ -52,9 +51,8 @@ pub fn render(content: &gtk::Box, row: &Row, images: &Images) {
                     .build();
                 streak.append(&label(&count.to_string(), &["heading"]));
                 let icon = gtk::Picture::builder()
-                    .width_request(17)
-                    .height_request(16)
-                    .can_shrink(true)
+                    .can_shrink(false)
+                    .valign(gtk::Align::Center)
                     .build();
                 icon.set_paintable(images.killstreak_icon().as_ref());
                 streak.append(&icon);

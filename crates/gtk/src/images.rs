@@ -2,7 +2,8 @@
 //!
 //! Icons drawn in two variants, light on dark and dark on light, are [`ThemedTexture`]s, which
 //! draw the one for the current style and redraw when it changes, so that rows built before a
-//! change follow it too.
+//! change follow it too. They also keep the size they're shown at, as DemoMan's: kill icons 32
+//! pixels high, the killstreak icon 17 by 16.
 
 use std::{cell::RefCell, collections::HashMap};
 
@@ -23,19 +24,20 @@ impl Images {
         self.texture(fragbook_assets::map_thumbnail(map_name)?)
     }
 
-    /// A kill icon, and its size at 32 pixels high
-    pub fn kill_icon(&self, name: &str) -> (Option<ThemedTexture>, i32, i32) {
+    /// A kill icon, 32 pixels high: a few are cut at other heights
+    pub fn kill_icon(&self, name: &str) -> Option<ThemedTexture> {
         let icon = fragbook_assets::kill_icon(name);
         let height = 32;
         let width = i32::try_from(u64::from(icon.width) * 32 / u64::from(icon.height.max(1)))
             .unwrap_or(height);
 
-        (self.themed(icon.light, icon.dark), width, height)
+        self.themed(icon.light, icon.dark, (width, height))
     }
 
+    /// The killstreak icon, at half its pixels' size
     pub fn killstreak_icon(&self) -> Option<ThemedTexture> {
         let icon = &fragbook_assets::KILLSTREAK_ICON;
-        self.themed(icon.light, icon.dark)
+        self.themed(icon.light, icon.dark, (17, 16))
     }
 
     pub fn class_icon(&self, class: Class) -> Option<gdk::Texture> {
@@ -45,7 +47,13 @@ impl Images {
         self.texture(fragbook_assets::CLASS_ICONS.get(index)?)
     }
 
-    fn themed(&self, light: &'static [u8], dark: &'static [u8]) -> Option<ThemedTexture> {
+    /// The icon in `light` and `dark`, shown at `size`, which is the same each time for an icon
+    fn themed(
+        &self,
+        light: &'static [u8],
+        dark: &'static [u8],
+        size: (i32, i32),
+    ) -> Option<ThemedTexture> {
         if let Some(themed) = self.themed.borrow().get(&(light.as_ptr() as usize)) {
             return themed.clone();
         }
@@ -53,7 +61,7 @@ impl Images {
         let themed = self
             .texture(light)
             .zip(self.texture(dark))
-            .map(|(light, dark)| ThemedTexture::new(light, dark));
+            .map(|(light, dark)| ThemedTexture::new(light, dark, size));
         self.themed
             .borrow_mut()
             .insert(light.as_ptr() as usize, themed.clone());
@@ -74,7 +82,7 @@ impl Images {
 }
 
 mod imp {
-    use std::cell::{OnceCell, RefCell};
+    use std::cell::{Cell, OnceCell, RefCell};
 
     use adw::prelude::*;
     use gtk::{gdk, glib, subclass::prelude::*};
@@ -83,6 +91,8 @@ mod imp {
     pub struct ThemedTexture {
         /// Dark on light, and light on dark
         pub variants: OnceCell<(gdk::Texture, gdk::Texture)>,
+        /// The width and height it's shown at
+        pub size: Cell<(i32, i32)>,
         /// The style manager's `notify::dark`, which redraws the texture
         pub dark_changed: RefCell<Option<glib::SignalHandlerId>>,
     }
@@ -115,11 +125,18 @@ mod imp {
 
     impl PaintableImpl for ThemedTexture {
         fn intrinsic_width(&self) -> i32 {
-            self.current().map_or(0, TextureExt::width)
+            self.size.get().0
         }
 
         fn intrinsic_height(&self) -> i32 {
-            self.current().map_or(0, TextureExt::height)
+            self.size.get().1
+        }
+
+        /// None, so that a `gtk::Picture` keeps the size rather than growing to the height its
+        /// row offers, keeping the aspect ratio: a timeline row's 40 pixels made the kill icons
+        /// 25 % larger than DemoMan's
+        fn intrinsic_aspect_ratio(&self) -> f64 {
+            0.0
         }
 
         fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
@@ -150,9 +167,11 @@ glib::wrapper! {
 }
 
 impl ThemedTexture {
-    fn new(light: gdk::Texture, dark: gdk::Texture) -> Self {
+    /// The icon in `light` and `dark`, shown `size` large whatever the textures' own size
+    fn new(light: gdk::Texture, dark: gdk::Texture, size: (i32, i32)) -> Self {
         let themed: Self = glib::Object::new();
         let _set = themed.imp().variants.set((light, dark));
+        themed.imp().size.set(size);
         themed
     }
 }

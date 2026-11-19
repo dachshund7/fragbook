@@ -1,7 +1,7 @@
 //! Numbers as the UIs show them
 //!
-//! Dates aren't here: their format follows the platform's locale, so each UI formats them with
-//! its toolkit (`glib::DateTime::format`, the Windows date APIs).
+//! Absolute dates aren't here: their format follows the platform's locale, so each UI formats
+//! them with its toolkit (`glib::DateTime::format`, the Windows date APIs).
 
 /// `count` and the noun for it, in the singular for 1: "1 demo", "3 demos"
 #[must_use]
@@ -37,6 +37,47 @@ pub fn duration(seconds: f64) -> String {
     format!("{}, {minutes}", count_u64(whole_seconds / 3600, "hour"))
 }
 
+/// How long ago `then` was at `now` (both Unix seconds), in its largest whole unit: "just now"
+/// under a minute, then "1 minute ago", "5 hours ago", "6 days ago", "3 weeks ago",
+/// "11 months ago", "2 years ago". A month is 30 days and a year 365, so a demo is
+/// "4 weeks ago" until its 30th day and "11 months ago" until its 365th. A time more than a
+/// minute ahead of `now` (a clock set wrong) is "in the future".
+#[must_use]
+pub fn time_ago(then: u64, now: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+
+    let Some(elapsed) = now.checked_sub(then) else {
+        return if then - now < MINUTE {
+            "just now"
+        } else {
+            "in the future"
+        }
+        .to_owned();
+    };
+
+    let days = elapsed / DAY;
+    let (count, unit) = if elapsed < MINUTE {
+        return "just now".to_owned();
+    } else if elapsed < HOUR {
+        (elapsed / MINUTE, "minute")
+    } else if elapsed < DAY {
+        (elapsed / HOUR, "hour")
+    } else if days < 7 {
+        (days, "day")
+    } else if days < 30 {
+        (days / 7, "week")
+    } else if days < 365 {
+        // Days 360 to 364 would make 12
+        ((days / 30).min(11), "month")
+    } else {
+        (days / 365, "year")
+    };
+
+    format!("{} ago", count_u64(count, unit))
+}
+
 fn count_u64(count: u64, unit: &str) -> String {
     format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
@@ -63,7 +104,7 @@ pub fn file_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{count, duration, file_size};
+    use super::{count, duration, file_size, time_ago};
 
     #[test]
     fn test_count() {
@@ -84,6 +125,44 @@ mod tests {
         assert_eq!(duration(90_061.0), "25 hours, 1 minute");
         assert_eq!(duration(-5.0), "0 seconds");
         assert_eq!(duration(f64::NAN), "0 seconds");
+    }
+
+    #[test]
+    fn test_time_ago() {
+        const NOW: u64 = 1_795_000_000; // November 2026
+        const HOUR: u64 = 3600;
+        const DAY: u64 = 24 * HOUR;
+        let ago = |seconds: u64| time_ago(NOW - seconds, NOW);
+
+        assert_eq!(ago(0), "just now");
+        assert_eq!(ago(59), "just now");
+        assert_eq!(ago(60), "1 minute ago");
+        assert_eq!(ago(119), "1 minute ago");
+        assert_eq!(ago(3599), "59 minutes ago");
+        assert_eq!(ago(HOUR), "1 hour ago");
+        assert_eq!(ago(5 * HOUR + 59 * 60), "5 hours ago");
+        assert_eq!(ago(DAY - 1), "23 hours ago");
+        assert_eq!(ago(DAY), "1 day ago");
+        assert_eq!(ago(7 * DAY - 1), "6 days ago");
+        assert_eq!(ago(7 * DAY), "1 week ago");
+        assert_eq!(ago(29 * DAY), "4 weeks ago");
+        assert_eq!(ago(30 * DAY), "1 month ago");
+        assert_eq!(ago(359 * DAY), "11 months ago");
+        // 360 / 30 is 12, which is a year
+        assert_eq!(ago(364 * DAY), "11 months ago");
+        assert_eq!(ago(365 * DAY), "1 year ago");
+        assert_eq!(ago(2 * 365 * DAY - 1), "1 year ago");
+        assert_eq!(ago(2 * 365 * DAY), "2 years ago");
+
+        // A clock a little behind the file's, and one set wrong
+        assert_eq!(time_ago(NOW + 30, NOW), "just now");
+        assert_eq!(time_ago(NOW + 59, NOW), "just now");
+        assert_eq!(time_ago(NOW + 60, NOW), "in the future");
+        assert_eq!(time_ago(u64::MAX, 0), "in the future");
+
+        // A file without a modification time is the epoch's
+        assert_eq!(time_ago(0, NOW), "56 years ago");
+        assert_eq!(time_ago(0, u64::MAX), "584942417355 years ago");
     }
 
     #[test]

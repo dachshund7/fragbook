@@ -3,8 +3,16 @@
 //! The list is a `gtk::ListView` over a `gio::ListStore` of [`DemoItem`]s. A new list replaces
 //! only the items between the unchanged ends, so GTK keeps the rows and the scroll position
 //! around them. Rows follow their item's `selected` property.
+//!
+//! Rows say how long ago their demo was recorded, so a timer brings the rows the list has built
+//! up to date every minute.
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
@@ -169,11 +177,9 @@ impl DemoRow {
         imp.stv.set_visible(demo.is_stv);
         imp.client.set_label(&demo.client_name);
         imp.client.set_visible(!demo.is_stv);
-        imp.time.set_label(&format!(
-            "{} · {}",
-            format_date(demo.birthtime),
-            format::duration(f64::from(demo.playback_time))
-        ));
+        imp.time
+            .set_tooltip_text(Some(&format!("Recorded {}", format_date(demo.birthtime))));
+        show_time(&imp.time, demo, unix_now());
 
         while let Some(child) = imp.tags.first_child() {
             imp.tags.remove(&child);
@@ -226,6 +232,20 @@ impl DemoRow {
         }
     }
 
+    /// Brings the time since the recording up to date, if the row shows a demo
+    fn update_time(&self, now: u64) {
+        let imp = self.imp();
+        // Not borrowed while the label changes, in case GTK binds a row meanwhile
+        let demo = imp
+            .bound
+            .borrow()
+            .as_ref()
+            .and_then(|(item, _)| item.demo().cloned());
+        if let Some(demo) = demo {
+            show_time(&imp.time, &demo, now);
+        }
+    }
+
     /// Styles the row itself: the list's widget around it must not be touched while the list
     /// binds it, or GTK crashes (GTK 4.22, in `gtk_widget_set_state_flags`)
     fn show_selected(&self, selected: bool) {
@@ -236,6 +256,23 @@ impl DemoRow {
             self.remove_css_class("selected-demo");
         }
     }
+}
+
+/// How long ago the demo was recorded, and its playing time
+fn show_time(label: &gtk::Label, demo: &Demo, now: u64) {
+    label.set_label(&format!(
+        "{} · {}",
+        format::time_ago(demo.birthtime, now),
+        format::duration(f64::from(demo.playback_time))
+    ));
+}
+
+/// The time in seconds since the Unix epoch, as `Demo::birthtime` counts it
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// The date and time in the user's locale
@@ -328,6 +365,16 @@ pub struct DemoListView {
     descending: gio::SimpleAction,
     dialog: Option<DemoDialog>,
     send_dialog: Rc<dyn Fn(dialog_model::Msg)>,
+    /// The timer that updates the rows' times, removed with the view
+    time_updates: Option<glib::SourceId>,
+}
+
+impl Drop for DemoListView {
+    fn drop(&mut self) {
+        if let Some(source) = self.time_updates.take() {
+            source.remove();
+        }
+    }
 }
 
 impl DemoListView {
@@ -351,10 +398,24 @@ impl DemoListView {
 
         let store = gio::ListStore::new::<DemoItem>();
         let revision = Rc::new(Cell::new(0));
+        let rows = Rc::new(RefCell::new(Vec::new()));
         imp.list_view
             .set_model(Some(&gtk::NoSelection::new(Some(store.clone()))));
         imp.list_view
-            .set_factory(Some(&factory(&emit, &revision, images)));
+            .set_factory(Some(&factory(&emit, &revision, &rows, images)));
+        let time_updates = glib::timeout_add_seconds_local(60, move || {
+            // Not borrowed while the labels change, in case GTK builds a row meanwhile
+            let live: Vec<DemoRow> = {
+                let mut rows = rows.borrow_mut();
+                rows.retain(|row: &glib::WeakRef<DemoRow>| row.upgrade().is_some());
+                rows.iter().filter_map(glib::WeakRef::upgrade).collect()
+            };
+            let now = unix_now();
+            for row in live {
+                row.update_time(now);
+            }
+            glib::ControlFlow::Continue
+        });
         imp.list_view.connect_activate({
             let emit = emit.clone();
             let store = store.clone();
@@ -386,6 +447,7 @@ impl DemoListView {
             descending,
             dialog: None,
             send_dialog,
+            time_updates: Some(time_updates),
         }
     }
 
@@ -553,9 +615,11 @@ fn splice(store: &gio::ListStore, old: &[Arc<Demo>], new: &[Arc<Demo>]) {
     );
 }
 
+/// Builds the rows, and adds each to `rows` for the timer that updates their times
 fn factory(
     emit: &Emit,
     revision: &Rc<Cell<u64>>,
+    rows: &Rc<RefCell<Vec<glib::WeakRef<DemoRow>>>>,
     images: &Rc<Images>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
@@ -563,11 +627,13 @@ fn factory(
     factory.connect_setup({
         let emit = emit.clone();
         let revision = Rc::clone(revision);
+        let rows = Rc::clone(rows);
         move |_factory, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
                 return;
             };
             let row: DemoRow = glib::Object::new();
+            rows.borrow_mut().push(row.downgrade());
 
             // The click selects through the model, which then checks the box
             let click = gtk::GestureClick::new();

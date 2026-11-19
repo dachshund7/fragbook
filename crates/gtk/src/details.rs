@@ -163,7 +163,8 @@ impl Halves {
         stack.set_visible_child_name(match summary {
             None => "loading",
             Some(Err(error)) => {
-                self.error.set_description(Some(error));
+                self.error
+                    .set_description(Some(&glib::markup_escape_text(error)));
                 "error"
             }
             Some(Ok(_summary)) => "content",
@@ -207,6 +208,8 @@ pub struct DetailsView {
     shown_demo: Option<Arc<Demo>>,
     shown_tags: Option<TagsShown>,
     preferred: Rc<Cell<PlayOption>>,
+    /// The preferred option the play menu was built for
+    menu_for: Cell<Option<PlayOption>>,
     dialog: Option<DialogView>,
     /// Set while rendering, so that the view stack's own signal doesn't come back as a click
     rendering: Rc<Cell<bool>>,
@@ -256,7 +259,8 @@ impl DetailsView {
             let send = Rc::clone(&send);
             move |_popover| send(Msg::TagsOpened)
         });
-        imp.tag_search.connect_search_changed({
+        // Every change, not `search-changed`, which comes late enough for a render to undo
+        imp.tag_search.connect_changed({
             let send = Rc::clone(&send);
             move |search| send(Msg::TagSearch(search.text().into()))
         });
@@ -279,6 +283,7 @@ impl DetailsView {
             shown_demo: None,
             shown_tags: None,
             preferred,
+            menu_for: Cell::new(None),
             dialog: None,
             rendering,
         }
@@ -286,6 +291,16 @@ impl DetailsView {
 
     pub fn page(&self) -> &adw::NavigationPage {
         self.page.upcast_ref()
+    }
+
+    /// Closes the page's dialog, as the page goes: its buttons would talk to a page that's gone
+    pub fn close_dialogs(&mut self) {
+        match self.dialog.take() {
+            Some(DialogView::Demo(dialog)) => dialogs::close(&dialog),
+            Some(DialogView::Bookmark(view)) => view.alert.force_close(),
+            Some(DialogView::DeleteBookmark(alert)) => alert.force_close(),
+            None => {}
+        }
     }
 
     pub fn header_end(&self) -> crate::header::HeaderEnd {
@@ -298,7 +313,8 @@ impl DetailsView {
         match details.demo() {
             None => imp.stack.set_visible_child_name("loading"),
             Some(Err(error)) => {
-                imp.demo_error.set_description(Some(error));
+                imp.demo_error
+                    .set_description(Some(&glib::markup_escape_text(error)));
                 imp.stack.set_visible_child_name("error");
             }
             Some(Ok(demo)) => {
@@ -482,6 +498,12 @@ impl DetailsView {
         imp.play
             .set_tooltip_text(preferred.unavailable_reason(connected));
 
+        // A new menu would close the one that's open, and every message renders
+        if self.menu_for.get() == Some(preferred) {
+            imp.play_menu.set_sensitive(button.is_menu_enabled());
+            return;
+        }
+        self.menu_for.set(Some(preferred));
         let other = preferred.other();
         let menu = gio::Menu::new();
         let item = gio::MenuItem::new(Some(other.label()), None);
@@ -497,7 +519,7 @@ impl DetailsView {
     fn render_tags(&mut self, details: &Details) {
         let imp = self.page.imp();
         let (options, create) = details.tag_options();
-        let saving = details.is_saving_tags();
+        let saving = details.is_writing();
         let shown = (options, create, saving);
         if self.shown_tags.as_ref() == Some(&shown) {
             return;
@@ -602,7 +624,7 @@ impl DetailsView {
                     self.dialog = Some(DialogView::Bookmark(self.bookmark_view(dialog, &parent)));
                 }
                 if let Some(DialogView::Bookmark(view)) = &self.dialog {
-                    render_bookmark(view, dialog, num_ticks);
+                    render_bookmark(view, dialog, num_ticks, details.is_writing());
                 }
             }
             Some(DetailsDialog::DeleteBookmark {
@@ -620,7 +642,7 @@ impl DetailsView {
                     self.dialog = Some(DialogView::DeleteBookmark(alert));
                 }
                 if let Some(DialogView::DeleteBookmark(alert)) = &self.dialog {
-                    alert.set_confirm_enabled(!deleting);
+                    alert.set_confirm_enabled(!deleting && !details.is_writing());
                 }
             }
             None => {}
@@ -683,7 +705,7 @@ impl DetailsView {
     }
 }
 
-fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32) {
+fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32, writing: bool) {
     if view.tick.text() != dialog.tick() {
         view.tick.set_text(dialog.tick());
     }
@@ -693,7 +715,8 @@ fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32)
     dialogs::show_error(&view.tick_error, dialog.tick_error(num_ticks));
     dialogs::show_error(&view.text_error, dialog.text_error());
     dialogs::show_error(&view.error, dialog.error());
-    view.alert.set_confirm_enabled(dialog.can_save(num_ticks));
+    view.alert
+        .set_confirm_enabled(dialog.can_save(num_ticks) && !writing);
 }
 
 fn alert(

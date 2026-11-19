@@ -342,7 +342,9 @@ impl DemoListView {
             move |event| {
                 emit.send(match event {
                     search::Event::Edited { text, caret } => demo_list::Msg::Edited { text, caret },
-                    search::Event::Suggest(index) => demo_list::Msg::Suggest(index),
+                    search::Event::Suggest { revision, index } => {
+                        demo_list::Msg::Suggest { revision, index }
+                    }
                 });
             }
         });
@@ -365,7 +367,7 @@ impl DemoListView {
             }
         });
 
-        let (sort_key, descending) = add_actions(&page, &emit);
+        let (sort_key, descending) = add_actions(&page, &emit, &revision);
         imp.sort_button.set_menu_model(Some(&sort_menu()));
 
         let send_dialog: Rc<dyn Fn(dialog_model::Msg)> = Rc::new({
@@ -395,6 +397,13 @@ impl DemoListView {
         self.page.imp().header_end.get()
     }
 
+    /// Closes the page's dialog, as the page goes: its buttons would talk to a page that's gone
+    pub fn close_dialogs(&mut self) {
+        if let Some(dialog) = self.dialog.take() {
+            dialogs::close(&dialog);
+        }
+    }
+
     pub fn set_search_text(&self, text: &str, caret: usize) {
         self.search.set_text(text, caret);
     }
@@ -402,11 +411,16 @@ impl DemoListView {
     pub fn render(&mut self, list: &DemoList, context: &Context) {
         let imp = self.page.imp();
 
-        self.search.render(list.tokens(), list.suggestions());
+        self.search.render(
+            list.tokens(),
+            list.suggestions(),
+            list.suggestions_revision(),
+        );
         self.render_sort(list.sort());
 
         let visible = if let Some(error) = list.error() {
-            imp.error_page.set_description(Some(error));
+            imp.error_page
+                .set_description(Some(&glib::markup_escape_text(error)));
             "error"
         } else if list.revision() == 0 {
             "loading"
@@ -615,13 +629,16 @@ fn factory(
 type WithPath = fn(String) -> demo_list::Msg;
 
 /// Installs the page's `list.*` actions, and returns the two that hold the sort
-fn add_actions(page: &DemoListPage, emit: &Emit) -> (gio::SimpleAction, gio::SimpleAction) {
+fn add_actions(
+    page: &DemoListPage,
+    emit: &Emit,
+    revision: &Rc<Cell<u64>>,
+) -> (gio::SimpleAction, gio::SimpleAction) {
     let actions = gio::SimpleActionGroup::new();
 
     for (name, msg) in [
         ("open-folder", demo_list::Msg::OpenFolder),
         ("retry", demo_list::Msg::Retry),
-        ("select-all", demo_list::Msg::SelectAll),
         ("deselect-all", demo_list::Msg::DeselectAll),
         ("tag-selected", demo_list::Msg::TagSelected),
         ("delete-selected", demo_list::Msg::DeleteSelected),
@@ -631,6 +648,19 @@ fn add_actions(page: &DemoListPage, emit: &Emit) -> (gio::SimpleAction, gio::Sim
         action.connect_activate(move |_action, _parameter| emit.send(msg.clone()));
         actions.add_action(&action);
     }
+
+    // For the list shown, which may have changed since the click
+    let select_all = gio::SimpleAction::new("select-all", None);
+    select_all.connect_activate({
+        let emit = emit.clone();
+        let revision = Rc::clone(revision);
+        move |_action, _parameter| {
+            emit.send(demo_list::Msg::SelectAll {
+                revision: revision.get(),
+            });
+        }
+    });
+    actions.add_action(&select_all);
 
     let with_path: [(&str, WithPath); 4] = [
         ("play", demo_list::Msg::Play),

@@ -123,6 +123,11 @@ impl DemoDialog {
     }
 }
 
+/// Closes a dialog whose page is going
+pub fn close(dialog: &DemoDialog) {
+    dialog.widget().force_close();
+}
+
 /// Builds, updates or closes `view` to follow `model`
 pub fn render_demo_dialog(
     view: &mut Option<DemoDialog>,
@@ -165,6 +170,8 @@ pub fn render_demo_dialog(
         (DemoDialog::Delete { dialog, error }, Dialog::Delete(delete)) => {
             show_error(error, delete.error());
             dialog.set_confirm_enabled(!model.is_busy());
+            // The setting can change while the dialog is open, and the model reads it then
+            dialog.set_confirm_label(delete_label(skip_trash));
         }
         (
             DemoDialog::DeleteEach {
@@ -174,6 +181,7 @@ pub fn render_demo_dialog(
             Dialog::DeleteEach(delete),
         ) => {
             dialog.set_confirm_enabled(!model.is_busy());
+            dialog.set_confirm_label(delete_label(skip_trash));
             if let Some((heading, failures)) = delete.failures()
                 && !*failures_shown
             {
@@ -278,7 +286,8 @@ impl TagEachView {
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Search or create tag")
             .build();
-        search.connect_search_changed({
+        // Every change, not `search-changed`, which comes late enough for a render to undo
+        search.connect_changed({
             let send = Rc::clone(send);
             move |search| send(dialogs::Msg::Text(search.text().into()))
         });

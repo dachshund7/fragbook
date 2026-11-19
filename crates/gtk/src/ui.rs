@@ -5,6 +5,7 @@
 //! Escape, a swipe) can be reported as [`Msg::Popped`].
 
 use std::{
+    cell::Cell,
     path::Path,
     rc::Rc,
     time::{Duration, Instant},
@@ -61,15 +62,22 @@ pub struct Ui {
     first_launch_asked: bool,
     /// The deadline the timer is set for, and its source
     timer: Option<(Instant, glib::SourceId)>,
+    /// Set once the window's close request has passed
+    closed: Rc<Cell<bool>>,
 }
 
 impl Ui {
     pub fn new(gtk_app: &adw::Application, services: Rc<Services>, sender: Sender<Msg>) -> Self {
         let window = Window::new(gtk_app);
         window_state::restore(&window);
-        window.connect_close_request(|window| {
-            window_state::save(window);
-            glib::Propagation::Proceed
+        let closed = Rc::new(Cell::new(false));
+        window.connect_close_request({
+            let closed = Rc::clone(&closed);
+            move |window| {
+                window_state::save(window);
+                closed.set(true);
+                glib::Propagation::Proceed
+            }
         });
         add_window_actions(&window, &sender);
 
@@ -92,7 +100,13 @@ impl Ui {
             settings: None,
             first_launch_asked: false,
             timer: None,
+            closed,
         }
+    }
+
+    /// Whether the window has closed, after which nothing renders
+    pub fn is_closed(&self) -> bool {
+        self.closed.get()
     }
 
     pub fn present(&self) {
@@ -188,6 +202,13 @@ impl Ui {
             .count();
 
         if kept < self.pages.len() {
+            for (_id, view) in self.pages.get_mut(kept..).unwrap_or_default() {
+                match view {
+                    PageView::DemoList(list) => list.close_dialogs(),
+                    PageView::Details(details) => details.close_dialogs(),
+                    PageView::Folders(_) | PageView::RconSetup(_) | PageView::RconConsole(_) => {}
+                }
+            }
             self.pages.truncate(kept);
             if let Some((_id, view)) = self.pages.last() {
                 navigation.pop_to_page(view.page());
@@ -236,15 +257,16 @@ impl Ui {
     pub fn run(&self, effect: Effect) {
         match effect {
             Effect::Request { target, request } => {
-                let reply = self.services.run(request);
+                let reply = self.services.run(request.clone());
                 let sender = self.sender.clone();
                 glib::spawn_future_local(async move {
-                    match reply.await {
-                        Ok(reply) => {
-                            let _closed = sender.send(Msg::Reply(target, reply)).await;
-                        }
-                        Err(error) => log::error!("A request failed: {error}"),
-                    }
+                    // A task that panicked or was cancelled still answers, so that nothing
+                    // waits for it
+                    let reply = reply.await.unwrap_or_else(|error| {
+                        log::error!("A request failed: {error}");
+                        request.failed(&error.to_string())
+                    });
+                    let _closed = sender.send(Msg::Reply(target, reply)).await;
                 });
             }
             Effect::Ui { target, effect } => self.run_ui(target, effect),
@@ -291,7 +313,13 @@ impl Ui {
                     view.set_search_text(&text, caret);
                 }
             }
-            UiEffect::Notify(text) => window.toasts().add_toast(adw::Toast::new(&text)),
+            UiEffect::Notify(text) => window.toasts().add_toast(
+                adw::Toast::builder()
+                    .title(text)
+                    .use_markup(false)
+                    .timeout(5)
+                    .build(),
+            ),
         }
     }
 

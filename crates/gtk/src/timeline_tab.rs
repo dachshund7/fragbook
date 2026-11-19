@@ -115,7 +115,8 @@ impl Timeline {
             })
             .collect();
 
-        imp.chat_search.connect_search_changed({
+        // Every change, not `search-changed`, which comes late enough for a render to undo
+        imp.chat_search.connect_changed({
             let send = Rc::clone(send);
             move |search| send(Msg::ChatSearch(search.text().into()))
         });

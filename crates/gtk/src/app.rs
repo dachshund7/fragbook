@@ -57,6 +57,10 @@ pub fn main() -> ExitCode {
     gio::resources_register_include!("fragbook.gresource")
         .expect("the resources are built with the app");
 
+    // X11 takes the window's class from the program name, which should match the `.desktop`
+    // file's name, as Wayland's app ID does
+    glib::set_prgname(Some(paths::APP_ID));
+
     // Each launch is a process of its own, as a `.dem` opened from the file manager starts one.
     // The caches and the settings are made for several instances.
     let gtk_app = adw::Application::builder()
@@ -70,23 +74,32 @@ pub fn main() -> ExitCode {
     let file = RefCell::new(args.file.map(|file| file.to_string_lossy().into_owned()));
     gtk_app.connect_activate({
         let state = Rc::clone(&state);
-        let services = Rc::clone(&services);
+        // Weak, so that `main` holds the last reference once the views are gone
+        let services = Rc::downgrade(&services);
         move |gtk_app| {
             if let Some(running) = &*state.borrow() {
                 running.ui.present();
                 return;
             }
-            start(gtk_app, &services, file.take(), &state);
+            if let Some(services) = services.upgrade() {
+                start(gtk_app, &services, file.take(), &state);
+            }
         }
     });
 
     // GApplication would refuse the file argument, which clap has read
-    let code = gtk_app.run_with_args::<&str>(&[]);
+    let program = std::env::args().next().unwrap_or_default();
+    let code = gtk_app.run_with_args(&[program]);
 
-    // The services write the settings changes still queued when they're dropped, which needs
-    // the views' references to them gone
+    // Dropping the services writes the settings changes still queued, which needs the views'
+    // references to them gone
     drop(state.borrow_mut().take());
-    drop(services);
+    match Rc::try_unwrap(services) {
+        Ok(services) => drop(services),
+        Err(_services) => {
+            log::error!("The services outlive the window: settings changes may be lost");
+        }
+    }
 
     if code == glib::ExitCode::SUCCESS {
         ExitCode::SUCCESS
@@ -114,20 +127,24 @@ fn start_services() -> Result<Services, String> {
 fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<String>, state: &State) {
     let (sender, receiver) = async_channel::unbounded();
 
-    let settings = services.settings();
+    // The values read here are seen by these receivers, so the forwarding misses no change
+    let mut settings = services.settings();
+    let mut rcon = services.rcon_status();
+    let mut pause = services.analysis_pause();
+    let mut progress = services.progress();
     let context = Context {
-        settings: settings.borrow().clone(),
-        rcon: services.rcon_status().borrow().clone(),
-        pause: *services.analysis_pause().borrow(),
-        progress: *services.progress().borrow(),
+        settings: settings.borrow_and_update().clone(),
+        rcon: rcon.borrow_and_update().clone(),
+        pause: *pause.borrow_and_update(),
+        progress: *progress.borrow_and_update(),
     };
     let first_launch = services.is_first_launch().then(find_first_launch);
     let (app, effects) = screens::App::new(context, file, first_launch, Instant::now());
 
     forward(services, settings, &sender, Msg::Settings);
-    forward(services, services.rcon_status(), &sender, Msg::RconStatus);
-    forward(services, services.analysis_pause(), &sender, Msg::Pause);
-    forward(services, services.progress(), &sender, Msg::Progress);
+    forward(services, rcon, &sender, Msg::RconStatus);
+    forward(services, pause, &sender, Msg::Pause);
+    forward(services, progress, &sender, Msg::Progress);
 
     let mut ui = Ui::new(gtk_app, Rc::clone(services), sender);
     if let Some(aside) = services.settings_moved_aside() {
@@ -200,6 +217,10 @@ async fn run(state: State, receiver: Receiver<Msg>) {
         let Some(Running { app, ui }) = state.as_mut() else {
             break;
         };
+        // Its widgets are going
+        if ui.is_closed() {
+            break;
+        }
 
         let mut effects = update(app, msg);
         while let Ok(msg) = receiver.try_recv() {

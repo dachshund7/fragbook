@@ -3,6 +3,10 @@
 //!
 //! The entry owns its text and caret. It reports both on every change, and is only set when a
 //! completion is applied.
+//!
+//! Nothing is highlighted in the popover until an arrow key moves there, so Return and Tab do
+//! what they always do until then. A completion is reported with the revision of the list it
+//! was chosen from.
 
 use std::{
     cell::{Cell, RefCell},
@@ -20,8 +24,15 @@ const SYNTAX_URL: &str = "https://github.com/DemomanApp/DemoMan/wiki/Filtering";
 
 /// What the field tells its page
 pub enum Event {
-    Edited { text: String, caret: usize },
-    Suggest(usize),
+    Edited {
+        text: String,
+        caret: usize,
+    },
+    /// The suggestion at `index` of the suggestions of `revision`
+    Suggest {
+        revision: u64,
+        index: usize,
+    },
 }
 
 pub struct Search {
@@ -34,6 +45,8 @@ pub struct Search {
     dismissed: Rc<Cell<bool>>,
     shown_tokens: Vec<Token>,
     shown_suggestions: Rc<RefCell<Vec<Suggestion>>>,
+    /// The revision of the suggestions shown
+    revision: Rc<Cell<u64>>,
 }
 
 impl Search {
@@ -57,6 +70,7 @@ impl Search {
 
         let dismissed = Rc::new(Cell::new(false));
         let shown_suggestions = Rc::new(RefCell::new(Vec::new()));
+        let revision = Rc::new(Cell::new(0));
 
         let report = {
             let on_event = on_event.clone();
@@ -88,47 +102,23 @@ impl Search {
         });
         entry.add_controller(focus.clone());
 
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        keys.connect_key_pressed({
-            let popover = popover.clone();
-            let list = suggestion_list.clone();
-            let dismissed = Rc::clone(&dismissed);
-            let on_event = on_event.clone();
-            move |_controller, key, _code, _modifiers| {
-                if !popover.is_visible() {
-                    return glib::Propagation::Proceed;
-                }
-                let selected = list.selected_row().map(|row| row.index());
-                match key {
-                    gdk::Key::Down | gdk::Key::Up => {
-                        let step = if key == gdk::Key::Down { 1 } else { -1 };
-                        let next = selected.map_or(0, |index| index + step);
-                        if let Some(row) = list.row_at_index(next) {
-                            list.select_row(Some(&row));
-                        }
-                    }
-                    gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Tab => {
-                        let Some(index) = selected.and_then(|index| usize::try_from(index).ok())
-                        else {
-                            return glib::Propagation::Proceed;
-                        };
-                        on_event(Event::Suggest(index));
-                    }
-                    gdk::Key::Escape => {
-                        dismissed.set(true);
-                        popover.popdown();
-                    }
-                    _ => return glib::Propagation::Proceed,
-                }
-                glib::Propagation::Stop
-            }
-        });
-        entry.add_controller(keys);
+        entry.add_controller(keys(
+            &popover,
+            &suggestion_list,
+            &dismissed,
+            &revision,
+            on_event.clone(),
+        ));
 
-        suggestion_list.connect_row_activated(move |_list, row| {
-            if let Ok(index) = usize::try_from(row.index()) {
-                on_event(Event::Suggest(index));
+        suggestion_list.connect_row_activated({
+            let revision = Rc::clone(&revision);
+            move |_list, row| {
+                if let Ok(index) = usize::try_from(row.index()) {
+                    on_event(Event::Suggest {
+                        revision: revision.get(),
+                        index,
+                    });
+                }
             }
         });
 
@@ -141,10 +131,12 @@ impl Search {
             dismissed,
             shown_tokens: Vec::new(),
             shown_suggestions,
+            revision,
         }
     }
 
-    pub fn render(&mut self, tokens: &[Token], suggestions: &[Suggestion]) {
+    pub fn render(&mut self, tokens: &[Token], suggestions: &[Suggestion], revision: u64) {
+        self.revision.set(revision);
         if self.shown_tokens != tokens {
             self.entry.set_attributes(&attributes(tokens));
             self.shown_tokens = tokens.to_vec();
@@ -160,9 +152,7 @@ impl Search {
                     .build();
                 self.suggestion_list.append(&label);
             }
-            if let Some(row) = self.suggestion_list.row_at_index(0) {
-                self.suggestion_list.select_row(Some(&row));
-            }
+            self.suggestion_list.unselect_all();
             self.nothing_found.set_visible(suggestions.is_empty());
             *self.shown_suggestions.borrow_mut() = suggestions.to_vec();
         }
@@ -178,6 +168,58 @@ impl Search {
         self.entry
             .set_position(i32::try_from(text::byte_to_char(text, caret)).unwrap_or(-1));
     }
+}
+
+/// The entry's keys while the popover is open: the arrows move through the suggestions, Return
+/// and Tab apply the one they chose, and Escape hides the popover
+fn keys(
+    popover: &gtk::Popover,
+    suggestion_list: &gtk::ListBox,
+    dismissed: &Rc<Cell<bool>>,
+    revision: &Rc<Cell<u64>>,
+    on_event: impl Fn(Event) + 'static,
+) -> gtk::EventControllerKey {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let popover = popover.clone();
+        let list = suggestion_list.clone();
+        let dismissed = Rc::clone(dismissed);
+        let revision = Rc::clone(revision);
+        move |_controller, key, _code, _modifiers| {
+            if !popover.is_visible() {
+                return glib::Propagation::Proceed;
+            }
+            let selected = list.selected_row().map(|row| row.index());
+            match key {
+                gdk::Key::Down | gdk::Key::Up => {
+                    let step = if key == gdk::Key::Down { 1 } else { -1 };
+                    let next = selected.map_or(0, |index| index + step);
+                    if let Some(row) = list.row_at_index(next) {
+                        list.select_row(Some(&row));
+                    }
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Tab => {
+                    // Only once an arrow key chose a suggestion
+                    let Some(index) = selected.and_then(|index| usize::try_from(index).ok()) else {
+                        return glib::Propagation::Proceed;
+                    };
+                    on_event(Event::Suggest {
+                        revision: revision.get(),
+                        index,
+                    });
+                }
+                gdk::Key::Escape => {
+                    dismissed.set(true);
+                    popover.popdown();
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        }
+    });
+
+    keys
 }
 
 /// The popover's content: the list of completions, "Nothing found" for none, and a link to the

@@ -11,9 +11,11 @@ template $FragbookDemoRow: Gtk.Box {
     "demo-row",
   ]
 
+  // Clicks select through the model; a key would check the box without it
   Gtk.CheckButton check {
     valign: center;
     tooltip-text: "Select";
+    focusable: false;
   }
 
   Gtk.Box {

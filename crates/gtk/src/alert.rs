@@ -97,6 +97,10 @@ impl Alert {
         self.imp().extra.get()
     }
 
+    pub fn set_confirm_label(&self, label: &str) {
+        self.imp().confirm.set_label(label);
+    }
+
     pub fn set_confirm_enabled(&self, enabled: bool) {
         self.imp().confirm.set_sensitive(enabled);
     }

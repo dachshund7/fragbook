@@ -91,6 +91,20 @@ row.chosen-player {
   background-color: alpha(@accent_bg_color, 0.15);
 }
 
+/* A hovered row shows about as clearly as in DemoMan: libadwaita's 4 % is hard to see on the
+   tables' dark rows. The chosen player's row deepens its tint instead of losing it. */
+.team-table > row.activatable:hover {
+  background-color: alpha(currentColor, 0.1);
+}
+
+.team-table > row.activatable:active {
+  background-color: alpha(currentColor, 0.16);
+}
+
+.team-table > row.chosen-player:hover {
+  background-color: alpha(@accent_bg_color, 0.25);
+}
+
 /* The chosen player's scoreboard, a shade darker than the window, as DemoMan's: more so in a
    dark style, whose shade colour is stronger */
 .scoreboard {

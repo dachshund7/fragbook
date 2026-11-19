@@ -562,6 +562,7 @@ enum DemoDirs {
 
 /// The demo folders in `json`, in DemoMan's form or the settings file's, and whether every entry
 /// was valid
+#[cfg(target_os = "linux")]
 pub(crate) fn demo_dirs_from_json(json: &str) -> Option<(Vec<DemoDir>, bool)> {
     match serde_json::from_str(json).ok()? {
         DemoDirs::Folders(dirs, all_valid) => Some((dirs, all_valid)),

@@ -107,11 +107,16 @@ pub fn main_player(summary: &GameSummary) -> Option<&PlayerSummary> {
         .or_else(|| summary.players.first())
 }
 
+/// A player's 64-bit Steam ID, or none for a bot
+#[must_use]
+pub fn steam_id(player: &PlayerSummary) -> Option<&str> {
+    (player.steam_id != "0").then_some(player.steam_id.as_str())
+}
+
 /// The link to a player's Steam profile, or none for a bot
 #[must_use]
 pub fn steam_profile_url(player: &PlayerSummary) -> Option<String> {
-    (player.steam_id != "0")
-        .then(|| format!("https://steamcommunity.com/profiles/{}", player.steam_id))
+    steam_id(player).map(|steam_id| format!("https://steamcommunity.com/profiles/{steam_id}"))
 }
 
 /// A part of the class playtime bar
@@ -263,7 +268,7 @@ mod tests {
 
     use super::{
         ClassTime, ScoreboardTab, Teams, class_times, main_player, primary_class, primary_team,
-        round_tabs, scoreboard, steam_profile_url,
+        round_tabs, scoreboard, steam_id, steam_profile_url,
     };
 
     fn player(user_id: u16, time_on_team: [usize; 2], points: u32) -> PlayerSummary {
@@ -406,12 +411,14 @@ mod tests {
     #[test]
     fn test_steam_profile_url() {
         let mut bot = player(1, [0, 0], 0);
+        assert_eq!(steam_id(&bot), Some("76561197960287930"));
         assert_eq!(
             steam_profile_url(&bot).as_deref(),
             Some("https://steamcommunity.com/profiles/76561197960287930")
         );
 
         bot.steam_id = "0".into();
+        assert_eq!(steam_id(&bot), None);
         assert_eq!(steam_profile_url(&bot), None);
     }
 }

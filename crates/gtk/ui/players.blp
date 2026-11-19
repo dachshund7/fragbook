@@ -89,13 +89,24 @@ template $FragbookPlayersTab: Gtk.Box {
               ]
             }
 
-            Gtk.Button steam {
-              icon-name: "web-browser-symbolic";
-              tooltip-text: "View Steam Profile";
+            Gtk.Box {
+              Gtk.Button steam {
+                icon-name: "web-browser-symbolic";
+                tooltip-text: "View Steam Profile";
 
-              styles [
-                "flat",
-              ]
+                styles [
+                  "flat",
+                ]
+              }
+
+              Gtk.Button copy_steam_id {
+                icon-name: "edit-copy-symbolic";
+                tooltip-text: "Copy SteamID";
+
+                styles [
+                  "flat",
+                ]
+              }
             }
           }
 

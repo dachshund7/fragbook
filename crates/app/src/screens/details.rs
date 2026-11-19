@@ -13,7 +13,7 @@ use std::{sync::Arc, time::Instant};
 
 use fragbook_core::demo::{
     Demo, DemoEvent,
-    analyser::{GameSummary, UserId},
+    analyser::{GameSummary, PlayerSummary, UserId},
 };
 
 use super::{
@@ -71,6 +71,8 @@ pub enum Msg {
     Delete,
     /// Opens a player's Steam profile
     SteamProfile(UserId),
+    /// Copies a player's 64-bit Steam ID
+    CopySteamId(UserId),
     ContributeThumbnail,
     AddBookmark,
     /// Edits the event at this index
@@ -344,6 +346,14 @@ impl Details {
             .and_then(|summary| summary.as_ref().ok())
     }
 
+    /// A player of the parse, if it loaded
+    fn find_player(&self, user_id: UserId) -> Option<&PlayerSummary> {
+        self.loaded_summary()?
+            .players
+            .iter()
+            .find(|player| player.user_id == user_id)
+    }
+
     pub fn update(&mut self, msg: Msg, context: &Context, now: Instant) -> Vec<Command> {
         match msg {
             Msg::Tab(tab) => self.tab = tab,
@@ -387,17 +397,21 @@ impl Details {
             Msg::Rename => self.open_demo_dialog(Dialog::rename),
             Msg::Delete => self.open_demo_dialog(Dialog::delete),
             Msg::SteamProfile(user_id) => {
-                let url = self.loaded_summary().and_then(|summary| {
-                    let player = summary
-                        .players
-                        .iter()
-                        .find(|player| player.user_id == user_id)?;
-                    players::steam_profile_url(player)
-                });
-                return url
+                return self
+                    .find_player(user_id)
+                    .and_then(players::steam_profile_url)
                     .map(|url| Command::Ui(UiEffect::OpenUri(url)))
                     .into_iter()
                     .collect();
+            }
+            Msg::CopySteamId(user_id) => {
+                let Some(steam_id) = self.find_player(user_id).and_then(players::steam_id) else {
+                    return Vec::new();
+                };
+                return vec![
+                    Command::Ui(UiEffect::Copy(steam_id.to_owned())),
+                    Command::Ui(UiEffect::Notify(format!("Copied SteamID {steam_id}"))),
+                ];
             }
             Msg::ContributeThumbnail => {
                 return vec![Command::Ui(UiEffect::OpenUri(
@@ -760,7 +774,10 @@ impl Details {
 mod tests {
     use std::{sync::Arc, time::Instant};
 
-    use fragbook_core::demo::{Demo, DemoEvent, DemoEventType};
+    use fragbook_core::demo::{
+        Demo, DemoEvent, DemoEventType,
+        analyser::{GameSummary, PlayerSummary},
+    };
 
     use super::{Details, DetailsDialog, Msg};
     use crate::{
@@ -1161,5 +1178,61 @@ mod tests {
         );
 
         assert_eq!(commands, [Command::Close, Command::DemosChanged]);
+    }
+
+    #[test]
+    fn test_steam_buttons() {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into());
+        let Some(Command::Request(Request::Details { generation, .. })) = commands.get(1) else {
+            panic!("no parse: {commands:?}")
+        };
+        let summary = GameSummary {
+            players: vec![
+                PlayerSummary {
+                    user_id: 1_u16.into(),
+                    steam_id: "76561197960287930".into(),
+                    ..PlayerSummary::default()
+                },
+                PlayerSummary {
+                    user_id: 2_u16.into(),
+                    steam_id: "0".into(),
+                    ..PlayerSummary::default()
+                },
+            ],
+            ..GameSummary::default()
+        };
+        details.reply(
+            Reply::Details {
+                generation: *generation,
+                result: Ok(Arc::new(summary)),
+            },
+            now,
+        );
+
+        assert_eq!(
+            details.update(Msg::SteamProfile(1_u16.into()), &context(), now),
+            [Command::Ui(UiEffect::OpenUri(
+                "https://steamcommunity.com/profiles/76561197960287930".into()
+            ))]
+        );
+        assert_eq!(
+            details.update(Msg::CopySteamId(1_u16.into()), &context(), now),
+            [
+                Command::Ui(UiEffect::Copy("76561197960287930".into())),
+                Command::Ui(UiEffect::Notify("Copied SteamID 76561197960287930".into())),
+            ]
+        );
+        // A bot has neither, and neither has a player who isn't in the demo
+        for user_id in [2_u16, 3] {
+            assert_eq!(
+                details.update(Msg::SteamProfile(user_id.into()), &context(), now),
+                []
+            );
+            assert_eq!(
+                details.update(Msg::CopySteamId(user_id.into()), &context(), now),
+                []
+            );
+        }
     }
 }

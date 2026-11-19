@@ -37,6 +37,8 @@ mod imp {
         #[template_child]
         pub steam: gtk::TemplateChild<gtk::Button>,
         #[template_child]
+        pub copy_steam_id: gtk::TemplateChild<gtk::Button>,
+        #[template_child]
         pub class_bar: gtk::TemplateChild<crate::class_bar::ClassBar>,
         #[template_child]
         pub scoreboard_tabs: gtk::TemplateChild<gtk::Box>,
@@ -224,12 +226,16 @@ impl Players {
         imp.player_box.set_visible(true);
 
         imp.player_name.set_label(&player.name);
-        imp.steam
-            .set_visible(players::steam_profile_url(player).is_some());
-        // The target first: the action takes one
-        imp.steam
-            .set_action_target_value(Some(&u16::from(player.user_id).to_variant()));
-        imp.steam.set_action_name(Some("details.steam-profile"));
+        let has_steam_id = players::steam_id(player).is_some();
+        for (button, action) in [
+            (&imp.steam, "details.steam-profile"),
+            (&imp.copy_steam_id, "details.copy-steam-id"),
+        ] {
+            button.set_visible(has_steam_id);
+            // The target first: the action takes one
+            button.set_action_target_value(Some(&u16::from(player.user_id).to_variant()));
+            button.set_action_name(Some(action));
+        }
         let class_bar: &ClassBar = &imp.class_bar;
         class_bar.set_classes(
             &players::class_times(player, summary.interval_per_tick),

@@ -13,7 +13,10 @@ use fragbook_app::{
         dialogs as dialog_model,
     },
 };
-use fragbook_core::demo::{Demo, DemoEventType, analyser::GameSummary};
+use fragbook_core::demo::{
+    Demo, DemoEventType,
+    analyser::{GameSummary, UserId},
+};
 use gtk::{gio, glib};
 
 use crate::{
@@ -194,6 +197,9 @@ type TagsShown = (Vec<(String, bool)>, Option<String>, bool);
 
 /// A message about the event at an index
 type WithIndex = fn(usize) -> Msg;
+
+/// A message about a player
+type WithPlayer = fn(UserId) -> Msg;
 
 /// The page and what it shows
 pub struct DetailsView {
@@ -779,16 +785,20 @@ fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) {
         actions.add_action(&action);
     }
 
-    let steam = gio::SimpleAction::new("steam-profile", Some(glib::VariantTy::UINT16));
-    steam.connect_activate({
+    let with_player: [(&str, WithPlayer); 2] = [
+        ("steam-profile", Msg::SteamProfile),
+        ("copy-steam-id", Msg::CopySteamId),
+    ];
+    for (name, msg) in with_player {
+        let action = gio::SimpleAction::new(name, Some(glib::VariantTy::UINT16));
         let send = Rc::clone(send);
-        move |_action, parameter| {
+        action.connect_activate(move |_action, parameter| {
             if let Some(user_id) = parameter.and_then(u16::from_variant) {
-                send(Msg::SteamProfile(user_id.into()));
+                send(msg(user_id.into()));
             }
-        }
-    });
-    actions.add_action(&steam);
+        });
+        actions.add_action(&action);
+    }
 
     let play = gio::SimpleAction::new("play", Some(glib::VariantTy::STRING));
     play.connect_activate({

@@ -120,84 +120,103 @@ template $FragbookDetailsPage: Adw.NavigationPage {
         child: Gtk.Box {
           orientation: vertical;
 
-          Gtk.Box {
-            spacing: 24;
+          // The info lines up with the top of the thumbnail and the play button with its bottom,
+          // the map's name below them both
+          Gtk.Grid {
+            column-spacing: 24;
+            row-spacing: 4;
             margin-top: 12;
             margin-bottom: 12;
             margin-start: 12;
             margin-end: 12;
 
-            Gtk.Box {
-              orientation: vertical;
-              spacing: 4;
+            Gtk.Stack thumbnail_stack {
+              width-request: 320;
+              height-request: 180;
+              valign: start;
 
-              Gtk.Stack thumbnail_stack {
-                width-request: 320;
-                height-request: 180;
-
-                Gtk.StackPage {
-                  name: "thumbnail";
-
-                  child: Gtk.Picture thumbnail {
-                    content-fit: cover;
-
-                    styles [
-                      "thumbnail",
-                    ]
-                  };
-                }
-
-                Gtk.StackPage {
-                  name: "none";
-
-                  child: Gtk.Box {
-                    orientation: vertical;
-                    spacing: 6;
-                    valign: center;
-
-                    styles [
-                      "no-thumbnail",
-                    ]
-
-                    Gtk.Label {
-                      label: "No thumbnail available.";
-
-                      styles [
-                        "dim-label",
-                      ]
-                    }
-
-                    Gtk.Button {
-                      label: "Contribute";
-                      halign: center;
-                      action-name: "details.contribute-thumbnail";
-
-                      styles [
-                        "flat",
-                      ]
-                    }
-                  };
-                }
+              layout {
+                column: 0;
+                row: 0;
               }
 
-              Gtk.Label map {
-                selectable: true;
+              Gtk.StackPage {
+                name: "thumbnail";
 
-                styles [
-                  "heading",
-                ]
+                child: Gtk.Picture thumbnail {
+                  content-fit: cover;
+
+                  styles [
+                    "thumbnail",
+                  ]
+                };
               }
+
+              Gtk.StackPage {
+                name: "none";
+
+                child: Gtk.Box {
+                  orientation: vertical;
+                  spacing: 6;
+                  valign: center;
+
+                  styles [
+                    "no-thumbnail",
+                  ]
+
+                  Gtk.Label {
+                    label: "No thumbnail available.";
+
+                    styles [
+                      "dim-label",
+                    ]
+                  }
+
+                  Gtk.Button {
+                    label: "Contribute";
+                    halign: center;
+                    action-name: "details.contribute-thumbnail";
+
+                    styles [
+                      "flat",
+                    ]
+                  }
+                };
+              }
+            }
+
+            Gtk.Label map {
+              selectable: true;
+
+              layout {
+                column: 0;
+                row: 1;
+              }
+
+              styles [
+                "heading",
+              ]
             }
 
             Gtk.Grid info {
               row-spacing: 6;
               column-spacing: 12;
-              valign: center;
+              valign: start;
               hexpand: true;
+
+              layout {
+                column: 1;
+                row: 0;
+              }
             }
 
             Gtk.Box {
-              valign: center;
+              valign: end;
+
+              layout {
+                column: 2;
+                row: 0;
+              }
 
               styles [
                 "linked",

@@ -67,6 +67,12 @@ thread_local! {
         gdk::Cursor::from_name("pointer", gdk::Cursor::from_name("hand2", None).as_ref());
 }
 
+/// Gives the hand pointer to a widget the hook can't tell is clickable, as one with a gesture of
+/// its own
+pub fn set_hand(widget: &impl IsA<gtk::Widget>) {
+    HAND.with(|hand| widget.set_cursor(hand.as_ref()));
+}
+
 fn is_clickable(widget: &gtk::Widget) -> bool {
     widget.is::<gtk::Button>()
         || widget.is::<gtk::CheckButton>()

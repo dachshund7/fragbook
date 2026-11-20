@@ -13,11 +13,16 @@ template $FragbookDemoRow: Gtk.Box {
     "demo-row",
   ]
 
-  // Clicks select through the model; a key would check the box without it
-  Gtk.CheckButton check {
+  // Takes the checkbox's clicks, which select through the model. The checkbox takes none: it
+  // would check itself as the button comes up, after the model has set it.
+  Gtk.Box check_area {
     valign: center;
     tooltip-text: "Select";
-    focusable: false;
+
+    Gtk.CheckButton check {
+      can-target: false;
+      focusable: false;
+    }
   }
 
   Gtk.Box {

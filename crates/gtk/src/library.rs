@@ -106,6 +106,8 @@ mod imp {
     #[template(resource = "/io/github/dachshund7/Fragbook/ui/demo-row.ui")]
     pub struct DemoRow {
         #[template_child]
+        pub check_area: gtk::TemplateChild<gtk::Box>,
+        #[template_child]
         pub check: gtk::TemplateChild<gtk::CheckButton>,
         #[template_child]
         pub thumbnail_stack: gtk::TemplateChild<gtk::Stack>,
@@ -692,7 +694,8 @@ fn factory(
             let row: DemoRow = glib::Object::new();
             rows.borrow_mut().push(row.downgrade());
 
-            // The click selects through the model, which then checks the box
+            // The click selects through the model, which then checks the box. Claimed, so that
+            // the list's row neither takes the focus nor opens the demo on a double click.
             let click = gtk::GestureClick::new();
             click.set_propagation_phase(gtk::PropagationPhase::Capture);
             click.connect_pressed({
@@ -717,7 +720,8 @@ fn factory(
                     });
                 }
             });
-            row.imp().check.add_controller(click);
+            row.imp().check_area.add_controller(click);
+            crate::pointer::set_hand(&*row.imp().check_area);
 
             item.set_child(Some(&row));
         }

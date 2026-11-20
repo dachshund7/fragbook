@@ -34,7 +34,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("demos");
         fs::create_dir(&folder).unwrap();
-        let library = Library::open(&dir.path().join("library.db")).unwrap();
+        let library = Library::open(&dir.path().join("library.db"), dir.path()).unwrap();
         Self {
             folder: folder.to_str().unwrap().to_owned(),
             dir,
@@ -324,13 +324,11 @@ fn test_renames_and_deletes() {
     let renamed = Path::new(&fixture.folder).join("renamed.dem");
     fs::rename(&a, &renamed).unwrap();
     let renamed = renamed.to_str().unwrap();
-    fixture.library.renamed(&a, renamed);
-    fixture.library.sync();
+    fixture.library.renamed(&a, renamed).recv().unwrap();
     assert_eq!(fixture.find("player:watson"), ["renamed"]);
 
     fs::remove_file(renamed).unwrap();
-    fixture.library.deleted(renamed);
-    fixture.library.sync();
+    fixture.library.deleted(renamed).recv().unwrap();
     assert_eq!(fixture.find(""), Vec::<String>::new());
 }
 
@@ -340,10 +338,13 @@ fn test_a_refresh_reads_the_sidecar_again() {
     let a = fixture.demo("a.dem");
     fixture.scan();
     fs::write(Path::new(&a).with_extension("json"), r#"{"tags":["new"]}"#).unwrap();
-    fixture.library.refresh(&a);
+    fixture.library.refresh(&a).recv().unwrap();
     // Not one the library doesn't have
-    fixture.library.refresh(&fixture.demo("b.dem"));
-    fixture.library.sync();
+    fixture
+        .library
+        .refresh(&fixture.demo("b.dem"))
+        .recv()
+        .unwrap();
     assert_eq!(fixture.find("tag:new"), ["a"]);
     assert_eq!(fixture.find(""), ["a"]);
 }
@@ -374,7 +375,10 @@ fn test_known_values() {
     fixture.scan();
     fixture.set_parsed(&a, stamp(&a), &version());
 
-    let known = fixture.library.known_values().unwrap();
+    let known = fixture
+        .library
+        .known_values(std::slice::from_ref(&fixture.folder))
+        .unwrap();
     assert_eq!(known.maps, ["cp_process_f5"]);
     assert_eq!(known.tags, ["pub"]);
     assert_eq!(known.events, ["general"]);
@@ -402,7 +406,7 @@ fn test_known_values() {
 fn test_a_second_instance_sees_the_first_ones_writes() {
     let fixture = Fixture::new();
     fixture.demo("a.dem");
-    let second = Library::open(&fixture.dir.path().join("library.db")).unwrap();
+    let second = Library::open(&fixture.dir.path().join("library.db"), fixture.dir.path()).unwrap();
     fixture.scan();
     let result = second
         .search(
@@ -422,9 +426,99 @@ fn test_a_library_that_cant_be_opened_is_temporary() {
     // A file where its folder should be
     let file = dir.path().join("file");
     fs::write(&file, "").unwrap();
-    let library = Library::open(&file.join("library.db")).unwrap();
-    assert!(library.shared.path.starts_with(std::env::temp_dir()));
+    let library = Library::open(&file.join("library.db"), dir.path()).unwrap();
     let temporary: PathBuf = library.shared.path.clone();
-    drop(library);
-    let _ = fs::remove_file(temporary);
+    assert_eq!(temporary.parent(), Some(dir.path()));
+}
+
+#[test]
+fn test_this_instances_writes_dont_count_twice() {
+    let fixture = Fixture::new();
+    let revision = fixture.library.revision();
+    fixture.demo("a.dem");
+    fixture.scan();
+    let after = *revision.borrow();
+    // Past the writer's look at the data version
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(*revision.borrow(), after);
+
+    // Another instance's do
+    let second = Library::open(&fixture.dir.path().join("library.db"), fixture.dir.path()).unwrap();
+    second.remove_folder(&fixture.folder);
+    second.sync();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(*revision.borrow() > after);
+}
+
+#[test]
+fn test_a_rename_a_scan_already_saw() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+    let b = Path::new(&fixture.folder).join("b.dem");
+    fs::rename(&a, &b).unwrap();
+    // The scan sees the demo at its new name before the app tells the library
+    fixture.scan();
+    fixture
+        .library
+        .renamed(&a, b.to_str().unwrap())
+        .recv()
+        .unwrap();
+    assert_eq!(fixture.find(""), ["b"]);
+}
+
+#[test]
+fn test_a_file_that_replaced_a_demo_unreadably() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+    // As a recording that crashed under the same name
+    fs::write(&a, "not a demo").unwrap();
+    make_old(Path::new(&a));
+    fixture.scan();
+    assert_eq!(fixture.find(""), Vec::<String>::new());
+}
+
+#[test]
+fn test_unavailable_folders_arent_analysed() {
+    let fixture = Fixture::new();
+    fixture.demo("a.dem");
+    fixture.scan();
+    let folders = [fixture.folder.clone()];
+    assert_eq!(
+        fixture
+            .library
+            .to_analyse(&folders, &version())
+            .unwrap()
+            .len(),
+        1
+    );
+    fs::rename(&fixture.folder, fixture.dir.path().join("moved")).unwrap();
+    fixture.scan();
+    assert_eq!(
+        fixture
+            .library
+            .to_analyse(&folders, &version())
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn test_warming_lists_what_was_analysed_too() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    let b = fixture.demo("b.dem");
+    fixture.scan();
+    fixture.set_parsed(&a, stamp(&a), &version());
+    fixture
+        .library
+        .set_failed(Path::new(&b), stamp(&b), version())
+        .recv()
+        .unwrap();
+    let folders = [fixture.folder.clone()];
+    let warm = fixture.library.to_warm(&folders, &version()).unwrap();
+    assert_eq!(warm.len(), 1);
+    assert!(warm[0].0.ends_with("a.dem"));
 }

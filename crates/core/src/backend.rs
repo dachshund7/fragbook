@@ -8,7 +8,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, PoisonError,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -43,14 +43,17 @@ pub struct Backend {
     library: Option<LibraryState>,
 }
 
-/// The library, with the folders it's made of
+/// The library, and its scans
 struct LibraryState {
     library: Arc<Library>,
-    folders: std::sync::Mutex<Vec<Folder>>,
     /// Counts the scans asked for, so that one asked for while another runs is made once, after
     scans_asked: AtomicU64,
-    /// The number of scans asked for when the last one started, held while a scan runs
+    /// The number of scans asked for when the last one started, held while a scan runs, and
+    /// while a folder is removed
     scans_started: Mutex<u64>,
+    /// Whether a scan has queued every demo for background analysis this session, which the
+    /// first one does
+    warmed: std::sync::atomic::AtomicBool,
 }
 
 impl Backend {
@@ -71,7 +74,7 @@ impl Backend {
     }
 
     /// [`Self::start`], with the library in the database at `library_path`, whose demos background
-    /// analysis then analyses; see [`Self::set_folders`]
+    /// analysis then analyses; see [`Self::scan`]
     ///
     /// # Errors
     /// If the library can't be opened, or a thread can't be spawned
@@ -80,7 +83,7 @@ impl Backend {
         library_path: &Path,
         on_progress: impl Fn(Progress) + Send + 'static,
     ) -> Result<Self> {
-        let library = Arc::new(Library::open(library_path)?);
+        let library = Arc::new(Library::open(library_path, cache_dir)?);
         Ok(Self::start_inner(cache_dir, Some(library), on_progress)?)
     }
 
@@ -110,9 +113,9 @@ impl Backend {
             background_analysis,
             library: library.map(|library| LibraryState {
                 library,
-                folders: std::sync::Mutex::new(Vec::new()),
                 scans_asked: AtomicU64::new(0),
                 scans_started: Mutex::new(0),
+                warmed: std::sync::atomic::AtomicBool::new(false),
             }),
         })
     }
@@ -156,7 +159,7 @@ impl Backend {
         self.with_demo_cache(move |demo_cache| demo_cache.set_events(&demo_path, new_events))
             .await?;
         if let Some(state) = &self.library {
-            state.library.refresh(&path);
+            written(state.library.refresh(&path)).await;
         }
         Ok(())
     }
@@ -170,7 +173,7 @@ impl Backend {
         self.with_demo_cache(move |demo_cache| demo_cache.set_tags(&demo_path, new_tags))
             .await?;
         if let Some(state) = &self.library {
-            state.library.refresh(&path);
+            written(state.library.refresh(&path)).await;
         }
         Ok(())
     }
@@ -209,7 +212,7 @@ impl Backend {
         self.with_demo_cache(move |demo_cache| demo_cache.delete(&path, trash))
             .await?;
         if let Some(state) = &self.library {
-            state.library.deleted(demo_path);
+            written(state.library.deleted(demo_path)).await;
         }
         self.demo_moved(demo_path, None).await;
 
@@ -226,7 +229,7 @@ impl Backend {
         self.with_demo_cache(move |demo_cache| demo_cache.rename(&path, &renamed_path))
             .await?;
         if let Some(state) = &self.library {
-            state.library.renamed(demo_path, new_path);
+            written(state.library.renamed(demo_path, new_path)).await;
         }
         self.demo_moved(demo_path, Some(new_path)).await;
 
@@ -261,21 +264,14 @@ impl Backend {
         Ok(summary)
     }
 
-    /// The library's folders: what [`Self::search`] searches and [`Self::scan`] lists. Nothing
-    /// with a library of its own.
-    pub fn set_folders(&self, folders: Vec<Folder>) {
-        if let Some(state) = &self.library {
-            *state.folders.lock().unwrap_or_else(PoisonError::into_inner) = folders;
-        }
-    }
-
-    /// Lists the library's folders and brings the library up to date with them, then queues the
-    /// demos that need analysing. A scan asked for while another runs is made once that one ends,
-    /// and several asked for meanwhile are made as one.
+    /// Lists the library's `folders` and brings the library up to date with them, then queues
+    /// the demos that need analysing, or on the first scan of the session every demo, so that
+    /// those the parsed-demo cache lost are parsed again. A scan asked for while another runs is
+    /// made once that one ends, and several asked for meanwhile are made as one.
     ///
     /// # Errors
     /// If there's no library, or it can't be read
-    pub async fn scan(&self) -> Result<()> {
+    pub async fn scan(&self, folders: Vec<String>) -> Result<()> {
         let state = self.library()?;
         let asked = state.scans_asked.fetch_add(1, Ordering::Relaxed) + 1;
         let mut started = state.scans_started.lock().await;
@@ -285,17 +281,16 @@ impl Backend {
         }
         *started = state.scans_asked.load(Ordering::Relaxed);
 
-        let folders: Vec<String> = state
-            .folders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|folder| folder.path.clone())
-            .collect();
+        let warm = !state.warmed.swap(true, Ordering::Relaxed);
         let library = Arc::clone(&state.library);
         let to_analyse = tokio::task::spawn_blocking(move || {
             library.scan(&folders)?;
-            library.to_analyse(&folders, &ParsedDemoCache::version())
+            let version = ParsedDemoCache::version();
+            if warm {
+                library.to_warm(&folders, &version)
+            } else {
+                library.to_analyse(&folders, &version)
+            }
         })
         .await??;
         drop(started);
@@ -304,23 +299,19 @@ impl Backend {
         Ok(())
     }
 
-    /// The library's demos that `query` matches, sorted by `sort_key`
+    /// The demos of the library's `folders` that `query` matches, sorted by `sort_key`. Each hit
+    /// says which of `folders` it's in.
     ///
     /// # Errors
     /// If there's no library, or it can't be read
     pub async fn search(
         &self,
         query: Query,
+        folders: Vec<Folder>,
         sort_key: SortKey,
         reverse: bool,
     ) -> Result<SearchResult> {
-        let state = self.library()?;
-        let folders = state
-            .folders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let library = Arc::clone(&state.library);
+        let library = Arc::clone(&self.library()?.library);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| {
@@ -332,21 +323,25 @@ impl Backend {
         .await?
     }
 
-    /// What the library's demos hold, for autocompletion
+    /// What the demos of the library's `folders` hold, for autocompletion
     ///
     /// # Errors
     /// If there's no library, or it can't be read
-    pub async fn known_values(&self) -> Result<KnownValues> {
+    pub async fn known_values(&self, folders: Vec<String>) -> Result<KnownValues> {
         let library = Arc::clone(&self.library()?.library);
-        tokio::task::spawn_blocking(move || library.known_values()).await?
+        tokio::task::spawn_blocking(move || library.known_values(&folders)).await?
     }
 
-    /// Removes the demos of the folder at `path` from the library, as the user removed it. Nothing
-    /// without a library.
-    pub fn remove_folder(&self, path: &str) {
-        if let Some(state) = &self.library {
-            state.library.remove_folder(path);
-        }
+    /// Removes the demos of the folder at `path` from the library and from background analysis's
+    /// queue, as the user removed it. It waits for a scan that's running, which could otherwise
+    /// write the folder's demos again after. Nothing without a library.
+    pub async fn remove_folder(&self, path: &str) {
+        let Some(state) = &self.library else {
+            return;
+        };
+        let _scan = state.scans_started.lock().await;
+        state.library.remove_folder(path);
+        self.background_analysis.forget_folder(Path::new(path));
     }
 
     /// Goes up whenever the library changes, by this instance or another; `None` without a
@@ -428,6 +423,12 @@ impl Backend {
     }
 }
 
+/// Waits on the blocking pool until the library's writer has done what `done` tells of, so that
+/// the search the app makes after a change of its own finds it
+async fn written(done: std::sync::mpsc::Receiver<()>) {
+    let _ = tokio::task::spawn_blocking(move || done.recv()).await;
+}
+
 /// Removes stale parsed-demo cache entries, on a thread of its own at a low priority
 fn clean_up_in_background(game_summaries: Arc<GameSummaries>) -> io::Result<()> {
     thread_priority::spawn_background("cache-cleanup".into(), move || {
@@ -476,10 +477,11 @@ mod tests {
             |_progress| {},
         )
         .unwrap();
-        backend.set_folders(vec![Folder {
-            path: folder.to_str().unwrap().to_owned(),
+        let folder_path = folder.to_str().unwrap().to_owned();
+        let folders = vec![Folder {
+            path: folder_path.clone(),
             label: "Demos".into(),
-        }]);
+        }];
 
         let runtime = runtime();
         // Asked for together, and made as one or two
@@ -487,14 +489,15 @@ mod tests {
         let scans: Vec<_> = (0..2)
             .map(|_| {
                 let backend = std::sync::Arc::clone(&backend);
-                runtime.spawn(async move { backend.scan().await })
+                let folders = vec![folder_path.clone()];
+                runtime.spawn(async move { backend.scan(folders).await })
             })
             .collect();
         for scan in scans {
             runtime.block_on(scan).unwrap().unwrap();
         }
         let result = runtime
-            .block_on(backend.search(Query::parse("name:b"), SortKey::Name, false))
+            .block_on(backend.search(Query::parse("name:b"), folders, SortKey::Name, false))
             .unwrap();
         let names: Vec<_> = result
             .hits
@@ -505,7 +508,7 @@ mod tests {
 
         // Without a library
         let plain = Backend::start(&dir.path().join("cache2"), |_progress| {}).unwrap();
-        assert!(runtime.block_on(plain.scan()).is_err());
+        assert!(runtime.block_on(plain.scan(Vec::new())).is_err());
     }
 
     #[test]

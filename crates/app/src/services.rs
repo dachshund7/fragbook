@@ -116,7 +116,6 @@ impl Services {
             })
             .map_err(StartError::Library)?,
         );
-        backend.set_folders(folders(&settings));
         let library = backend
             .library_revision()
             .unwrap_or_else(|| watch::channel(0).1);
@@ -265,9 +264,13 @@ impl Services {
                 let backend = Arc::clone(&self.backend);
                 self.spawn(async move {
                     let result = update.await;
-                    if let (Ok(settings), Some(removed)) = (&result, removed) {
-                        backend.set_folders(folders(settings));
-                        backend.remove_folder(&removed);
+                    // Unless another entry is the same folder
+                    if let (Ok(settings), Some(removed)) = (&result, removed)
+                        && !folders(settings)
+                            .iter()
+                            .any(|folder| folder.path == removed)
+                    {
+                        backend.remove_folder(&removed).await;
                     }
                     Reply::Settings(result.map(drop).map_err(|error| error.to_string()))
                 })
@@ -281,9 +284,8 @@ impl Services {
                 let backend = Arc::clone(&self.backend);
                 self.spawn(async move {
                     let folders = folders(&settings);
-                    backend.set_folders(folders.clone());
                     let result = backend
-                        .search(query, sort.key, sort.descending)
+                        .search(query, folders.clone(), sort.key, sort.descending)
                         .await
                         .map(|result| listed(result, &folders))
                         .map_err(|error| error.to_string());
@@ -294,14 +296,13 @@ impl Services {
                 let settings = self.settings.borrow().clone();
                 let backend = Arc::clone(&self.backend);
                 self.spawn(async move {
-                    backend.set_folders(folders(&settings));
-                    Reply::Scanned(backend.scan().await.map_err(|error| error.to_string()))
+                    let paths = folder_paths(&settings);
+                    Reply::Scanned(backend.scan(paths).await.map_err(|error| error.to_string()))
                 })
             }
             Request::KnownValues { generation } => {
-                let labels = self
-                    .settings
-                    .borrow()
+                let settings = self.settings.borrow().clone();
+                let labels = settings
                     .demo_dirs
                     .iter()
                     .map(|dir| dir.label.clone())
@@ -309,7 +310,7 @@ impl Services {
                 let backend = Arc::clone(&self.backend);
                 self.spawn(async move {
                     let known = backend
-                        .known_values()
+                        .known_values(folder_paths(&settings))
                         .await
                         .inspect_err(|error| log::error!("Could not read the library: {error}"))
                         .unwrap_or_default();
@@ -327,6 +328,18 @@ impl Services {
                         Err(error) => Err(error.to_string()),
                     };
                     Reply::Rcon { command, result }
+                })
+            }
+            Request::KnownTags => {
+                let paths = folder_paths(&self.settings.borrow());
+                let backend = Arc::clone(&self.backend);
+                self.spawn(async move {
+                    Reply::KnownTags(
+                        backend
+                            .known_values(paths)
+                            .await
+                            .map_or_else(|_error| Vec::new(), |known| known.tags),
+                    )
                 })
             }
             request => self.spawn(run(Arc::clone(&self.backend), request)),
@@ -347,12 +360,7 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
             generation,
             result: backend.get_demo_details(&path).await.map_err(message),
         },
-        Request::KnownTags => Reply::KnownTags(
-            backend
-                .known_values()
-                .await
-                .map_or_else(|_error| Vec::new(), |known| known.tags),
-        ),
+        Request::KnownTags => Reply::KnownTags(Vec::new()),
         Request::SetTags { path, tags } => Reply::TagsSet {
             result: backend
                 .set_demo_tags(path.clone(), tags)
@@ -454,6 +462,14 @@ fn folders(settings: &Settings) -> Vec<Folder> {
             path: normalize_folder(&dir.path),
             label: dir.label.clone(),
         })
+        .collect()
+}
+
+/// The paths of the library's folders, as the settings have them
+fn folder_paths(settings: &Settings) -> Vec<String> {
+    folders(settings)
+        .into_iter()
+        .map(|folder| folder.path)
         .collect()
 }
 

@@ -70,9 +70,18 @@ pub(super) const ANALYSED: i64 = 1;
 /// `analysis` of a demo that couldn't be parsed
 pub(super) const FAILED: i64 = 2;
 
-/// Opens the database at `path`, making it again if it's damaged or of another version
+/// Opens the database at `path`, making it again if it's damaged or of another version. Only the
+/// library's first connection does this: one opened later, while others use the database, mustn't
+/// delete it from under them (see [`connect`]).
 pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
     open_or_recreate(path)
+}
+
+/// Another connection to the database at `path`, which [`open`] made
+pub(super) fn connect(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open(path)?;
+    set_up(&connection)?;
+    Ok(connection)
 }
 
 /// Deletes the database's files only when SQLite says the database is damaged or isn't one: an
@@ -105,15 +114,20 @@ fn open_at(path: &Path) -> rusqlite::Result<Connection> {
     prepare(Connection::open(path)?)
 }
 
-/// Sets a new connection up, and makes the schema if it's of another version
-fn prepare(mut connection: Connection) -> rusqlite::Result<Connection> {
+/// Sets a connection up
+fn set_up(connection: &Connection) -> rusqlite::Result<()> {
     // The scan and the analysis write while searches read. A commit is then durable once the
     // write-ahead log is checkpointed, which is enough for what can be made again, and a batch of
     // tag changes isn't hundreds of fsyncs.
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(Duration::from_secs(5))
+}
+
+/// Sets a new connection up, and makes the schema if it's of another version
+fn prepare(mut connection: Connection) -> rusqlite::Result<Connection> {
+    set_up(&connection)?;
 
     let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == SCHEMA_VERSION {

@@ -150,7 +150,7 @@ impl Ui {
             self.color_scheme = Some(scheme);
         }
 
-        if self.watched.as_ref() != Some(&context.settings.demo_dirs) {
+        if self.watched.as_ref() != Some(&context.settings.demo_dirs) || self.watch.is_stale() {
             self.watch.set_folders(&context.settings.demo_dirs);
             self.watched = Some(context.settings.demo_dirs.clone());
         }

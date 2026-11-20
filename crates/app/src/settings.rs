@@ -176,7 +176,10 @@ impl Imported {
         } = self;
 
         if let Some(demo_dirs) = demo_dirs {
-            settings.demo_dirs = demo_dirs;
+            settings.demo_dirs = Vec::new();
+            for dir in demo_dirs {
+                add_demo_dir(settings, dir);
+            }
         }
         if let Some(rcon_password) = rcon_password {
             settings.rcon_password = rcon_password;
@@ -217,15 +220,7 @@ pub enum SettingsChange {
 impl SettingsChange {
     /// Makes the change to `settings`. Adding a folder that's listed already does nothing.
     pub fn apply(self, settings: &mut Settings) {
-        let add = |settings: &mut Settings, dir: DemoDir| {
-            if !settings
-                .demo_dirs
-                .iter()
-                .any(|listed| listed.path == dir.path)
-            {
-                settings.demo_dirs.push(dir);
-            }
-        };
+        let add = add_demo_dir;
 
         match self {
             Self::AddDemoDir(dir) => add(settings, dir),
@@ -247,6 +242,19 @@ impl SettingsChange {
                 settings.first_launch = false;
             }
         }
+    }
+}
+
+/// Adds `dir` at the end of the folders, its path normalised (`normalize_folder`), unless a folder
+/// with that path is listed already, as `/tf/demos/` is when `/tf/demos` is
+fn add_demo_dir(settings: &mut Settings, mut dir: DemoDir) {
+    dir.path = fragbook_core::library::normalize_folder(&dir.path);
+    if !settings
+        .demo_dirs
+        .iter()
+        .any(|listed| fragbook_core::library::normalize_folder(&listed.path) == dir.path)
+    {
+        settings.demo_dirs.push(dir);
     }
 }
 

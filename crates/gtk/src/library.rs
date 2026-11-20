@@ -519,7 +519,7 @@ impl LibraryView {
             "error"
         } else {
             match list.empty(context) {
-                None if list.revision() == 0 => "loading",
+                None if !list.is_answered() => "loading",
                 None => "list",
                 Some(Empty::Scanning) => "loading",
                 Some(empty) => {

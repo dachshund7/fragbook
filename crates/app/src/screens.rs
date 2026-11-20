@@ -342,7 +342,7 @@ impl App {
                     }
                     self.context_changed(now, &mut effects);
                     // What the scan found, which another instance may have written before it
-                    self.library_changed(now);
+                    self.scanned(now, &mut effects);
                 }
                 _ => {}
             },
@@ -416,6 +416,18 @@ impl App {
             target: Target::App,
             request: Request::Scan,
         });
+    }
+
+    fn scanned(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        let mut all_commands = Vec::new();
+        for (id, page) in &mut self.pages {
+            if let Page::Library(library) = page {
+                all_commands.push((*id, library.scanned(now)));
+            }
+        }
+        for (id, commands) in all_commands {
+            self.run(id, commands, now, effects);
+        }
     }
 
     fn library_changed(&mut self, now: Instant) {

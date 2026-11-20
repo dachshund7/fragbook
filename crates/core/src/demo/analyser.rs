@@ -691,11 +691,12 @@ impl PlayerState {
             round_scoreboards.insert(round, scoreboard.since(&previous_totals));
         }
 
+        // The last name always stays, as the one the players tab shows
         let mut names = earlier_names;
         if !names.contains(&name) {
+            names.truncate(MAX_NAMES - 1);
             names.push(name.clone());
         }
-        names.truncate(MAX_NAMES);
 
         PlayerSummary {
             name,
@@ -2489,6 +2490,10 @@ fn test_names_are_kept_once_each() {
         player.rename(i.to_string());
     }
     assert_eq!(player.earlier_names.len(), MAX_NAMES);
+    // The one they have last is kept among them
+    let summary = player.into_summary(StatSources::default(), None);
+    assert_eq!(summary.names.len(), MAX_NAMES);
+    assert_eq!(summary.names.last(), Some(&"99".to_owned()));
 }
 
 #[test]

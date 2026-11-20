@@ -53,7 +53,10 @@ pub fn demo_dir_label(label: &str, demo_dirs: &[DemoDir]) -> Result<(), &'static
 pub fn demo_dir_path(path: &str, demo_dirs: &[DemoDir]) -> Result<(), &'static str> {
     if path.is_empty() {
         Err("Path cannot be empty")
-    } else if demo_dirs.iter().any(|dir| dir.path == path) {
+    } else if demo_dirs.iter().any(|dir| {
+        fragbook_core::library::normalize_folder(&dir.path)
+            == fragbook_core::library::normalize_folder(path)
+    }) {
         Err("A demo folder with this path already exists")
     } else {
         Ok(())
@@ -97,6 +100,8 @@ mod tests {
         assert_eq!(demo_dir_label("my demos", &dirs), Ok(()));
         assert!(demo_dir_path("/tf/demos", &dirs).is_err());
         assert!(demo_dir_path("", &dirs).is_err());
-        assert_eq!(demo_dir_path("/tf/demos/", &dirs), Ok(()));
+        // The same folder, spelled with a slash at the end
+        assert!(demo_dir_path("/tf/demos/", &dirs).is_err());
+        assert_eq!(demo_dir_path("/tf/demos2", &dirs), Ok(()));
     }
 }

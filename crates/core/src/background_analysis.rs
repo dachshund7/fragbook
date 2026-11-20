@@ -250,6 +250,20 @@ impl BackgroundAnalysis {
     pub fn forget(&self, path: &Path) {
         self.shared.state().seen.remove(path);
     }
+
+    /// Drops the library's demos of `folder` from the queue, as the user removed it
+    pub fn forget_folder(&self, folder: &Path) {
+        let mut state = self.shared.state();
+        let before = state.library.len();
+        state
+            .library
+            .retain(|demo| demo.path.parent() != Some(folder));
+        if state.library.len() != before {
+            state.revision += 1;
+            drop(state);
+            self.shared.progress_changed.notify_all();
+        }
+    }
 }
 
 /// One worker on machines with up to 4 hardware threads, so that background analysis takes at
@@ -432,7 +446,17 @@ impl Shared {
         // since `is_fresh`. The claim ends when it returns, before the demo goes back into the
         // queue. In the other order, another worker could take it, find it claimed, and skip it
         // as done.
-        match owner.load_or_parse(&cancelled) {
+        // A panic in the parser is a failed parse, which the library remembers, so that the next
+        // scan doesn't queue the demo again. Unwinding drops the claim.
+        let loaded = panic::catch_unwind(AssertUnwindSafe(|| owner.load_or_parse(&cancelled)));
+        let Ok(loaded) = loaded else {
+            log::error!("Analysing {} panicked", path.display());
+            if let Some(library) = &self.library {
+                let _ = library.set_failed(path, stamp, version).recv();
+            }
+            return Analysed::Failed;
+        };
+        match loaded {
             Ok((summary, parsed_stamp)) => {
                 // Written before the worker finishes, so that the search that the progress
                 // reaching 0 makes again finds it
@@ -447,7 +471,13 @@ impl Shared {
             Err(Error::Cancelled) => Analysed::Abandoned,
             Err(error) => {
                 log::warn!("Could not analyse {}: {error}", path.display());
-                if let Some(library) = &self.library {
+                // Only what's wrong with the demo itself: a drive unplugged during the read, say,
+                // isn't, and the demo is analysed again at the next scan
+                let in_the_demo = matches!(
+                    error,
+                    Error::DemoParsing(_) | Error::Bitbuffer(_) | Error::NotTf2
+                );
+                if in_the_demo && let Some(library) = &self.library {
                     let _ = library.set_failed(path, stamp, version).recv();
                 }
                 Analysed::Failed
@@ -689,6 +719,20 @@ mod tests {
         }
 
         names
+    }
+
+    #[test]
+    fn test_a_removed_folder_leaves_the_queue() {
+        let fixture = Fixture::new();
+        let analysis = fixture.analysis();
+        let now = SystemTime::now();
+        analysis.enqueue_library(vec![
+            (PathBuf::from("/a/1.dem"), now - OLD),
+            (PathBuf::from("/b/2.dem"), now - OLD),
+        ]);
+        analysis.forget_folder(Path::new("/a"));
+        assert_eq!(analysis.shared.state().queued(), 1);
+        assert_eq!(analysis.progress().left, 1);
     }
 
     #[test]

@@ -120,6 +120,8 @@ pub struct Library {
     /// Of the last search
     generation: u64,
     loading: bool,
+    /// Whether a search has answered, which an empty list doesn't tell
+    answered: bool,
     error: Option<String>,
     selection: Selection,
     progress: ProgressDisplay,
@@ -153,6 +155,7 @@ impl Library {
             revision: 0,
             generation: 0,
             loading: false,
+            answered: false,
             error: None,
             selection: Selection::new(0),
             progress: ProgressDisplay::default(),
@@ -225,6 +228,12 @@ impl Library {
         self.loading
     }
 
+    /// Whether a search has answered, so that there's a list to show, even an empty one
+    #[must_use]
+    pub const fn is_answered(&self) -> bool {
+        self.answered
+    }
+
     /// Why the search failed
     #[must_use]
     pub fn error(&self) -> Option<&str> {
@@ -235,7 +244,7 @@ impl Library {
     #[must_use]
     pub fn empty(&self, context: &Context) -> Option<Empty> {
         // Before the first answer, there's nothing to say yet
-        if !self.demos.is_empty() || self.error.is_some() || (self.loading && self.revision == 0) {
+        if !self.demos.is_empty() || self.error.is_some() || !self.answered {
             return None;
         }
         Some(if context.settings.demo_dirs.is_empty() {
@@ -407,6 +416,7 @@ impl Library {
                 match result {
                     Ok(listed) => {
                         self.show(listed);
+                        self.answered = true;
                         self.error = None;
                         if self.known_stale {
                             self.known_stale = false;
@@ -474,6 +484,12 @@ impl Library {
                 .map_or(now, |last| (last + REFRESH_INTERVAL).max(now));
             self.refresh_due = Some(earliest);
         }
+    }
+
+    /// A scan ended: the search runs again at once, to show what it found, as the folders that
+    /// turned out unavailable, whose demos it hides
+    pub fn scanned(&mut self, now: Instant) -> Vec<Command> {
+        self.load(now)
     }
 
     /// The context changed: a change of folders searches again

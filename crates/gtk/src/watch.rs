@@ -7,7 +7,7 @@
 //! folder back or take it away. Without a monitor, as on a share that has none, the scans when
 //! the window comes back into focus and the Refresh action keep the library current.
 
-use std::{collections::HashMap, ffi::OsStr, path::Path};
+use std::{cell::Cell, collections::HashMap, ffi::OsStr, path::Path, rc::Rc};
 
 use async_channel::Sender;
 use fragbook_app::{screens::Msg, settings::DemoDir};
@@ -16,6 +16,9 @@ use gtk::{gio, prelude::*};
 pub struct FolderWatch {
     sender: Sender<Msg>,
     monitors: HashMap<String, gio::FileMonitor>,
+    /// Set when a drive was mounted or unmounted: a monitor of a folder that a drive is mounted
+    /// over watches the folder under it, so they're all made again
+    stale: Rc<Cell<bool>>,
     /// Kept for its signals, which it only sends while it lives
     _volumes: gio::VolumeMonitor,
 }
@@ -23,9 +26,12 @@ pub struct FolderWatch {
 impl FolderWatch {
     pub fn new(sender: Sender<Msg>) -> Self {
         let volumes = gio::VolumeMonitor::get();
+        let stale = Rc::new(Cell::new(false));
         let changed = {
             let sender = sender.clone();
+            let stale = Rc::clone(&stale);
             move |_volumes: &gio::VolumeMonitor, _mount: &gio::Mount| {
+                stale.set(true);
                 let _closed = sender.try_send(Msg::FolderChanged);
             }
         };
@@ -35,12 +41,24 @@ impl FolderWatch {
         Self {
             sender,
             monitors: HashMap::new(),
+            stale,
             _volumes: volumes,
         }
     }
 
+    /// Whether a drive was mounted or unmounted since the monitors were made
+    pub fn is_stale(&self) -> bool {
+        self.stale.get()
+    }
+
     /// Watches these folders, and no others
     pub fn set_folders(&mut self, folders: &[DemoDir]) {
+        if self.stale.replace(false) {
+            for monitor in self.monitors.values() {
+                monitor.cancel();
+            }
+            self.monitors.clear();
+        }
         self.monitors.retain(|path, monitor| {
             let keep = folders.iter().any(|folder| &folder.path == path);
             if !keep {

@@ -11,8 +11,8 @@
 //!   but not shown. Demos are removed only once their file is gone from a folder that's available,
 //!   when the app deletes them, and when the user removes their folder.
 //! - Searches read the database each time, so another instance's writes show without anything to
-//!   keep in step. [`Library::revision`] goes up after this instance's writes, and when a poll of
-//!   `PRAGMA data_version` sees another's.
+//!   keep in step. [`Library::revision`] goes up after this instance's writes, and when the writer's
+//!   look at `PRAGMA data_version` sees another's.
 
 mod db;
 mod scan;
@@ -24,8 +24,7 @@ mod tests;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
-    thread,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -42,9 +41,6 @@ use crate::{
     },
     search::{Candidate, Player, Query, Truth, fold},
 };
-
-/// How often the library looks for another instance's writes
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How many demos a scan has the writer read in one go
 const BATCH: usize = 200;
@@ -110,12 +106,12 @@ struct Shared {
 }
 
 impl Library {
-    /// Opens the library at `path`, or, if it can't be opened, one in a temporary file for this
-    /// session, and starts its writer and its poll for other instances' writes
+    /// Opens the library at `path`, or, if it can't be opened, one in a new file in
+    /// `fallback_dir` for this session, and starts its writer
     ///
     /// # Errors
-    /// If neither database can be opened, or a thread can't be spawned
-    pub fn open(path: &Path) -> Result<Self> {
+    /// If neither database can be opened, or the writer's thread can't be spawned
+    pub fn open(path: &Path, fallback_dir: &Path) -> Result<Self> {
         let (path, connection) = match open_at(path) {
             Ok(connection) => (path.to_owned(), connection),
             Err(error) => {
@@ -123,8 +119,13 @@ impl Library {
                     "Could not open the library at {}, using a temporary one: {error}",
                     path.display()
                 );
-                let temporary = std::env::temp_dir()
-                    .join(format!("fragbook-library-{}.db", std::process::id()));
+                let temporary = fallback_dir.join(format!("library-{}.db", std::process::id()));
+                // A file of an earlier process with the same ID
+                for suffix in ["", "-wal", "-shm"] {
+                    let mut file = temporary.as_os_str().to_owned();
+                    file.push(suffix);
+                    let _ = std::fs::remove_file(file);
+                }
                 let connection = open_at(&temporary)?;
                 (temporary, connection)
             }
@@ -138,11 +139,6 @@ impl Library {
             revision,
             unavailable: Mutex::new(HashSet::new()),
         });
-        let poll = db::open(&shared.path)?;
-        let weak = Arc::downgrade(&shared);
-        thread::Builder::new()
-            .name("library-poll".into())
-            .spawn(move || poll_for_changes(&weak, &poll))?;
         Ok(Self { shared })
     }
 
@@ -298,17 +294,28 @@ impl Library {
         Ok(result)
     }
 
-    /// What the demos of the library hold, for autocompletion
+    /// What the demos of the available ones of `folders` hold, for autocompletion
     ///
     /// # Errors
     /// If the library can't be read
-    pub fn known_values(&self) -> Result<KnownValues> {
-        self.read(known_values)
+    pub fn known_values(&self, folders: &[String]) -> Result<KnownValues> {
+        let folders = self.available(folders);
+        self.read(|connection| known_values(connection, &folders))
     }
 
-    /// The demos of `folders` that need analysing: those never analysed, and those analysed by
-    /// another version, newest first, with their mtimes. A demo whose parse failed with this
-    /// version isn't tried again.
+    /// The ones of `folders` that the last scan of each didn't find unavailable
+    fn available<'a>(&self, folders: &'a [String]) -> Vec<&'a str> {
+        let unavailable = self.unavailable();
+        folders
+            .iter()
+            .map(String::as_str)
+            .filter(|folder| !unavailable.contains(*folder))
+            .collect()
+    }
+
+    /// The demos of the available ones of `folders` that need analysing: those never analysed, and
+    /// those analysed by another version, newest first, with their mtimes. A demo whose parse
+    /// failed with this version isn't tried again.
     ///
     /// # Errors
     /// If the library can't be read
@@ -317,12 +324,39 @@ impl Library {
         folders: &[String],
         version: &str,
     ) -> Result<Vec<(PathBuf, SystemTime)>> {
-        let folders: HashSet<&str> = folders.iter().map(String::as_str).collect();
+        self.demos_where(
+            folders,
+            "SELECT path, folder, mtime_ns FROM demos
+            WHERE analysis IS NULL OR analysis_version IS NOT ?1",
+            version,
+        )
+    }
+
+    /// Every demo of the available ones of `folders`, newest first, but those whose parse failed
+    /// with this version: for the first scan of a session, so that background analysis also
+    /// parses again the demos the parsed-demo cache lost, as when the cache was cleared. It skips
+    /// a demo the cache and the library both have after reading only the cache entry's header.
+    ///
+    /// # Errors
+    /// If the library can't be read
+    pub fn to_warm(&self, folders: &[String], version: &str) -> Result<Vec<(PathBuf, SystemTime)>> {
+        self.demos_where(
+            folders,
+            "SELECT path, folder, mtime_ns FROM demos
+            WHERE analysis IS NOT 2 OR analysis_version IS NOT ?1",
+            version,
+        )
+    }
+
+    fn demos_where(
+        &self,
+        folders: &[String],
+        sql: &str,
+        version: &str,
+    ) -> Result<Vec<(PathBuf, SystemTime)>> {
+        let folders: HashSet<&str> = self.available(folders).into_iter().collect();
         let mut demos = self.read(|connection| {
-            let mut statement = connection.prepare_cached(
-                "SELECT path, folder, mtime_ns FROM demos
-                WHERE analysis IS NULL OR analysis_version IS NOT ?1",
-            )?;
+            let mut statement = connection.prepare_cached(sql)?;
             let rows = statement.query_map([version], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -398,25 +432,27 @@ impl Library {
 
     /// Reads the demo at `path` again, as after the app changed its tags or events. A demo the
     /// library doesn't have is left to the next scan.
-    pub(crate) fn refresh(&self, path: &str) {
-        self.shared.writer.send(Job::Refresh {
+    pub(crate) fn refresh(&self, path: &str) -> mpsc::Receiver<()> {
+        self.shared.writer.send_and_tell(Job::Refresh {
             folder: None,
             paths: vec![path.to_owned()],
-        });
+        })
     }
 
     /// Moves the demo at `from` to `to`, with its players, after the app renamed it
-    pub(crate) fn renamed(&self, from: &str, to: &str) {
+    pub(crate) fn renamed(&self, from: &str, to: &str) -> mpsc::Receiver<()> {
         self.shared.writer.send(Job::Renamed {
             from: from.to_owned(),
             to: to.to_owned(),
         });
-        self.refresh(to);
+        self.refresh(to)
     }
 
     /// Removes the demo at `path`, after the app deleted it
-    pub(crate) fn deleted(&self, path: &str) {
-        self.shared.writer.send(Job::Deleted(path.to_owned()));
+    pub(crate) fn deleted(&self, path: &str) -> mpsc::Receiver<()> {
+        self.shared
+            .writer
+            .send_and_tell(Job::Deleted(path.to_owned()))
     }
 
     /// Removes the demos of `folder`, which the user removed from the library
@@ -442,7 +478,7 @@ impl Library {
             .pop();
         let mut connection = match connection {
             Some(connection) => connection,
-            None => db::open(&self.shared.path)?,
+            None => db::connect(&self.shared.path)?,
         };
         let result = read(&mut connection);
         self.shared
@@ -459,27 +495,6 @@ fn open_at(path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(parent)?;
     }
     Ok(db::open(path)?)
-}
-
-/// Raises the revision whenever another connection commits, until the library is dropped
-fn poll_for_changes(shared: &Weak<Shared>, connection: &Connection) {
-    let data_version = || -> Option<i64> {
-        connection
-            .pragma_query_value(None, "data_version", |row| row.get(0))
-            .ok()
-    };
-    let mut seen = data_version();
-    loop {
-        thread::sleep(POLL_INTERVAL);
-        let Some(shared) = shared.upgrade() else {
-            return;
-        };
-        let now = data_version();
-        if now != seen {
-            seen = now;
-            shared.revision.send_modify(|revision| *revision += 1);
-        }
-    }
 }
 
 fn time_of(nanos: i64) -> SystemTime {
@@ -661,52 +676,72 @@ fn whole_seconds(seconds: f32) -> i64 {
     }
 }
 
-fn known_values(connection: &mut Connection) -> rusqlite::Result<KnownValues> {
-    let mut values = KnownValues::default();
-    let distinct = |sql: &str| -> rusqlite::Result<Vec<String>> {
-        let mut statement = connection.prepare_cached(sql)?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect()
-    };
-    values.names = distinct("SELECT DISTINCT name FROM demos")?;
-    values.maps = distinct("SELECT DISTINCT map FROM demos")?;
-    values.clients = distinct("SELECT DISTINCT client FROM demos")?;
-    values.servers = distinct(
-        "SELECT server FROM demos UNION SELECT hostname FROM demos WHERE hostname IS NOT NULL",
-    )?;
+/// What the demos of `folders` hold
+fn known_values(connection: &mut Connection, folders: &[&str]) -> rusqlite::Result<KnownValues> {
+    let mut names = HashSet::new();
+    let mut maps = HashSet::new();
+    let mut clients = HashSet::new();
+    let mut servers = HashSet::new();
     let mut tags = HashSet::new();
     let mut events = HashSet::new();
-    for json in distinct("SELECT DISTINCT tags FROM demos WHERE tags != '[]'")? {
-        tags.extend(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default());
+    // By SteamID and name, the number of demos
+    let mut players: HashMap<(i64, String), usize> = HashMap::new();
+    for folder in folders {
+        let mut statement = connection.prepare_cached(
+            "SELECT name, map, client, server, hostname, tags, events FROM demos WHERE folder = ?1",
+        )?;
+        let mut rows = statement.query([folder])?;
+        while let Some(row) = rows.next()? {
+            names.insert(row.get::<_, String>(0)?);
+            maps.insert(row.get::<_, String>(1)?);
+            clients.insert(row.get::<_, String>(2)?);
+            servers.insert(row.get::<_, String>(3)?);
+            if let Some(hostname) = row.get::<_, Option<String>>(4)? {
+                servers.insert(hostname);
+            }
+            let json: String = row.get(5)?;
+            tags.extend(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default());
+            let json: String = row.get(6)?;
+            events.extend(
+                serde_json::from_str::<Vec<DemoEvent>>(&json)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|event| event.value),
+            );
+        }
+        let mut statement = connection.prepare_cached(
+            "SELECT steam_id, players.name, count(*) FROM players JOIN demos ON demos.path = demo
+            WHERE folder = ?1 AND steam_id != 0 GROUP BY steam_id, players.name",
+        )?;
+        let mut rows = statement.query([folder])?;
+        while let Some(row) = rows.next()? {
+            let demos: i64 = row.get(2)?;
+            *players.entry((row.get(0)?, row.get(1)?)).or_default() +=
+                usize::try_from(demos).unwrap_or_default();
+        }
     }
-    for json in distinct("SELECT DISTINCT events FROM demos WHERE events != '[]'")? {
-        events.extend(
-            serde_json::from_str::<Vec<DemoEvent>>(&json)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|event| event.value),
-        );
-    }
-    values.tags = tags.into_iter().collect();
-    values.events = events.into_iter().collect();
 
     // Each player by the name they had in the most demos, and the players in the most demos first
-    let mut statement = connection.prepare_cached(
-        "SELECT steam_id, name, count(*) AS demos FROM players WHERE steam_id != 0
-        GROUP BY steam_id, name ORDER BY demos DESC, name",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-    })?;
+    let mut by_count: Vec<((i64, String), usize)> = players.into_iter().collect();
+    by_count.sort_by(|((_, a), a_count), ((_, b), b_count)| b_count.cmp(a_count).then(a.cmp(b)));
     let mut seen = HashSet::new();
-    for row in rows {
-        let (steam_id, name) = row?;
+    let mut known_players = Vec::new();
+    for ((steam_id, name), _count) in by_count {
         if seen.insert(steam_id) {
-            values.players.push(KnownPlayer {
+            known_players.push(KnownPlayer {
                 name,
                 steam_id: u64::try_from(steam_id).unwrap_or_default(),
             });
         }
     }
-    Ok(values)
+
+    Ok(KnownValues {
+        names: names.into_iter().collect(),
+        maps: maps.into_iter().collect(),
+        servers: servers.into_iter().collect(),
+        clients: clients.into_iter().collect(),
+        tags: tags.into_iter().collect(),
+        events: events.into_iter().collect(),
+        players: known_players,
+    })
 }

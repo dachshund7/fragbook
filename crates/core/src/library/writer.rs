@@ -12,6 +12,7 @@ use std::{
     path::Path,
     sync::{Arc, mpsc},
     thread,
+    time::Duration,
 };
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -66,6 +67,9 @@ struct Envelope {
     done: Option<mpsc::SyncSender<()>>,
 }
 
+/// How often the writer looks for another instance's writes while it has nothing to do
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 /// The way to the writer's thread
 #[derive(Clone)]
 pub(super) struct Writer {
@@ -73,8 +77,10 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    /// Starts the thread, with its own connection to the database at `path`. `revision` goes up
-    /// after each job that changed something.
+    /// Starts the thread, with `connection` to the database. `revision` goes up after each job
+    /// that changed something, and when another instance wrote: `PRAGMA data_version` on the
+    /// writer's own connection changes with every commit but its own, so it's read after each job
+    /// and every [`POLL_INTERVAL`] without one.
     pub(super) fn start(
         connection: Connection,
         revision: watch::Sender<u64>,
@@ -84,18 +90,37 @@ impl Writer {
             .name("library-writer".into())
             .spawn(move || {
                 let mut connection = connection;
-                // Ends once every `Writer` is dropped
-                for Envelope { job, done } in receiver {
-                    match run(&mut connection, job) {
-                        Ok(true) => {
-                            revision.send_modify(|revision| *revision += 1);
+                let data_version = |connection: &Connection| -> Option<i64> {
+                    connection
+                        .pragma_query_value(None, "data_version", |row| row.get(0))
+                        .ok()
+                };
+                let mut seen = data_version(&connection);
+                loop {
+                    let envelope = match receiver.recv_timeout(POLL_INTERVAL) {
+                        Ok(envelope) => Some(envelope),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        // Every `Writer` is dropped
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    };
+                    let mut changed = false;
+                    if let Some(Envelope { job, done }) = envelope {
+                        match run(&mut connection, job) {
+                            Ok(job_changed) => changed = job_changed,
+                            Err(error) => log::error!("Could not write the library: {error}"),
                         }
-                        Ok(false) => {}
-                        Err(error) => log::error!("Could not write the library: {error}"),
+                        if let Some(done) = done {
+                            // Whoever waited may have stopped waiting
+                            let _ = done.send(());
+                        }
                     }
-                    if let Some(done) = done {
-                        // Whoever waited may have stopped waiting
-                        let _ = done.send(());
+                    let now = data_version(&connection);
+                    if now != seen {
+                        seen = now;
+                        changed = true;
+                    }
+                    if changed {
+                        revision.send_modify(|revision| *revision += 1);
                     }
                 }
             })?;
@@ -177,29 +202,49 @@ struct Read {
     tags: Vec<String>,
 }
 
-/// Reads the demo at `path`, or `None` if it's gone or isn't a demo that can be read now. TF2
-/// writes the header last, so a demo it's recording can't be read until it's done.
-fn read(path: &str) -> Option<Read> {
-    let metadata = match fs::metadata(path) {
+/// What reading a demo found
+enum Found {
+    Demo(Box<Read>),
+    /// A file whose header can't be read now, at this stamp. TF2 writes the header last, so a demo
+    /// it's recording can't be read until it's done.
+    Unreadable(FileStamp),
+    /// Nothing that can be read: gone, a folder, or a file that can't be opened
+    Nothing,
+}
+
+/// Reads the demo at `path`. Its stamp and its sidecar's are taken as the listing takes them,
+/// without following links, so that the two compare.
+fn read(path: &str) -> Found {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => metadata,
-        Ok(_) => return None,
+        Ok(_) => return Found::Nothing,
         Err(error) => {
             if error.kind() != ErrorKind::NotFound {
                 log::warn!("Could not read {path}: {error}");
             }
-            return None;
+            return Found::Nothing;
         }
     };
     let stamp = FileStamp::of(&metadata);
     let json_path = Path::new(path).with_extension("json");
-    let sidecar = fs::metadata(&json_path)
+    let sidecar = fs::symlink_metadata(&json_path)
         .ok()
         .filter(fs::Metadata::is_file)
         .map(|metadata| FileStamp::of(&metadata));
-    let header = read_demo_header(path)
-        .inspect_err(|error| log::debug!("Could not read the header of {path}: {error}"))
-        .ok()?;
-    let name = Path::new(path).file_stem()?.to_str()?.to_owned();
+    let header = match read_demo_header(path) {
+        Ok(header) => header,
+        Err(error) => {
+            log::debug!("Could not read the header of {path}: {error}");
+            return Found::Unreadable(stamp);
+        }
+    };
+    let Some(name) = Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_owned)
+    else {
+        return Found::Nothing;
+    };
     let (events, tags) = read_events_and_tags(&json_path);
     let is_stv = is_stv_header(&header);
     let playback_time = if header.duration.is_finite() {
@@ -207,7 +252,7 @@ fn read(path: &str) -> Option<Read> {
     } else {
         0.0
     };
-    Some(Read {
+    Found::Demo(Box::new(Read {
         stamp,
         sidecar,
         name,
@@ -219,7 +264,7 @@ fn read(path: &str) -> Option<Read> {
         is_stv,
         events,
         tags,
-    })
+    }))
 }
 
 fn refresh(
@@ -242,17 +287,35 @@ fn refresh(
             .collect::<rusqlite::Result<_>>()?
     };
     // Read before the transaction, so that it isn't held across the file I/O
-    let demos: Vec<(&String, String, Read)> = paths
-        .iter()
-        .zip(folders)
-        .filter_map(|(path, folder)| Some((path, folder?, read(path)?)))
-        .collect();
-    if demos.is_empty() {
+    let mut demos: Vec<(&String, String, Box<Read>)> = Vec::new();
+    let mut unreadable: Vec<(&String, FileStamp)> = Vec::new();
+    for (path, folder) in paths.iter().zip(folders) {
+        let Some(folder) = folder else {
+            continue;
+        };
+        match read(path) {
+            Found::Demo(demo) => demos.push((path, folder, demo)),
+            Found::Unreadable(stamp) => unreadable.push((path, stamp)),
+            Found::Nothing => {}
+        }
+    }
+    if demos.is_empty() && unreadable.is_empty() {
         return Ok(false);
     }
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut changed = !demos.is_empty();
     {
+        // A file that replaced a demo, as a recording that crashed under the same name, isn't that
+        // demo any more. One the library doesn't have yet waits for its header.
+        let mut remove = transaction.prepare_cached(
+            "DELETE FROM demos WHERE path = ?1 AND (mtime_ns != ?2 OR size != ?3)",
+        )?;
+        for (path, stamp) in &unreadable {
+            let (mtime, size) = db::stamp(*stamp);
+            changed |= remove.execute(params![path, mtime, size])? > 0;
+        }
+
         // A demo whose file changed has players of another file
         let mut clear_players = transaction.prepare_cached(
             "DELETE FROM players WHERE demo = ?1
@@ -312,7 +375,7 @@ fn refresh(
         }
     }
     transaction.commit()?;
-    Ok(true)
+    Ok(changed)
 }
 
 fn gone(connection: &mut Connection, paths: &[String]) -> rusqlite::Result<bool> {
@@ -408,6 +471,15 @@ fn parsed(
 
 fn renamed(connection: &mut Connection, from: &str, to: &str) -> rusqlite::Result<bool> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_from = transaction
+        .query_row("SELECT 1 FROM demos WHERE path = ?1", [from], |_| Ok(()))
+        .optional()?
+        .is_some();
+    // A scan between the rename and this may have read the demo at its new path already, and
+    // removed the old one
+    if !has_from || from == to {
+        return Ok(false);
+    }
     // A row at the new path is of a file the rename replaced, which it refuses to, or is stale
     transaction.execute("DELETE FROM demos WHERE path = ?1", [to])?;
     let name = Path::new(to)

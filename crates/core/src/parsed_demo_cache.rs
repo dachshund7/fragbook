@@ -92,7 +92,7 @@ impl ParsedDemoCache {
 
     /// The version an entry must have to be used. Entries written by another app, analyser or
     /// entry version are discarded.
-    fn version() -> String {
+    pub(crate) fn version() -> String {
         format!(
             "{}+analyser{}+entry{}",
             env!("CARGO_PKG_VERSION"),
@@ -108,7 +108,9 @@ impl ParsedDemoCache {
         Ok(Header::new(demo_path, FileStamp::of(&metadata)))
     }
 
-    pub fn get(&self, demo_path: &Path) -> Result<Option<GameSummary>, Error> {
+    /// The summary of the demo at `demo_path`, if the cache has one for the demo as it is now, with
+    /// the stamp of the file it was parsed from
+    pub fn get(&self, demo_path: &Path) -> Result<Option<(GameSummary, FileStamp)>, Error> {
         log::trace!(target: "CACHE", "get {}", demo_path.display());
 
         let key = Self::cache_key(demo_path)?;
@@ -124,7 +126,7 @@ impl ParsedDemoCache {
             return Ok(None);
         }
 
-        Ok(Some(postcard::from_bytes(summary_bytes)?))
+        Ok(Some((postcard::from_bytes(summary_bytes)?, header.stamp)))
     }
 
     /// Stores the summary of the demo at `demo_path`, parsed from the file that `stamp` describes
@@ -322,7 +324,7 @@ mod tests {
         cache.insert(demo_path, stamp, &original).unwrap();
         let read_back = cache.get(demo_path).expect("get failed");
 
-        assert_eq!(Some(original), read_back);
+        assert_eq!(Some((original, stamp)), read_back);
     }
 
     impl Fixture {
@@ -562,7 +564,13 @@ mod tests {
 
         assert!(!fixture.has_entry(&old_path));
         assert!(cache.is_fresh(&new_path));
-        assert_eq!(cache.get(&new_path).unwrap(), Some(GameSummary::default()));
+        assert_eq!(
+            cache
+                .get(&new_path)
+                .unwrap()
+                .map(|(summary, _stamp)| summary),
+            Some(GameSummary::default())
+        );
     }
 
     /// An entry that's stale for the renamed demo isn't moved

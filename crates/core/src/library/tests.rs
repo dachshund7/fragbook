@@ -1,0 +1,430 @@
+//! Tests of the library: scans, writes and searches
+
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use tempfile::TempDir;
+
+use super::{Folder, KnownPlayer, Library, SearchResult};
+use crate::{
+    demo::{
+        FileStamp, SortKey,
+        analyser::{GameSummary, PlayerSummary, UserId},
+    },
+    parsed_demo_cache::ParsedDemoCache,
+    search::Query,
+    tests::{TEST_DEMO, make_old, set_modified},
+};
+
+const WATSON: &str = "76561197960278073";
+
+struct Fixture {
+    dir: TempDir,
+    folder: String,
+    library: Library,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("demos");
+        fs::create_dir(&folder).unwrap();
+        let library = Library::open(&dir.path().join("library.db")).unwrap();
+        Self {
+            folder: folder.to_str().unwrap().to_owned(),
+            dir,
+            library,
+        }
+    }
+
+    /// A demo of the folder: the fixture demo's header, which is all the library reads of it
+    fn demo(&self, name: &str) -> String {
+        let path = Path::new(&self.folder).join(name);
+        let mut header = vec![0; 4096];
+        fs::File::open(TEST_DEMO)
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        fs::write(&path, header).unwrap();
+        make_old(&path);
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn folders(&self) -> Vec<Folder> {
+        vec![Folder {
+            path: self.folder.clone(),
+            label: "Demos".into(),
+        }]
+    }
+
+    fn scan(&self) {
+        self.library
+            .scan(std::slice::from_ref(&self.folder))
+            .unwrap();
+    }
+
+    fn search(&self, query: &str) -> SearchResult {
+        self.library
+            .search(
+                &Query::parse(query),
+                &self.folders(),
+                SortKey::Name,
+                false,
+                0,
+            )
+            .unwrap()
+    }
+
+    /// The names of the demos `query` finds
+    fn find(&self, query: &str) -> Vec<String> {
+        self.search(query)
+            .hits
+            .into_iter()
+            .map(|hit| hit.demo.name.clone())
+            .collect()
+    }
+
+    fn set_parsed(&self, path: &str, stamp: FileStamp, version: &str) {
+        self.library
+            .set_parsed(
+                Path::new(path),
+                stamp,
+                Arc::new(summary()),
+                version.to_owned(),
+            )
+            .recv()
+            .unwrap();
+    }
+}
+
+fn stamp(path: &str) -> FileStamp {
+    FileStamp::of(&fs::metadata(path).unwrap())
+}
+
+fn version() -> String {
+    ParsedDemoCache::version()
+}
+
+/// A summary of a match on a named server, in which Watson played Medic and the recorder Spy
+fn summary() -> GameSummary {
+    let mut medic = [0; 9];
+    medic[4] = 10_000;
+    let mut spy = [0; 9];
+    spy[7] = 10_000;
+    GameSummary {
+        local_user_id: UserId::from(2u16),
+        server_name: "Uncletopia | Seattle | 1".into(),
+        interval_per_tick: 0.015,
+        players: vec![
+            PlayerSummary {
+                name: "Watson".into(),
+                names: vec!["Dr. Watson".into(), "Watson".into()],
+                steam_id: WATSON.into(),
+                user_id: UserId::from(1u16),
+                time_on_class: medic,
+                ..PlayerSummary::default()
+            },
+            PlayerSummary {
+                name: "Sherlock".into(),
+                names: vec!["Sherlock".into()],
+                steam_id: "76561197970669109".into(),
+                user_id: UserId::from(2u16),
+                time_on_class: spy,
+                ..PlayerSummary::default()
+            },
+        ],
+        ..GameSummary::default()
+    }
+}
+
+#[test]
+fn test_a_scan_adds_changes_and_removes_demos() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    let b = fixture.demo("b.dem");
+    fixture.scan();
+    assert_eq!(fixture.find(""), ["a", "b"]);
+    // The header's fields
+    assert_eq!(fixture.find("map:process client:narcha"), ["a", "b"]);
+
+    // A sidecar written outside the app
+    fs::write(Path::new(&a).with_extension("json"), r#"{"tags":["pub"]}"#).unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find("tag:pub"), ["a"]);
+
+    fs::remove_file(&b).unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find(""), ["a"]);
+}
+
+#[test]
+fn test_an_unavailable_folder_keeps_its_demos_hidden() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+
+    // As a drive that isn't mounted
+    let moved = fixture.dir.path().join("moved");
+    fs::rename(&fixture.folder, &moved).unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find(""), Vec::<String>::new());
+    fs::rename(&moved, &fixture.folder).unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find(""), ["a"]);
+
+    // As the mount point of one
+    fs::remove_file(&a).unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find(""), Vec::<String>::new());
+    // Its demos come back with it, and only then are the gone ones removed
+    fixture.demo("b.dem");
+    fixture.scan();
+    assert_eq!(fixture.find(""), ["b"]);
+}
+
+#[test]
+fn test_removing_a_folder_removes_its_demos() {
+    let fixture = Fixture::new();
+    fixture.demo("a.dem");
+    fixture.scan();
+    fixture.library.remove_folder(&fixture.folder);
+    fixture.library.sync();
+    let rows: i64 = fixture
+        .library
+        .read(|connection| connection.query_row("SELECT count(*) FROM demos", [], |row| row.get(0)))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn test_only_the_folders_searched_show() {
+    let fixture = Fixture::new();
+    fixture.demo("a.dem");
+    fixture.scan();
+    let result = fixture
+        .library
+        .search(&Query::parse(""), &[], SortKey::Name, false, 0)
+        .unwrap();
+    assert_eq!(result.hits, []);
+}
+
+#[test]
+fn test_players_need_the_stamp_of_the_demo() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+
+    // Before any analysis, the search may find it later
+    let result = fixture.search("player:watson");
+    assert_eq!((result.hits.len(), result.unanalysed), (0, 1));
+
+    // Of another file than the library has
+    let mut other = stamp(&a);
+    other.file_size += 1;
+    fixture.set_parsed(&a, other, &version());
+    assert_eq!(fixture.find("player:watson"), Vec::<String>::new());
+
+    fixture.set_parsed(&a, stamp(&a), &version());
+    for query in [
+        "player:watson",
+        "player:\"dr. watson\"",
+        "player:[U:1:12345]",
+        "player:watson class:medic",
+        "client:narcha class:spy",
+        "server:uncletopia",
+    ] {
+        assert_eq!(fixture.find(query), ["a"], "{query}");
+    }
+    assert_eq!(
+        fixture.find("player:watson class:spy"),
+        Vec::<String>::new()
+    );
+    assert_eq!(fixture.search("player:nobody").unanalysed, 0);
+}
+
+#[test]
+fn test_a_scan_keeps_the_players_of_a_demo_that_didnt_change() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+    fixture.set_parsed(&a, stamp(&a), &version());
+
+    fs::write(Path::new(&a).with_extension("json"), r#"{"tags":["x"]}"#).unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find("tag:x player:watson"), ["a"]);
+
+    // A demo that changed has the players of another file
+    set_modified(Path::new(&a), SystemTime::now() - Duration::from_hours(2));
+    fixture.scan();
+    let result = fixture.search("player:watson");
+    assert_eq!((result.hits.len(), result.unanalysed), (0, 1));
+}
+
+#[test]
+fn test_what_needs_analysing() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    let b = fixture.demo("b.dem");
+    set_modified(Path::new(&b), SystemTime::now() - Duration::from_mins(30));
+    let c = fixture.demo("c.dem");
+    fixture.scan();
+    let folders = [fixture.folder.clone()];
+    let names = |library: &Library| -> Vec<String> {
+        library
+            .to_analyse(&folders, &version())
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    // The newest first
+    assert_eq!(names(&fixture.library)[0], "b");
+
+    fixture.set_parsed(&a, stamp(&a), &version());
+    // By another version: still searchable, but analysed again
+    fixture.set_parsed(&b, stamp(&b), "older");
+    fixture
+        .library
+        .set_failed(Path::new(&c), stamp(&c), version())
+        .recv()
+        .unwrap();
+    assert_eq!(names(&fixture.library), ["b"]);
+    assert_eq!(fixture.find("player:watson"), ["a", "b"]);
+    assert!(
+        fixture
+            .library
+            .is_analysed(Path::new(&a), stamp(&a), &version())
+    );
+    assert!(
+        !fixture
+            .library
+            .is_analysed(Path::new(&b), stamp(&b), &version())
+    );
+    // A failed parse isn't tried again, nor counted as one to come
+    assert!(
+        fixture
+            .library
+            .is_analysed(Path::new(&c), stamp(&c), &version())
+    );
+    assert_eq!(fixture.search("player:x").unanalysed, 0);
+}
+
+#[test]
+fn test_renames_and_deletes() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+    fixture.set_parsed(&a, stamp(&a), &version());
+
+    let renamed = Path::new(&fixture.folder).join("renamed.dem");
+    fs::rename(&a, &renamed).unwrap();
+    let renamed = renamed.to_str().unwrap();
+    fixture.library.renamed(&a, renamed);
+    fixture.library.sync();
+    assert_eq!(fixture.find("player:watson"), ["renamed"]);
+
+    fs::remove_file(renamed).unwrap();
+    fixture.library.deleted(renamed);
+    fixture.library.sync();
+    assert_eq!(fixture.find(""), Vec::<String>::new());
+}
+
+#[test]
+fn test_a_refresh_reads_the_sidecar_again() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+    fs::write(Path::new(&a).with_extension("json"), r#"{"tags":["new"]}"#).unwrap();
+    fixture.library.refresh(&a);
+    // Not one the library doesn't have
+    fixture.library.refresh(&fixture.demo("b.dem"));
+    fixture.library.sync();
+    assert_eq!(fixture.find("tag:new"), ["a"]);
+    assert_eq!(fixture.find(""), ["a"]);
+}
+
+#[test]
+fn test_the_revision_goes_up_with_each_change() {
+    let fixture = Fixture::new();
+    let revision = fixture.library.revision();
+    let before = *revision.borrow();
+    fixture.demo("a.dem");
+    fixture.scan();
+    let after = *revision.borrow();
+    assert!(after > before);
+    // Nothing changed
+    fixture.scan();
+    assert_eq!(*revision.borrow(), after);
+}
+
+#[test]
+fn test_known_values() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fs::write(
+        Path::new(&a).with_extension("json"),
+        r#"{"tags":["pub"],"events":[{"name":"Bookmark","value":"general","tick":5}]}"#,
+    )
+    .unwrap();
+    fixture.scan();
+    fixture.set_parsed(&a, stamp(&a), &version());
+
+    let known = fixture.library.known_values().unwrap();
+    assert_eq!(known.maps, ["cp_process_f5"]);
+    assert_eq!(known.tags, ["pub"]);
+    assert_eq!(known.events, ["general"]);
+    assert!(
+        known
+            .servers
+            .contains(&"Uncletopia | Seattle | 1".to_owned())
+    );
+    assert_eq!(
+        known.players,
+        [
+            KnownPlayer {
+                name: "Sherlock".into(),
+                steam_id: 76_561_197_970_669_109,
+            },
+            KnownPlayer {
+                name: "Watson".into(),
+                steam_id: 76_561_197_960_278_073,
+            },
+        ]
+    );
+}
+
+#[test]
+fn test_a_second_instance_sees_the_first_ones_writes() {
+    let fixture = Fixture::new();
+    fixture.demo("a.dem");
+    let second = Library::open(&fixture.dir.path().join("library.db")).unwrap();
+    fixture.scan();
+    let result = second
+        .search(
+            &Query::parse(""),
+            &fixture.folders(),
+            SortKey::Name,
+            false,
+            0,
+        )
+        .unwrap();
+    assert_eq!(result.hits.len(), 1);
+}
+
+#[test]
+fn test_a_library_that_cant_be_opened_is_temporary() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file where its folder should be
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    let library = Library::open(&file.join("library.db")).unwrap();
+    assert!(library.shared.path.starts_with(std::env::temp_dir()));
+    let temporary: PathBuf = library.shared.path.clone();
+    drop(library);
+    let _ = fs::remove_file(temporary);
+}

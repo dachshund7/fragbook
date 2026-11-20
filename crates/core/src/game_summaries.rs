@@ -23,6 +23,7 @@ use tokio::sync::watch;
 
 use crate::{
     demo::{
+        FileStamp,
         analyser::GameSummary,
         error::{Error, Result},
         read_demo_details,
@@ -141,8 +142,12 @@ impl GameSummaries {
     }
 
     /// The summary of the demo at `path`: from the cache, from a load already in progress, or from
-    /// a parse on the blocking pool
-    pub async fn get(self: &Arc<Self>, path: PathBuf) -> Result<Arc<GameSummary>> {
+    /// a parse on the blocking pool. With the stamp of the file it's of if this caller loaded it,
+    /// rather than whoever it waited for, who has the stamp themselves.
+    pub async fn get(
+        self: &Arc<Self>,
+        path: PathBuf,
+    ) -> Result<(Arc<GameSummary>, Option<FileStamp>)> {
         self.get_with_takeover_delay(path, TAKEOVER_DELAY).await
     }
 
@@ -150,7 +155,7 @@ impl GameSummaries {
         self: &Arc<Self>,
         path: PathBuf,
         takeover_delay: Duration,
-    ) -> Result<Arc<GameSummary>> {
+    ) -> Result<(Arc<GameSummary>, Option<FileStamp>)> {
         loop {
             match self.claim(&path) {
                 Claim::Owner(owner) => {
@@ -158,8 +163,10 @@ impl GameSummaries {
                     // async runtime. On the blocking pool, a panic in the analyser also becomes an
                     // error rather than a promise that never settles, and drops the owner, which
                     // releases the claim.
-                    return tokio::task::spawn_blocking(move || owner.load_or_parse(&|| false))
-                        .await?;
+                    let (summary, stamp) =
+                        tokio::task::spawn_blocking(move || owner.load_or_parse(&|| false))
+                            .await??;
+                    return Ok((summary, Some(stamp)));
                 }
                 Claim::Wait(mut waiter) => {
                     let outcome = tokio::time::timeout(takeover_delay, waiter.outcome()).await;
@@ -173,7 +180,7 @@ impl GameSummaries {
                     };
 
                     match outcome {
-                        Some(Ok(summary)) => return Ok(summary),
+                        Some(Ok(summary)) => return Ok((summary, None)),
                         Some(Err(error)) => return Err(Error::Shared(error)),
                         // The owner gave up without a result: claim the demo again
                         None => {}
@@ -209,20 +216,23 @@ impl Owner {
     }
 
     /// Reads the demo's summary from the cache, or parses the demo and stores the result, and
-    /// publishes it to everyone waiting
+    /// publishes it to everyone waiting. Returns it with the stamp of the file it's of.
     ///
     /// A parse stopped by `cancelled` (see [`read_demo_details`]) publishes nothing and caches
     /// nothing. The claim ends when this returns, and anyone waiting claims the demo again.
-    pub fn load_or_parse(self, cancelled: &dyn Fn() -> bool) -> Result<Arc<GameSummary>> {
+    pub fn load_or_parse(
+        self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Arc<GameSummary>, FileStamp)> {
         let path = &self.path;
         let cache = &self.summaries.cache;
         let display_path = path.display();
 
         match cache.get(path) {
-            Ok(Some(summary)) => {
+            Ok(Some((summary, stamp))) => {
                 log::trace!("cache hit for {display_path}");
 
-                return Ok(self.publish(summary));
+                return Ok((self.publish(summary), stamp));
             }
             Ok(None) => log::trace!("cache miss for {display_path}"),
             Err(error) => log::warn!("could not read demo cache entry for {display_path}: {error}"),
@@ -235,7 +245,7 @@ impl Owner {
                     log::error!("Could not insert cache entry: {error}");
                 }
 
-                Ok(self.publish(summary))
+                Ok((self.publish(summary), stamp))
             }
             Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(error) => {
@@ -302,7 +312,7 @@ mod tests {
         let _same_demo = fixture.waiter(&fixture.demo_dir.path().join(".//a.dem"));
 
         assert_eq!(
-            *owner.load_or_parse(&|| false).unwrap(),
+            *owner.load_or_parse(&|| false).unwrap().0,
             GameSummary::default()
         );
 
@@ -394,8 +404,10 @@ mod tests {
 
         owner.load_or_parse(&|| false).unwrap();
 
-        let summary = runtime.block_on(get).unwrap().unwrap();
+        let (summary, stamp) = runtime.block_on(get).unwrap().unwrap();
         assert_eq!(*summary, GameSummary::default());
+        // The worker loaded it, and has the stamp itself
+        assert_eq!(stamp, None);
     }
 
     /// A request that waits too long for a background parse takes it over: the parse stops, and

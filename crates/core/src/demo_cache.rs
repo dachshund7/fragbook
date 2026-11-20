@@ -15,17 +15,27 @@ use crate::{
     disk_cache::temporary_path,
 };
 
-/// A demo as it was read, with the stamp its file had before
+/// A demo as it was read, with the stamps its file and its sidecar had before
 struct Cached {
     demo: Arc<Demo>,
     stamp: FileStamp,
+    sidecar: Option<FileStamp>,
+}
+
+/// The stamp of the sidecar of the demo at `path`, if it has one
+fn sidecar_stamp(path: &str) -> Option<FileStamp> {
+    fs::metadata(Path::new(path).with_extension("json"))
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .map(|metadata| FileStamp::of(&metadata))
 }
 
 /// The demos read so far, by path
 ///
-/// An entry is used only while its file keeps the stamp it had when the entry was read. A demo
-/// that was listed while TF2 was recording it is read again once TF2 has finished, and with it
-/// the header, which TF2 writes last.
+/// An entry is used only while its file and its sidecar keep the stamps they had when the entry
+/// was read. A demo that was listed while TF2 was recording it is read again once TF2 has
+/// finished, and with it the header, which TF2 writes last; a sidecar changed outside this app,
+/// by TF2 or another instance, is read again too.
 pub struct DemoMetadataCache {
     cache: HashMap<String, Cached>,
 }
@@ -42,11 +52,22 @@ impl DemoMetadataCache {
     /// `stamp` must be taken before the demo is read, so that a demo that changes while it's read
     /// gets an entry that is already stale.
     fn entry(&mut self, path: &str, stamp: FileStamp) -> Result<&mut Arc<Demo>> {
+        let sidecar = sidecar_stamp(path);
         let cached = match self.cache.entry(path.to_owned()) {
-            Entry::Occupied(entry) if entry.get().stamp == stamp => entry.into_mut(),
+            Entry::Occupied(entry)
+                if entry.get().stamp == stamp && entry.get().sidecar == sidecar =>
+            {
+                entry.into_mut()
+            }
             entry => {
                 let demo = Arc::new(read_demo(path)?);
-                entry.insert_entry(Cached { demo, stamp }).into_mut()
+                entry
+                    .insert_entry(Cached {
+                        demo,
+                        stamp,
+                        sidecar,
+                    })
+                    .into_mut()
             }
         };
 

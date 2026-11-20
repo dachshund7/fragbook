@@ -39,7 +39,7 @@ pub struct DemoEvent {
     pub tick: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Demo {
     pub name: String,
@@ -251,7 +251,9 @@ pub enum SortKey {
     PlaybackTime,
 }
 
-fn compare_demos_by(key: SortKey, reverse: bool, d1: &Demo, d2: &Demo) -> Ordering {
+/// The order of two demos by `key`, and by path between demos the key doesn't tell apart, so that
+/// a list sorted again keeps its order
+pub(crate) fn compare_demos_by(key: SortKey, reverse: bool, d1: &Demo, d2: &Demo) -> Ordering {
     let ordering = match key {
         SortKey::Name => d1.name.cmp(&d2.name),
         SortKey::FileSize => d1.filesize.cmp(&d2.filesize),
@@ -259,7 +261,8 @@ fn compare_demos_by(key: SortKey, reverse: bool, d1: &Demo, d2: &Demo) -> Orderi
         SortKey::MapName => d1.map_name.cmp(&d2.map_name),
         SortKey::EventCount => d1.events.len().cmp(&d2.events.len()),
         SortKey::PlaybackTime => d1.playback_time.total_cmp(&d2.playback_time),
-    };
+    }
+    .then_with(|| d1.path.cmp(&d2.path));
 
     if reverse {
         ordering.reverse()

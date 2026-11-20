@@ -1,0 +1,206 @@
+//! The library's database: its schema, and opening it
+//!
+//! Everything in it can be made again: the demos from their files, their tags and events from the
+//! sidecars, and their players from the parsed-demo cache or a parse. So a schema of another
+//! version is dropped and made again rather than migrated, and so is a damaged database.
+
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::demo::FileStamp;
+
+/// The version of [`SCHEMA`]. Bump it whenever the schema, or what goes into a column, changes:
+/// the database is then made again, and filled by the next scan.
+const SCHEMA_VERSION: i32 = 1;
+
+/// The demos, by path, and their players. `STRICT`, so that a value of the wrong type fails
+/// rather than being kept as whatever it is.
+///
+/// - A demo's stamp (`mtime_ns`, `size`) and its sidecar's (NULL without one) are those its
+///   header and sidecar were read at, taken before reading. The scan reads a demo again when
+///   either differs from its file's.
+/// - `analysis` is NULL until the demo is analysed, then `1`, or `2` if its parse failed.
+///   `analysis_version` is the parsed-demo cache's version it was made by; a demo analysed by
+///   another one stays searchable and is analysed again. Both, the hostname and the players are
+///   cleared when the demo's stamp changes.
+/// - `names` are a player's names folded for searching, one per line, and `class_seconds` the
+///   seconds they played as each class, as nine little-endian `f64`s in the order of
+///   `PlayerSummary::time_on_class`.
+const SCHEMA: &str = "
+    DROP TABLE IF EXISTS players;
+    DROP TABLE IF EXISTS demos;
+    CREATE TABLE demos (
+        path TEXT PRIMARY KEY NOT NULL,
+        folder TEXT NOT NULL,
+        mtime_ns INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        sidecar_mtime_ns INTEGER,
+        sidecar_size INTEGER,
+        name TEXT NOT NULL,
+        server TEXT NOT NULL,
+        client TEXT NOT NULL,
+        map TEXT NOT NULL,
+        playback_time REAL NOT NULL,
+        num_ticks INTEGER NOT NULL,
+        is_stv INTEGER NOT NULL,
+        events TEXT NOT NULL,
+        tags TEXT NOT NULL,
+        analysis INTEGER,
+        analysis_version TEXT,
+        hostname TEXT
+    ) STRICT;
+    CREATE INDEX demos_folder ON demos (folder);
+    CREATE TABLE players (
+        demo TEXT NOT NULL REFERENCES demos (path) ON DELETE CASCADE ON UPDATE CASCADE,
+        steam_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        names TEXT NOT NULL,
+        class_seconds BLOB NOT NULL,
+        is_recorder INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX players_demo ON players (demo);
+";
+
+/// `analysis` of a demo whose players and hostname are in the library
+pub(super) const ANALYSED: i64 = 1;
+/// `analysis` of a demo that couldn't be parsed
+pub(super) const FAILED: i64 = 2;
+
+/// Opens the database at `path`, making it again if it's damaged or of another version
+pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
+    open_or_recreate(path)
+}
+
+/// Deletes the database's files only when SQLite says the database is damaged or isn't one: an
+/// error such as `SQLITE_BUSY` or an I/O error may come from another instance using it
+fn open_or_recreate(path: &Path) -> rusqlite::Result<Connection> {
+    match open_at(path) {
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+            ) =>
+        {
+            log::warn!("The library database is damaged, making it again: {error}");
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.as_os_str().to_owned();
+                file.push(suffix);
+                if let Err(error) = std::fs::remove_file(&file)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    log::warn!("Could not remove {}: {error}", Path::new(&file).display());
+                }
+            }
+            open_at(path)
+        }
+        result => result,
+    }
+}
+
+fn open_at(path: &Path) -> rusqlite::Result<Connection> {
+    prepare(Connection::open(path)?)
+}
+
+/// Sets a new connection up, and makes the schema if it's of another version
+fn prepare(mut connection: Connection) -> rusqlite::Result<Connection> {
+    // The scan and the analysis write while searches read. A commit is then durable once the
+    // write-ahead log is checkpointed, which is enough for what can be made again, and a batch of
+    // tag changes isn't hundreds of fsyncs.
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "synchronous", "NORMAL")?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+
+    let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(connection);
+    }
+
+    // Another instance can be opening the database too, so the version is checked again once
+    // this one has it to itself
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != SCHEMA_VERSION {
+        log::info!("Library schema version {version}, making it again");
+        transaction.execute_batch(SCHEMA)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    transaction.commit()?;
+
+    Ok(connection)
+}
+
+/// A modification time as the database keeps it: nanoseconds since the epoch, negative before it,
+/// saturating at what 64 bits hold
+pub(super) fn nanos(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
+        Err(before) => i64::try_from(before.duration().as_nanos()).map_or(i64::MIN, |n| -n),
+    }
+}
+
+/// A file's size as the database keeps it
+pub(super) fn size(bytes: u64) -> i64 {
+    i64::try_from(bytes).unwrap_or(i64::MAX)
+}
+
+/// A stamp as the database keeps it
+pub(super) fn stamp(stamp: FileStamp) -> (i64, i64) {
+    (nanos(stamp.modified_time), size(stamp.file_size))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::{SCHEMA_VERSION, nanos, open};
+
+    #[test]
+    fn test_nanos() {
+        assert_eq!(nanos(UNIX_EPOCH), 0);
+        assert_eq!(nanos(UNIX_EPOCH + Duration::from_nanos(5)), 5);
+        assert_eq!(nanos(UNIX_EPOCH - Duration::from_secs(1)), -1_000_000_000);
+    }
+
+    #[test]
+    fn test_another_version_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let connection = open(&path).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO demos (path, folder, mtime_ns, size, name, server, client, map,
+                    playback_time, num_ticks, is_stv, events, tags)
+                VALUES ('a', 'f', 0, 0, 'a', '', '', '', 0, 0, 0, '[]', '[]');
+                PRAGMA user_version = 99;",
+            )
+            .unwrap();
+        drop(connection);
+
+        let connection = open(&path).unwrap();
+        let version: i32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let demos: i64 = connection
+            .query_row("SELECT count(*) FROM demos", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((version, demos), (SCHEMA_VERSION, 0));
+    }
+
+    #[test]
+    fn test_a_damaged_database_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        std::fs::write(&path, vec![0x55; 8192]).unwrap();
+
+        let connection = open(&path).unwrap();
+        let demos: i64 = connection
+            .query_row("SELECT count(*) FROM demos", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(demos, 0);
+    }
+}

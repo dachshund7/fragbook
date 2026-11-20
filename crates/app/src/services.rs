@@ -552,7 +552,7 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        assert!(demos.is_empty());
+        assert_eq!(demos, []);
     }
 
     #[test]

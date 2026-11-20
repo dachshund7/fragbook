@@ -1,9 +1,11 @@
-//! Parsing the demos of the folders the user opens ahead of time, so that their details open at
-//! once
+//! Parsing demos ahead of time, so that their details open at once, and so that the library knows
+//! their players for searches
 //!
-//! The demo list passes every demo of a folder it lists to [`BackgroundAnalysis::enqueue`]. A few
-//! worker threads at a lowered priority then load each one through [`GameSummaries`], which skips
-//! demos already in the cache and demos the details view is loading itself.
+//! The Tauri app's demo list passes every demo of a folder it lists to
+//! [`BackgroundAnalysis::enqueue`]. The native apps pass the library's demos that need analysing
+//! after each scan to [`BackgroundAnalysis::enqueue_library`]. A few worker threads at a lowered
+//! priority then load each one through [`GameSummaries`], which skips demos already in the cache
+//! and demos the details view is loading itself, and give the library what the parse found.
 //!
 //! The frontend turns analysis on and off (a setting the backend can't read), and pauses it while
 //! TF2 is connected over RCON. Both take effect within a packet of the parses in progress: an
@@ -27,8 +29,10 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    demo::{Demo, Error},
+    demo::{Demo, Error, FileStamp},
     game_summaries::{Claim, GameSummaries, Owner},
+    library::Library,
+    parsed_demo_cache::ParsedDemoCache,
     thread_priority,
 };
 
@@ -54,6 +58,9 @@ pub struct BackgroundAnalysis {
 
 struct Shared {
     summaries: Arc<GameSummaries>,
+
+    /// The native apps' library, which gets what each parse found
+    library: Option<Arc<Library>>,
 
     /// Held only to change the queue or the flags: never across a parse, file I/O, or another
     /// lock
@@ -85,8 +92,15 @@ struct State {
     /// has no demos left, which keeps its place for demos put back into it.
     folders: VecDeque<Folder>,
 
+    /// The library's demos left to analyse, oldest first, since the newest is taken first. They
+    /// go before the folders'.
+    library: Vec<Queued>,
+
     /// Demos taken by workers that haven't finished with them
     in_progress: usize,
+
+    /// The library's demos taken by workers, so that a scan doesn't queue them again meanwhile
+    taken: HashSet<PathBuf>,
 
     /// Changes whenever the progress may have. The reporter compares this rather than the
     /// progress itself, since a change and its reversal while it sleeps can leave the progress
@@ -152,10 +166,12 @@ impl BackgroundAnalysis {
     /// [`PROGRESS_INTERVAL`]. The last state is always reported.
     pub fn start(
         summaries: Arc<GameSummaries>,
+        library: Option<Arc<Library>>,
         on_progress: impl Fn(Progress) + Send + 'static,
     ) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
             summaries,
+            library,
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
             progress_changed: Condvar::new(),
@@ -201,6 +217,24 @@ impl BackgroundAnalysis {
                 )
             }),
         );
+    }
+
+    /// Queues the library's demos, given newest first with their mtimes, that aren't queued or
+    /// being analysed. Unlike [`Self::enqueue`], a demo is queued again however often it was
+    /// before: the library asks only for the demos whose analysis it still lacks, which may be
+    /// because a parse finished before the scan had the demo as it is now.
+    pub fn enqueue_library(&self, demos: Vec<(PathBuf, SystemTime)>) {
+        let mut state = self.shared.state();
+        let added = state.enqueue_library(demos, SystemTime::now(), Instant::now());
+        if added {
+            state.revision += 1;
+        }
+        drop(state);
+
+        if added {
+            self.shared.wake.notify_all();
+            self.shared.progress_changed.notify_all();
+        }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -349,8 +383,8 @@ impl Shared {
     fn analyse(&self, path: &Path) -> Analysed {
         // The file's own mtime, rather than the demo list's, which is as old as the listing that
         // queued the demo
-        let modified = match fs::metadata(path).and_then(|metadata| metadata.modified()) {
-            Ok(modified) => modified,
+        let stamp = match fs::metadata(path) {
+            Ok(metadata) => FileStamp::of(&metadata),
             Err(error) if error.kind() == ErrorKind::NotFound => return Analysed::Gone,
             Err(error) => {
                 log::warn!("Could not read {}: {error}", path.display());
@@ -358,23 +392,37 @@ impl Shared {
             }
         };
 
-        if let Some(not_before) = not_before(modified, SystemTime::now(), Instant::now()) {
+        if let Some(not_before) = not_before(stamp.modified_time, SystemTime::now(), Instant::now())
+        {
             return Analysed::TooNew(not_before);
         }
 
-        if self.summaries.cache().is_fresh(path) {
+        let version = ParsedDemoCache::version();
+        let analysed = self
+            .library
+            .as_ref()
+            .is_none_or(|library| library.is_analysed(path, stamp, &version));
+        if analysed && self.summaries.cache().is_fresh(path) {
             return Analysed::Done;
         }
 
         match self.summaries.claim(path) {
-            Claim::Owner(owner) => self.analyse_claimed(path, owner),
-            // The details view is loading it
+            Claim::Owner(owner) => self.analyse_claimed(path, owner, stamp, version),
+            // The details view is loading it, and gives the library what it finds
             Claim::Wait(_) => Analysed::Done,
         }
     }
 
-    /// Loads the demo at `path`, which `owner` claims
-    fn analyse_claimed(&self, path: &Path, owner: Owner) -> Analysed {
+    /// Loads the demo at `path`, which `owner` claims, and was at `stamp` when the worker took
+    /// it. A fresh cache entry is read rather than parsed again, which gives the library the
+    /// players of a demo parsed before it had them.
+    fn analyse_claimed(
+        &self,
+        path: &Path,
+        owner: Owner,
+        stamp: FileStamp,
+        version: String,
+    ) -> Analysed {
         // Stops when analysis is turned off or paused, or when the details view, waiting for the
         // demo, wants to parse it at its own priority
         let wanted = owner.wanted();
@@ -385,11 +433,23 @@ impl Shared {
         // queue. In the other order, another worker could take it, find it claimed, and skip it
         // as done.
         match owner.load_or_parse(&cancelled) {
-            Ok(_summary) => Analysed::Done,
+            Ok((summary, parsed_stamp)) => {
+                // Written before the worker finishes, so that the search that the progress
+                // reaching 0 makes again finds it
+                if let Some(library) = &self.library {
+                    let _ = library
+                        .set_parsed(path, parsed_stamp, summary, version)
+                        .recv();
+                }
+                Analysed::Done
+            }
             Err(Error::Cancelled) if wanted.load(Ordering::Relaxed) => Analysed::TakenOver,
             Err(Error::Cancelled) => Analysed::Abandoned,
             Err(error) => {
                 log::warn!("Could not analyse {}: {error}", path.display());
+                if let Some(library) = &self.library {
+                    let _ = library.set_failed(path, stamp, version).recv();
+                }
                 Analysed::Failed
             }
         }
@@ -446,8 +506,44 @@ impl State {
         added
     }
 
-    /// Takes the newest demo of the first folder that has one ready
+    /// Queues the library's demos that aren't queued or taken. Returns whether any was queued.
+    fn enqueue_library(
+        &mut self,
+        demos: Vec<(PathBuf, SystemTime)>,
+        now: SystemTime,
+        now_instant: Instant,
+    ) -> bool {
+        let queued: HashSet<&Path> = self
+            .library
+            .iter()
+            .map(|demo| demo.path.as_path())
+            .collect();
+        let new: Vec<Queued> = demos
+            .into_iter()
+            .filter(|(path, _)| !queued.contains(path.as_path()) && !self.taken.contains(path))
+            .map(|(path, modified)| Queued {
+                path,
+                modified,
+                not_before: not_before(modified, now, now_instant),
+            })
+            .collect();
+        if new.is_empty() {
+            return false;
+        }
+        self.library.extend(new);
+        self.library.sort_by_key(|demo| demo.modified);
+        true
+    }
+
+    /// Takes the newest demo of the library that's ready, or else of the first folder that has
+    /// one ready
     fn next(&mut self, now: Instant) -> Next {
+        if let Some(index) = self.library.iter().rposition(|demo| demo.is_ready(now)) {
+            let path = self.library.remove(index).path;
+            self.taken.insert(path.clone());
+            return Next::Analyse(path);
+        }
+
         for folder in &mut self.folders {
             let ready = folder.demos.iter().rposition(|demo| demo.is_ready(now));
 
@@ -460,6 +556,7 @@ impl State {
         self.folders
             .iter()
             .flat_map(|folder| &folder.demos)
+            .chain(&self.library)
             .filter_map(|demo| demo.not_before)
             .min()
             .map_or(Next::WaitForDemos, Next::WaitUntil)
@@ -469,6 +566,7 @@ impl State {
     fn finish(&mut self, path: PathBuf, analysed: Analysed) {
         self.in_progress -= 1;
         self.revision += 1;
+        let from_library = self.taken.remove(&path);
 
         match analysed {
             // A demo the details view took over isn't put back: the worker could claim it again
@@ -477,9 +575,23 @@ impl State {
             Analysed::Gone => {
                 self.seen.remove(&path);
             }
+            Analysed::Abandoned if from_library => self.put_back_in_library(path, None),
+            Analysed::TooNew(not_before) if from_library => {
+                self.put_back_in_library(path, Some(not_before));
+            }
             Analysed::Abandoned => self.put_back(path, None),
             Analysed::TooNew(not_before) => self.put_back(path, Some(not_before)),
         }
+    }
+
+    /// Puts a demo of the library back, to be taken next once `not_before` has passed
+    fn put_back_in_library(&mut self, path: PathBuf, not_before: Option<Instant>) {
+        self.library.push(Queued {
+            path,
+            // Only its place among the demos queued with it matters, which `push` gives it
+            modified: SystemTime::now(),
+            not_before,
+        });
     }
 
     /// Puts a demo back into its folder, to be taken next once `not_before` has passed
@@ -508,7 +620,11 @@ impl State {
     /// The number of demos queued
     #[cfg(test)]
     fn queued(&self) -> usize {
-        self.folders.iter().map(|folder| folder.demos.len()).sum()
+        self.folders
+            .iter()
+            .map(|folder| folder.demos.len())
+            .sum::<usize>()
+            + self.library.len()
     }
 
     fn progress(&self, now: Instant) -> Progress {
@@ -516,6 +632,7 @@ impl State {
             .folders
             .iter()
             .flat_map(|folder| &folder.demos)
+            .chain(&self.library)
             .filter(|demo| demo.is_ready(now))
             .count();
 
@@ -542,7 +659,7 @@ mod tests {
 
     use super::{Analysed, BackgroundAnalysis, Next, Progress, State};
     use crate::{
-        demo::{Error, read_demo_details},
+        demo::{Error, FileStamp, read_demo_details},
         game_summaries::Claim,
         tests::{DEMO_AGE as OLD, SummariesFixture as Fixture},
     };
@@ -654,7 +771,7 @@ mod tests {
 
     impl Fixture {
         fn analysis(&self) -> BackgroundAnalysis {
-            BackgroundAnalysis::start(Arc::clone(&self.summaries), |_| {}).unwrap()
+            BackgroundAnalysis::start(Arc::clone(&self.summaries), None, |_| {}).unwrap()
         }
 
         fn enqueue(&self, analysis: &BackgroundAnalysis, paths: &[&Path]) {
@@ -804,8 +921,11 @@ mod tests {
         };
         waiter.take_over();
 
+        let stamp = FileStamp::of(&fs::metadata(&demo).unwrap());
         assert_eq!(
-            analysis.shared.analyse_claimed(&demo, owner),
+            analysis
+                .shared
+                .analyse_claimed(&demo, owner, stamp, String::new()),
             Analysed::TakenOver
         );
         assert!(matches!(fixture.summaries.claim(&demo), Claim::Owner(_)));
@@ -872,7 +992,7 @@ mod tests {
         let reports = Arc::new(Mutex::new(Vec::new()));
         let analysis = {
             let reports = Arc::clone(&reports);
-            BackgroundAnalysis::start(Arc::clone(&fixture.summaries), move |progress| {
+            BackgroundAnalysis::start(Arc::clone(&fixture.summaries), None, move |progress| {
                 reports.lock().unwrap().push(progress);
             })
             .unwrap()

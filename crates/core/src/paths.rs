@@ -7,6 +7,7 @@
 //! | Function       | Linux                          | Windows                        |
 //! | -------------- | ------------------------------ | ------------------------------ |
 //! | [`cache_dir`]  | `~/.cache/fragbook`            | `%LOCALAPPDATA%\fragbook`      |
+//! | [`data_dir`]   | `~/.local/share/fragbook`      | `%LOCALAPPDATA%\fragbook`      |
 //! | [`log_dir`]    | `~/.local/share/fragbook/logs` | `%LOCALAPPDATA%\fragbook\logs` |
 //! | [`config_dir`] | `~/.config/fragbook`           | `%APPDATA%\fragbook`           |
 //!
@@ -37,6 +38,16 @@ pub fn cache_dir() -> Result<PathBuf, UnknownDir> {
     Ok(dir.join(DIR_NAME))
 }
 
+/// The directory for data that outlives the app, such as the library
+///
+/// # Errors
+/// If the platform has no local data directory for the user
+pub fn data_dir() -> Result<PathBuf, UnknownDir> {
+    let dir = dirs::data_local_dir().ok_or(UnknownDir("local data"))?;
+
+    Ok(dir.join(DIR_NAME))
+}
+
 /// The directory for log files
 ///
 /// # Errors
@@ -61,17 +72,20 @@ pub fn config_dir() -> Result<PathBuf, UnknownDir> {
 mod tests {
     use std::path::Path;
 
-    use super::{DIR_NAME, cache_dir, config_dir, log_dir};
+    use super::{DIR_NAME, cache_dir, config_dir, data_dir, log_dir};
 
     #[test]
     fn test_dirs_are_named_after_the_app() {
         let cache_dir = cache_dir().unwrap();
         let log_dir = log_dir().unwrap();
         let config_dir = config_dir().unwrap();
+        let data_dir = data_dir().unwrap();
 
         assert!(cache_dir.ends_with(DIR_NAME));
         assert!(log_dir.ends_with(Path::new(DIR_NAME).join("logs")));
         assert!(config_dir.ends_with(DIR_NAME));
+        assert!(data_dir.ends_with(DIR_NAME));
+        assert!(log_dir.starts_with(&data_dir));
         assert!(cache_dir.is_absolute() && log_dir.is_absolute() && config_dir.is_absolute());
     }
 }

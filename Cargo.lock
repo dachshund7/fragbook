@@ -1533,6 +1533,7 @@ dependencies = [
  "num-traits",
  "postcard",
  "rcon",
+ "rusqlite",
  "same-file",
  "serde",
  "serde_json",

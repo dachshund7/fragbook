@@ -7,20 +7,26 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::{
     background_analysis::{BackgroundAnalysis, Progress},
     demo::{
-        Demo, DemoEvent, Filter, SortKey, analyser::GameSummary, error::Result, filter_demos,
-        read_demos_in_directory, sort_demos,
+        Demo, DemoEvent, Error, Filter, SortKey, analyser::GameSummary, error::Result,
+        filter_demos, read_demos_in_directory, sort_demos,
     },
     demo_cache::DemoMetadataCache,
     game_summaries::GameSummaries,
+    library::{Folder, KnownValues, Library, SearchResult},
     parsed_demo_cache::ParsedDemoCache,
+    search::Query,
     thread_priority,
 };
 
@@ -28,11 +34,23 @@ use crate::{
 /// threads.
 type DemoCache = Arc<Mutex<DemoMetadataCache>>;
 
-/// The demo list's cache, the parsed demos and background analysis, for the life of the app
+/// The demo list's cache, the parsed demos, background analysis and the native apps' library, for
+/// the life of the app
 pub struct Backend {
     demo_cache: DemoCache,
     game_summaries: Arc<GameSummaries>,
     background_analysis: BackgroundAnalysis,
+    library: Option<LibraryState>,
+}
+
+/// The library, with the folders it's made of
+struct LibraryState {
+    library: Arc<Library>,
+    folders: std::sync::Mutex<Vec<Folder>>,
+    /// Counts the scans asked for, so that one asked for while another runs is made once, after
+    scans_asked: AtomicU64,
+    /// The number of scans asked for when the last one started, held while a scan runs
+    scans_started: Mutex<u64>,
 }
 
 impl Backend {
@@ -49,6 +67,28 @@ impl Backend {
         cache_dir: &Path,
         on_progress: impl Fn(Progress) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_inner(cache_dir, None, on_progress)
+    }
+
+    /// [`Self::start`], with the library in the database at `library_path`, whose demos background
+    /// analysis then analyses; see [`Self::set_folders`]
+    ///
+    /// # Errors
+    /// If the library can't be opened, or a thread can't be spawned
+    pub fn start_with_library(
+        cache_dir: &Path,
+        library_path: &Path,
+        on_progress: impl Fn(Progress) + Send + 'static,
+    ) -> Result<Self> {
+        let library = Arc::new(Library::open(library_path)?);
+        Ok(Self::start_inner(cache_dir, Some(library), on_progress)?)
+    }
+
+    fn start_inner(
+        cache_dir: &Path,
+        library: Option<Arc<Library>>,
+        on_progress: impl Fn(Progress) + Send + 'static,
+    ) -> io::Result<Self> {
         // Debug builds keep their own entries. Their version differs from an installed
         // release's, so each would otherwise delete the other's entries as stale.
         let parsed_dir = if cfg!(debug_assertions) {
@@ -62,12 +102,18 @@ impl Backend {
         clean_up_in_background(Arc::clone(&game_summaries))?;
 
         let background_analysis =
-            BackgroundAnalysis::start(Arc::clone(&game_summaries), on_progress)?;
+            BackgroundAnalysis::start(Arc::clone(&game_summaries), library.clone(), on_progress)?;
 
         Ok(Self {
             demo_cache: Arc::new(Mutex::new(DemoMetadataCache::new())),
             game_summaries,
             background_analysis,
+            library: library.map(|library| LibraryState {
+                library,
+                folders: std::sync::Mutex::new(Vec::new()),
+                scans_asked: AtomicU64::new(0),
+                scans_started: Mutex::new(0),
+            }),
         })
     }
 
@@ -106,8 +152,13 @@ impl Backend {
         demo_path: String,
         new_events: Vec<DemoEvent>,
     ) -> Result<()> {
+        let path = demo_path.clone();
         self.with_demo_cache(move |demo_cache| demo_cache.set_events(&demo_path, new_events))
-            .await
+            .await?;
+        if let Some(state) = &self.library {
+            state.library.refresh(&path);
+        }
+        Ok(())
     }
 
     /// Replaces the tags in the sidecar file of the demo at `demo_path`
@@ -115,8 +166,13 @@ impl Backend {
     /// # Errors
     /// If the sidecar can't be read, isn't valid JSON, or can't be written
     pub async fn set_demo_tags(&self, demo_path: String, new_tags: Vec<String>) -> Result<()> {
+        let path = demo_path.clone();
         self.with_demo_cache(move |demo_cache| demo_cache.set_tags(&demo_path, new_tags))
-            .await
+            .await?;
+        if let Some(state) = &self.library {
+            state.library.refresh(&path);
+        }
+        Ok(())
     }
 
     /// The names of the events of every demo listed so far, for autocompletion
@@ -152,6 +208,9 @@ impl Backend {
         let path = demo_path.to_owned();
         self.with_demo_cache(move |demo_cache| demo_cache.delete(&path, trash))
             .await?;
+        if let Some(state) = &self.library {
+            state.library.deleted(demo_path);
+        }
         self.demo_moved(demo_path, None).await;
 
         Ok(())
@@ -166,6 +225,9 @@ impl Backend {
         let (path, renamed_path) = (demo_path.to_owned(), new_path.to_owned());
         self.with_demo_cache(move |demo_cache| demo_cache.rename(&path, &renamed_path))
             .await?;
+        if let Some(state) = &self.library {
+            state.library.renamed(demo_path, new_path);
+        }
         self.demo_moved(demo_path, Some(new_path)).await;
 
         Ok(())
@@ -185,7 +247,117 @@ impl Backend {
     /// # Errors
     /// If the demo can't be read or parsed
     pub async fn get_demo_details(&self, demo_path: &str) -> Result<Arc<GameSummary>> {
-        self.game_summaries.get(PathBuf::from(demo_path)).await
+        let path = PathBuf::from(demo_path);
+        let (summary, stamp) = self.game_summaries.get(path.clone()).await?;
+        // Without waiting for it to be written, so that the details don't wait for the library
+        if let (Some(state), Some(stamp)) = (&self.library, stamp) {
+            drop(state.library.set_parsed(
+                &path,
+                stamp,
+                Arc::clone(&summary),
+                ParsedDemoCache::version(),
+            ));
+        }
+        Ok(summary)
+    }
+
+    /// The library's folders: what [`Self::search`] searches and [`Self::scan`] lists. Nothing
+    /// with a library of its own.
+    pub fn set_folders(&self, folders: Vec<Folder>) {
+        if let Some(state) = &self.library {
+            *state.folders.lock().unwrap_or_else(PoisonError::into_inner) = folders;
+        }
+    }
+
+    /// Lists the library's folders and brings the library up to date with them, then queues the
+    /// demos that need analysing. A scan asked for while another runs is made once that one ends,
+    /// and several asked for meanwhile are made as one.
+    ///
+    /// # Errors
+    /// If there's no library, or it can't be read
+    pub async fn scan(&self) -> Result<()> {
+        let state = self.library()?;
+        let asked = state.scans_asked.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut started = state.scans_started.lock().await;
+        // A scan that started since this one was asked for has seen what this one would
+        if *started >= asked {
+            return Ok(());
+        }
+        *started = state.scans_asked.load(Ordering::Relaxed);
+
+        let folders: Vec<String> = state
+            .folders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|folder| folder.path.clone())
+            .collect();
+        let library = Arc::clone(&state.library);
+        let to_analyse = tokio::task::spawn_blocking(move || {
+            library.scan(&folders)?;
+            library.to_analyse(&folders, &ParsedDemoCache::version())
+        })
+        .await??;
+        drop(started);
+
+        self.background_analysis.enqueue_library(to_analyse);
+        Ok(())
+    }
+
+    /// The library's demos that `query` matches, sorted by `sort_key`
+    ///
+    /// # Errors
+    /// If there's no library, or it can't be read
+    pub async fn search(
+        &self,
+        query: Query,
+        sort_key: SortKey,
+        reverse: bool,
+    ) -> Result<SearchResult> {
+        let state = self.library()?;
+        let folders = state
+            .folders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let library = Arc::clone(&state.library);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
+        tokio::task::spawn_blocking(move || {
+            library.search(&query, &folders, sort_key, reverse, now)
+        })
+        .await?
+    }
+
+    /// What the library's demos hold, for autocompletion
+    ///
+    /// # Errors
+    /// If there's no library, or it can't be read
+    pub async fn known_values(&self) -> Result<KnownValues> {
+        let library = Arc::clone(&self.library()?.library);
+        tokio::task::spawn_blocking(move || library.known_values()).await?
+    }
+
+    /// Removes the demos of the folder at `path` from the library, as the user removed it. Nothing
+    /// without a library.
+    pub fn remove_folder(&self, path: &str) {
+        if let Some(state) = &self.library {
+            state.library.remove_folder(path);
+        }
+    }
+
+    /// Goes up whenever the library changes, by this instance or another; `None` without a
+    /// library
+    #[must_use]
+    pub fn library_revision(&self) -> Option<watch::Receiver<u64>> {
+        self.library.as_ref().map(|state| state.library.revision())
+    }
+
+    fn library(&self) -> Result<&LibraryState> {
+        self.library.as_ref().ok_or(Error::LibraryClosed)
     }
 
     /// Turns background analysis on or off, following the setting. Takes effect within one packet
@@ -274,8 +446,67 @@ fn clean_up_in_background(game_summaries: Arc<GameSummaries>) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, io::Read};
+
     use super::Backend;
-    use crate::tests::runtime;
+    use crate::{
+        demo::SortKey,
+        library::Folder,
+        search::Query,
+        tests::{TEST_DEMO, make_old, runtime},
+    };
+
+    #[test]
+    fn test_the_library_through_the_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("demos");
+        fs::create_dir(&folder).unwrap();
+        let mut header = vec![0; 4096];
+        fs::File::open(TEST_DEMO)
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        for name in ["a.dem", "b.dem"] {
+            fs::write(folder.join(name), &header).unwrap();
+            make_old(&folder.join(name));
+        }
+        let backend = Backend::start_with_library(
+            &dir.path().join("cache"),
+            &dir.path().join("library.db"),
+            |_progress| {},
+        )
+        .unwrap();
+        backend.set_folders(vec![Folder {
+            path: folder.to_str().unwrap().to_owned(),
+            label: "Demos".into(),
+        }]);
+
+        let runtime = runtime();
+        // Asked for together, and made as one or two
+        let backend = std::sync::Arc::new(backend);
+        let scans: Vec<_> = (0..2)
+            .map(|_| {
+                let backend = std::sync::Arc::clone(&backend);
+                runtime.spawn(async move { backend.scan().await })
+            })
+            .collect();
+        for scan in scans {
+            runtime.block_on(scan).unwrap().unwrap();
+        }
+        let result = runtime
+            .block_on(backend.search(Query::parse("name:b"), SortKey::Name, false))
+            .unwrap();
+        let names: Vec<_> = result
+            .hits
+            .iter()
+            .map(|hit| hit.demo.name.as_str())
+            .collect();
+        assert_eq!(names, ["b"]);
+
+        // Without a library
+        let plain = Backend::start(&dir.path().join("cache2"), |_progress| {}).unwrap();
+        assert!(runtime.block_on(plain.scan()).is_err());
+    }
 
     #[test]
     fn test_with_demo_cache() {

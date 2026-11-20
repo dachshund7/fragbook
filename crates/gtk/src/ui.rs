@@ -21,20 +21,19 @@ use fragbook_app::{
 use gtk::{gio, glib};
 
 use crate::{
-    demo_list::DemoListView,
     details::DetailsView,
     dialogs,
-    folders::Folders,
     images::Images,
+    library::LibraryView,
     rcon_pages::{RconConsoleView, RconSetupView},
     settings::SettingsView,
+    watch::FolderWatch,
     window::Window,
     window_state,
 };
 
 enum PageView {
-    Folders(Folders),
-    DemoList(Box<DemoListView>),
+    Library(Box<LibraryView>),
     Details(Box<DetailsView>),
     RconSetup(RconSetupView),
     RconConsole(RconConsoleView),
@@ -43,8 +42,7 @@ enum PageView {
 impl PageView {
     fn page(&self) -> &adw::NavigationPage {
         match self {
-            Self::Folders(folders) => folders.page(),
-            Self::DemoList(list) => list.page(),
+            Self::Library(library) => library.page(),
             Self::Details(details) => details.page(),
             Self::RconSetup(setup) => setup.page(),
             Self::RconConsole(console) => console.page(),
@@ -60,6 +58,10 @@ pub struct Ui {
     pages: Vec<(PageId, PageView)>,
     add_folder: Option<dialogs::AddFolderView>,
     settings: Option<SettingsView>,
+    search_syntax: Option<adw::Dialog>,
+    watch: FolderWatch,
+    /// The folders the watch watches
+    watched: Option<Vec<fragbook_app::settings::DemoDir>>,
     first_launch_asked: bool,
     /// The style last applied, since applying one restyles every widget
     color_scheme: Option<ColorScheme>,
@@ -83,6 +85,16 @@ impl Ui {
             }
         });
         add_window_actions(&window, &sender);
+        // The folders may have changed while the app was in the background, where a share or a
+        // future WinUI app has no watch
+        window.connect_is_active_notify({
+            let sender = sender.clone();
+            move |window| {
+                if window.is_active() {
+                    let _closed = sender.try_send(Msg::Refresh);
+                }
+            }
+        });
 
         window.navigation().connect_popped({
             let sender = sender.clone();
@@ -95,12 +107,15 @@ impl Ui {
 
         Self {
             services,
+            watch: FolderWatch::new(sender.clone()),
             sender,
             window,
             images: Rc::new(Images::default()),
             pages: Vec::new(),
             add_folder: None,
             settings: None,
+            search_syntax: None,
+            watched: None,
             first_launch_asked: false,
             color_scheme: None,
             timer: None,
@@ -135,15 +150,16 @@ impl Ui {
             self.color_scheme = Some(scheme);
         }
 
+        if self.watched.as_ref() != Some(&context.settings.demo_dirs) {
+            self.watch.set_folders(&context.settings.demo_dirs);
+            self.watched = Some(context.settings.demo_dirs.clone());
+        }
+
         self.render_stack(app);
         for (id, view) in &mut self.pages {
             match (view, app.page(*id)) {
-                (PageView::Folders(folders), Some(Page::Folders)) => {
-                    folders.render(&context.settings.demo_dirs);
-                    folders.header_end().render(&context.rcon);
-                }
-                (PageView::DemoList(view), Some(Page::DemoList(list))) => {
-                    view.render(list, context);
+                (PageView::Library(view), Some(Page::Library(library))) => {
+                    view.render(library, context);
                     view.header_end().render(&context.rcon);
                 }
                 (PageView::Details(view), Some(Page::Details(details))) => {
@@ -194,6 +210,23 @@ impl Ui {
             (None, false) => {}
         }
 
+        match (&self.search_syntax, app.is_search_syntax_open()) {
+            (None, true) => {
+                let sender = self.sender.clone();
+                self.search_syntax = Some(dialogs::search_syntax(
+                    self.window.upcast_ref(),
+                    move || {
+                        let _closed = sender.try_send(Msg::ShowSearchSyntax(false));
+                    },
+                ));
+            }
+            (Some(dialog), false) => {
+                dialog.force_close();
+                self.search_syntax = None;
+            }
+            _ => {}
+        }
+
         if let Some(imported) = app.first_launch_import()
             && !self.first_launch_asked
         {
@@ -219,9 +252,9 @@ impl Ui {
         if kept < self.pages.len() {
             for (_id, view) in self.pages.get_mut(kept..).unwrap_or_default() {
                 match view {
-                    PageView::DemoList(list) => list.close_dialogs(),
+                    PageView::Library(library) => library.close_dialogs(),
                     PageView::Details(details) => details.close_dialogs(),
-                    PageView::Folders(_) | PageView::RconSetup(_) | PageView::RconConsole(_) => {}
+                    PageView::RconSetup(_) | PageView::RconConsole(_) => {}
                 }
             }
             self.pages.truncate(kept);
@@ -233,10 +266,8 @@ impl Ui {
         let first_render = self.pages.is_empty();
         for (id, page) in model.get(kept..).unwrap_or_default() {
             let view = match page {
-                Page::Folders => PageView::Folders(Folders::new(self.sender.clone())),
-                Page::DemoList(list) => PageView::DemoList(Box::new(DemoListView::new(
+                Page::Library(_) => PageView::Library(Box::new(LibraryView::new(
                     *id,
-                    list,
                     self.sender.clone(),
                     &self.images,
                 ))),
@@ -322,7 +353,7 @@ impl Ui {
             UiEffect::PickFolder => self.pick_folder(),
             UiEffect::SetSearchText { text, caret } => {
                 if let Target::Page(id) = target
-                    && let Some((_id, PageView::DemoList(view))) =
+                    && let Some((_id, PageView::Library(view))) =
                         self.pages.iter().find(|(page_id, _view)| *page_id == id)
                 {
                     view.set_search_text(&text, caret);
@@ -398,7 +429,7 @@ impl Ui {
 /// Makes the message an action sends
 type MakeMsg = fn() -> Msg;
 
-/// The `win.*` actions of the main menu and the folder page
+/// The `win.*` actions of the main menu, the library page and the settings
 fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
     let add_folder = gio::SimpleAction::new("add-folder", None);
     add_folder.connect_activate({
@@ -420,9 +451,11 @@ fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
     });
     window.add_action(&about);
 
-    let messages: [(&str, MakeMsg); 2] = [
+    let messages: [(&str, MakeMsg); 4] = [
         ("settings", || Msg::ShowSettings(true)),
         ("rcon-setup", || Msg::Open(Route::RconSetup)),
+        ("search-syntax", || Msg::ShowSearchSyntax(true)),
+        ("refresh", || Msg::Refresh),
     ];
     for (name, msg) in messages {
         let action = gio::SimpleAction::new(name, None);

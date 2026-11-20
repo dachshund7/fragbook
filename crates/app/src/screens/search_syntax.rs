@@ -1,0 +1,183 @@
+//! The help on the search syntax: sections of examples, each with what it finds
+//!
+//! The rows of the fields come from [`Field::description`], so that a field added to the search
+//! shows here too.
+
+use fragbook_core::search::{Class, DemoType, Field, Has};
+
+/// A section of the help
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub title: &'static str,
+    pub description: &'static str,
+    pub rows: Vec<Row>,
+}
+
+/// An example, and what it finds
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub syntax: String,
+    pub description: String,
+}
+
+fn row(syntax: impl Into<String>, description: impl Into<String>) -> Row {
+    Row {
+        syntax: syntax.into(),
+        description: description.into(),
+    }
+}
+
+/// The sections of the help, in order
+#[must_use]
+pub fn sections() -> Vec<Section> {
+    vec![words(), fields(), players(), values()]
+}
+
+fn words() -> Section {
+    Section {
+        title: "Words",
+        description: "A search finds the demos with every word in their name, map, server, \
+                recording player, tags or bookmarks, ignoring case and accents",
+        rows: vec![
+            row("upward uncletopia", "Both words"),
+            row(
+                "\"good game\"",
+                "A phrase, as it's written; a quote in one takes a backslash, \"5\\\"9 x\"",
+            ),
+            row("upward OR borneo", "Either word"),
+            row(
+                "-upward",
+                "Leaves out the demos with a word; NOT upward does the same",
+            ),
+            row(
+                "(upward OR borneo) uncletopia",
+                "Parentheses group words; without them, words side by side go together \
+                    before OR",
+            ),
+            row(
+                "76561197970669109",
+                "A SteamID alone, in any form, finds the demos with that player",
+            ),
+        ],
+    }
+}
+
+fn fields() -> Section {
+    Section {
+        title: "Fields",
+        description: "A field looks into one part of a demo, e.g. map:upward. map:=pl_upward \
+                is the whole value; map:(upward OR borneo) looks for either; -map:upward or \
+                map:!=pl_upward leaves out",
+        rows: Field::ALL
+            .into_iter()
+            .map(|field| row(format!("{}:", field.name()), field.description()))
+            .chain([
+                row(
+                    DemoType::ALL
+                        .iter()
+                        .map(|demo_type| format!("type:{}", demo_type.name()))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    "Demos a player recorded, or SourceTV",
+                ),
+                row(
+                    Has::ALL
+                        .iter()
+                        .map(|has| format!("has:{}", has.name()))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    "Demos with any; -has:tags, without",
+                ),
+            ])
+            .collect(),
+    }
+}
+
+fn players() -> Section {
+    Section {
+        title: "Players",
+        description: "Only a demo's analysis knows its players and the classes they played, \
+                so the search can't tell for a demo that isn't analysed yet. A class describes \
+                the player named beside it",
+        rows: vec![
+            row(
+                "player:76561197970669109 class:scout",
+                "That player played Scout",
+            ),
+            row(
+                "player:[U:1:10403381], player:STEAM_0:1:5201690",
+                "The same player, as a profile or the game writes the ID; a profile's address \
+                    works too",
+            ),
+            row("player:a player:b", "Both players are in the demo"),
+            row(
+                "(player:a class:medic) (player:b class:scout)",
+                "Each with a class of their own",
+            ),
+            row(
+                "client:me player:x class:medic",
+                "x played Medic in a demo I recorded",
+            ),
+            row("client:me class:spy", "I played Spy"),
+            row(
+                "class:spy, -class:medic",
+                "Anyone played Spy; nobody played Medic",
+            ),
+            row("player:(mad max)", "One player with both words in a name"),
+            row(
+                Class::ALL
+                    .iter()
+                    .map(|class| class.name())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "The classes; demo, heavyweapons, engi and engie work too",
+            ),
+        ],
+    }
+}
+
+fn values() -> Section {
+    Section {
+        title: "Dates, lengths and sizes",
+        description: "Each compares with <, <=, > and >=, and takes a range, a..b",
+        rows: vec![
+            row(
+                "recorded:2026",
+                "A year, a month (2026-10) or a day (2026-10-31)",
+            ),
+            row(
+                "recorded:-30d",
+                "In the last 30 days; -2w is two weeks, -6m six months, -1y a year",
+            ),
+            row("recorded:<2026-06", "Before a date; > is after it"),
+            row(
+                "length:>20min",
+                "Longer than 20 minutes; 1h30min, 90s and 10:00 work too",
+            ),
+            row(
+                "size:56.2MB",
+                "What the details show as 56.2 MB; size:>100MB is larger",
+            ),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fragbook_core::search::Query;
+
+    use super::sections;
+
+    /// Every example that's one search parses without an error
+    #[test]
+    fn test_the_examples_are_searches() {
+        for section in sections() {
+            for row in section.rows {
+                for example in row.syntax.split(", ") {
+                    let query = Query::parse(example);
+                    assert!(!query.has_errors(), "{example}: {:?}", query.problems());
+                }
+            }
+        }
+    }
+}

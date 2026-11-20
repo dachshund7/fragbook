@@ -1,5 +1,5 @@
-//! The demo list's search field: its filters coloured inside the entry, and a popover of
-//! completions that leaves the focus in the entry
+//! The library's search field: its terms and operators coloured inside the entry, its errors
+//! underlined, and a popover of completions that leaves the focus in the entry
 //!
 //! The entry owns its text and caret. It reports both on every change, and is only set when a
 //! completion is applied.
@@ -15,12 +15,10 @@ use std::{
 
 use fragbook_app::{
     autocomplete::Suggestion,
-    query::{Token, TokenKind},
+    query::{Highlight, HighlightKind, Problem},
     text,
 };
 use gtk::{gdk, glib, pango, prelude::*};
-
-const SYNTAX_URL: &str = "https://github.com/DemomanApp/DemoMan/wiki/Filtering";
 
 /// What the field tells its page
 pub enum Event {
@@ -43,7 +41,8 @@ pub struct Search {
     focus: gtk::EventControllerFocus,
     /// Hidden with Escape until the next edit
     dismissed: Rc<Cell<bool>>,
-    shown_tokens: Vec<Token>,
+    /// What the text shows as syntax, and the spans of its errors
+    shown: (Vec<Highlight>, Vec<Problem>),
     shown_suggestions: Rc<RefCell<Vec<Suggestion>>>,
     /// The revision of the suggestions shown
     revision: Rc<Cell<u64>>,
@@ -129,17 +128,23 @@ impl Search {
             suggestion_list,
             nothing_found,
             dismissed,
-            shown_tokens: Vec::new(),
+            shown: (Vec::new(), Vec::new()),
             shown_suggestions,
             revision,
         }
     }
 
-    pub fn render(&mut self, tokens: &[Token], suggestions: &[Suggestion], revision: u64) {
+    pub fn render(
+        &mut self,
+        highlights: &[Highlight],
+        problems: &[Problem],
+        suggestions: &[Suggestion],
+        revision: u64,
+    ) {
         self.revision.set(revision);
-        if self.shown_tokens != tokens {
-            self.entry.set_attributes(&attributes(tokens));
-            self.shown_tokens = tokens.to_vec();
+        if self.shown.0 != highlights || self.shown.1 != problems {
+            self.entry.set_attributes(&attributes(highlights, problems));
+            self.shown = (highlights.to_vec(), problems.to_vec());
         }
 
         if *self.shown_suggestions.borrow() != suggestions {
@@ -222,8 +227,8 @@ fn keys(
     keys
 }
 
-/// The popover's content: the list of completions, "Nothing found" for none, and a link to the
-/// syntax
+/// The popover's content: the list of completions, "Nothing found" for none, and a button for
+/// the help on the syntax
 fn popover_content() -> (gtk::Box, gtk::ListBox, gtk::Label) {
     let suggestion_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
@@ -242,16 +247,16 @@ fn popover_content() -> (gtk::Box, gtk::ListBox, gtk::Label) {
         .build();
     footer.append(
         &gtk::Label::builder()
-            .label("Supports special search syntax")
+            .label("Fields, OR, - and parentheses work too")
             .css_classes(["dim-label", "caption"])
             .build(),
     );
     footer.append(
-        &gtk::LinkButton::builder()
-            .uri(SYNTAX_URL)
-            .label("Learn more")
+        &gtk::Button::builder()
+            .label("Search Syntax")
+            .action_name("win.search-syntax")
             .can_focus(false)
-            .css_classes(["caption"])
+            .css_classes(["flat", "caption"])
             .build(),
     );
     let content = gtk::Box::builder()
@@ -273,41 +278,45 @@ fn popover_content() -> (gtk::Box, gtk::ListBox, gtk::Label) {
     (content, suggestion_list, nothing_found)
 }
 
-/// Filters on a tint of the accent colour, and unknown keys underlined as errors. Neither
-/// changes the width of a glyph, so the caret stays where it's drawn.
-fn attributes(tokens: &[Token]) -> pango::AttrList {
+/// Terms on a tint of the accent colour, operators in another colour, and errors underlined.
+/// None changes the width of a glyph, so the caret stays where it's drawn.
+fn attributes(highlights: &[Highlight], problems: &[Problem]) -> pango::AttrList {
     let attributes = pango::AttrList::new();
-    let range = |mut attribute: pango::Attribute, token: &Token| {
-        attribute.set_start_index(u32::try_from(token.range.start).unwrap_or(u32::MAX));
-        attribute.set_end_index(u32::try_from(token.range.end).unwrap_or(u32::MAX));
-        attribute
+    let insert = |mut attribute: pango::Attribute, range: &std::ops::Range<usize>| {
+        attribute.set_start_index(u32::try_from(range.start).unwrap_or(u32::MAX));
+        attribute.set_end_index(u32::try_from(range.end).unwrap_or(u32::MAX));
+        attributes.insert(attribute);
     };
 
-    for token in tokens {
-        match token.kind {
-            TokenKind::Filter { .. } => {
+    for highlight in highlights {
+        match highlight.kind {
+            HighlightKind::Term => {
                 // libadwaita's blue accent, translucent on light and dark alike
-                attributes.insert(range(
+                insert(
                     pango::AttrColor::new_background(0x3535, 0x8484, 0xe4e4).upcast(),
-                    token,
-                ));
-                attributes.insert(range(
+                    &highlight.range,
+                );
+                insert(
                     pango::AttrInt::new_background_alpha(0x5000).upcast(),
-                    token,
-                ));
+                    &highlight.range,
+                );
             }
-            TokenKind::InvalidFilter { .. } => {
-                attributes.insert(range(
-                    pango::AttrInt::new_underline(pango::Underline::Error).upcast(),
-                    token,
-                ));
-                attributes.insert(range(
-                    pango::AttrColor::new_underline_color(0xe0e0, 0x1b1b, 0x2424).upcast(),
-                    token,
-                ));
-            }
-            TokenKind::Text(_) => {}
+            // A purple that reads on light and dark
+            HighlightKind::Operator => insert(
+                pango::AttrColor::new_foreground(0xc0c0, 0x6161, 0xcbcb).upcast(),
+                &highlight.range,
+            ),
         }
+    }
+    for problem in problems.iter().filter(|problem| problem.is_error()) {
+        insert(
+            pango::AttrInt::new_underline(pango::Underline::Error).upcast(),
+            &problem.span,
+        );
+        insert(
+            pango::AttrColor::new_underline_color(0xe0e0, 0x1b1b, 0x2424).upcast(),
+            &problem.span,
+        );
     }
 
     attributes

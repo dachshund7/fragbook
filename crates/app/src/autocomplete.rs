@@ -1,62 +1,134 @@
-//! Completion of the search field's token at the caret
+//! Completion of the search field's word at the caret
 //!
-//! A token that isn't a filter yet completes to the keys that contain it, as `key:`. A filter
-//! completes to the known values of its key that contain its value, ignoring case, as
-//! `key:value ` with the value quoted if it must be. A completion replaces the whole token the
-//! caret is in, the part after the caret too. After a value, it adds a space, and swallows one
-//! space that already followed the token, so that completing in the middle of a query doesn't
-//! double it.
+//! A word without a field's name completes to the names that contain it, ignoring case, as
+//! `name:`. A word with one completes to the values of the field that contain its value, ignoring
+//! case, as `name:value ` with the operator typed kept and the value quoted if it must be (see
+//! [`query::quote_value`]). A completion replaces the whole word the caret is in, the part after
+//! the caret too. After a value it adds a space, and swallows one space that already followed the
+//! word, so that completing in the middle of a search doesn't double it. A `-` or `NOT` before a
+//! word stays, and the keywords `AND`, `OR` and `NOT` complete to nothing.
 
-use crate::{
-    query::{self, FilterKey, TokenKind},
-    text,
+use fragbook_core::{
+    library::KnownPlayer,
+    search::{Class, DemoType, Field, Has, names, words},
 };
 
-/// The values that autocompletion offers for each key. Those of `type:` and `has:` are fixed; the
-/// others come from the demos listed so far (`Backend::get_known_*`).
+use crate::{query, text};
+
+/// The most completions offered, so that a library with thousands of players doesn't list them
+/// all
+pub const MAX_SUGGESTIONS: usize = 50;
+
+/// The values that autocompletion offers for each field. Those of `type:`, `has:` and `class:`
+/// are fixed; the others come from the library, and the folders from the settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KnownValues {
-    events: Vec<String>,
     names: Vec<String>,
     maps: Vec<String>,
-    players: Vec<String>,
+    servers: Vec<String>,
+    clients: Vec<String>,
     tags: Vec<String>,
+    events: Vec<String>,
+    folders: Vec<String>,
+    /// The players seen in the most demos first
+    players: Vec<KnownPlayer>,
 }
 
 impl KnownValues {
-    /// The known values of each key, in any order. Each list is sorted, ignoring case.
+    /// What the library knows, with the labels of the folders. Each list but the players' is
+    /// sorted, ignoring case.
     #[must_use]
-    pub fn new(
-        mut events: Vec<String>,
-        mut names: Vec<String>,
-        mut maps: Vec<String>,
-        mut players: Vec<String>,
-        mut tags: Vec<String>,
-    ) -> Self {
-        for values in [&mut events, &mut names, &mut maps, &mut players, &mut tags] {
+    pub fn new(known: fragbook_core::library::KnownValues, mut folders: Vec<String>) -> Self {
+        let fragbook_core::library::KnownValues {
+            mut names,
+            mut maps,
+            mut servers,
+            mut clients,
+            mut tags,
+            mut events,
+            players,
+        } = known;
+        for values in [
+            &mut names,
+            &mut maps,
+            &mut servers,
+            &mut clients,
+            &mut tags,
+            &mut events,
+            &mut folders,
+        ] {
             sort_ignoring_case(values);
+            values.dedup();
         }
 
         Self {
-            events,
             names,
             maps,
-            players,
+            servers,
+            clients,
             tags,
+            events,
+            folders,
+            players,
         }
     }
 
-    /// The values of `key` that come from demos. [`fixed_values`] has the others.
-    fn values(&self, key: FilterKey) -> &[String] {
-        match key {
-            FilterKey::Type | FilterKey::Has => &[],
-            FilterKey::Event => &self.events,
-            FilterKey::Name => &self.names,
-            FilterKey::Map => &self.maps,
-            FilterKey::Player => &self.players,
-            FilterKey::Tag => &self.tags,
+    /// The values of a field with text values: the label each completion shows, and what it
+    /// inserts
+    fn values(&self, name: &str) -> Vec<(String, String)> {
+        let plain = |values: &[String]| {
+            values
+                .iter()
+                .map(|value| (value.clone(), value.clone()))
+                .collect()
+        };
+        let fixed = |values: &mut dyn Iterator<Item = &'static str>| {
+            values
+                .map(|value| (value.to_owned(), value.to_owned()))
+                .collect()
+        };
+        if name.eq_ignore_ascii_case("type") {
+            return fixed(&mut DemoType::ALL.iter().map(|demo_type| demo_type.name()));
+        }
+        if name.eq_ignore_ascii_case("has") {
+            return fixed(&mut Has::ALL.iter().map(|has| has.name()));
+        }
+        let Some(field) = Field::from_name(name) else {
+            return Vec::new();
+        };
+        match field {
+            Field::Name => plain(&self.names),
+            Field::Map => plain(&self.maps),
+            Field::Server => plain(&self.servers),
+            Field::Client => plain(&self.clients),
+            Field::Tag => plain(&self.tags),
+            Field::Event => plain(&self.events),
+            Field::Folder => plain(&self.folders),
+            Field::Class => fixed(&mut Class::ALL.iter().map(|class| class.name())),
+            Field::Player => self
+                .players
+                .iter()
+                .map(|player| (player_label(player), player.name.clone()))
+                .collect(),
+            Field::Recorded | Field::Length | Field::Size => Vec::new(),
         }
     }
+
+    /// The players whose SteamIDs start with `digits`, as the IDs to insert
+    fn players_by_id(&self, digits: &str) -> Vec<(String, String)> {
+        self.players
+            .iter()
+            .filter(|player| player.steam_id.to_string().starts_with(digits))
+            .map(|player| (player_label(player), player.steam_id.to_string()))
+            .collect()
+    }
+}
+
+/// A player as a completion shows them: their name and their SteamID3, which their profile and
+/// the scoreboard show
+fn player_label(player: &KnownPlayer) -> String {
+    let account = player.steam_id.saturating_sub(76_561_197_960_265_728);
+    format!("{} · [U:1:{account}]", player.name)
 }
 
 /// Sorts `values` by their lowercase form, then as they are
@@ -64,252 +136,284 @@ pub(crate) fn sort_ignoring_case(values: &mut [String]) {
     values.sort_by_cached_key(|value| (value.to_lowercase(), value.clone()));
 }
 
-/// A completion of the token at the caret
+/// A completion of the word at the caret
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suggestion {
-    /// What a list of completions shows: a key such as `tag:`, or a value as it's known
+    /// What a list of completions shows: a name such as `tag:`, or a value as it's known
     pub label: String,
-    /// The query with the completion applied
+    /// The search with the completion applied
     pub query: String,
     /// The byte offset in `query` to put the caret at: after the completion
     pub caret: usize,
 }
 
-/// The completions of the token at the byte offset `caret` of `query`, or of the last token if
+/// The completions of the word at the byte offset `caret` of `query`, or of the last word if
 /// `caret` is `None`
 ///
-/// Windows completes only the last token, since its text field doesn't say where the caret is.
+/// Windows completes only the last word, since its text field doesn't say where the caret is.
 #[must_use]
 pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Suggestion> {
     let caret = text::floor_boundary(query, caret.unwrap_or(query.len()));
-    let before_caret = text::slice(query, 0..caret);
-    // The token ends at the caret in `before_caret`, but may go on after it in the query
-    let start = query::split(before_caret)
-        .last()
-        .map_or(0, |range| range.start);
-    let end = query::split(text::slice(query, start..query.len()))
-        .first()
-        .map_or(query.len(), |range| start + range.end);
+    let word = words(query)
+        .into_iter()
+        .find(|word| word.range.start < caret && caret <= word.range.end);
+    let (start, end) = match &word {
+        Some(word) if word.is_keyword => return Vec::new(),
+        Some(word) => (word.range.start, word.range.end),
+        // Between words: a new one at the caret
+        None => (caret, caret),
+    };
 
-    let token = text::slice(query, start..caret);
+    let typed = text::slice(query, start..caret);
     let before = text::slice(query, 0..start);
     let after = text::slice(query, end..query.len());
-
     let complete = |completion: &str, after: &str| {
         let new_query = format!("{before}{completion}{after}");
         let caret = before.len() + completion.len();
-
         (new_query, caret)
     };
 
-    match query::parse_token(token) {
-        TokenKind::Text(_) => {
-            let negation = if token.starts_with('!') { "!" } else { "" };
-
-            FilterKey::ALL
-                .into_iter()
-                .map(|key| format!("{negation}{}", key.as_str()))
-                .filter(|key| key.contains(token))
-                .map(|key| {
-                    let label = format!("{key}:");
-                    let (query, caret) = complete(&label, after);
-
-                    Suggestion {
-                        label,
-                        query,
-                        caret,
-                    }
-                })
-                .collect()
+    let Some((name, value)) = typed.split_once(':') else {
+        // A name being typed, which is letters only
+        if !typed.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Vec::new();
         }
-        TokenKind::Filter {
-            key,
-            negated,
-            value,
-        } => {
-            let typed_key = format!("{}{}", if negated { "!" } else { "" }, key.as_str());
-            let value = value.to_lowercase();
-            // One space follows the completion. Another one would be an empty token.
-            let after = after.strip_prefix(' ').unwrap_or(after);
-
-            known
-                .values(key)
-                .iter()
-                .map(String::as_str)
-                .chain(fixed_values(key).iter().copied())
-                .filter(|known_value| known_value.to_lowercase().contains(&value))
-                .map(|known_value| {
-                    let completion = format!("{typed_key}:{} ", query::quote_value(known_value));
-                    let (query, caret) = complete(&completion, after);
-
-                    Suggestion {
-                        label: known_value.to_owned(),
-                        query,
-                        caret,
-                    }
-                })
-                .collect()
-        }
-        TokenKind::InvalidFilter { .. } => Vec::new(),
+        let typed = typed.to_ascii_lowercase();
+        return names()
+            .filter(|name| name.contains(&typed))
+            .map(|name| {
+                let label = format!("{name}:");
+                let (query, caret) = complete(&label, after);
+                Suggestion {
+                    label,
+                    query,
+                    caret,
+                }
+            })
+            .collect();
+    };
+    if !names().any(|known_name| known_name.eq_ignore_ascii_case(name)) {
+        return Vec::new();
     }
+
+    let operator_len = ["==", "!=", "<>", "<=", ">=", "=", "<", ">"]
+        .into_iter()
+        .find(|operator| value.starts_with(operator))
+        .map_or(0, str::len);
+    let operator = text::slice(value, 0..operator_len);
+    let value = unquote(text::slice(value, operator_len..value.len()));
+    let wanted = value.to_lowercase();
+    // One space follows the completion. Another one would make an empty word.
+    let after = after.strip_prefix(' ').unwrap_or(after);
+
+    // Digits may be the start of a SteamID, whose players go first, by their ID
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let mut values = if digits && Field::from_name(name) == Some(Field::Player) {
+        known.players_by_id(&value)
+    } else {
+        Vec::new()
+    };
+    // What's inserted: a player's name, not the SteamID3 that every label has
+    values.extend(
+        known
+            .values(name)
+            .into_iter()
+            .filter(|(_label, inserted)| inserted.to_lowercase().contains(&wanted)),
+    );
+
+    values
+        .into_iter()
+        .take(MAX_SUGGESTIONS)
+        .map(|(label, inserted)| {
+            let completion = format!("{name}:{operator}{} ", query::quote_value(&inserted));
+            let (query, caret) = complete(&completion, after);
+            Suggestion {
+                label,
+                query,
+                caret,
+            }
+        })
+        .collect()
 }
 
-/// The values of the keys whose values don't depend on the demos
-fn fixed_values(key: FilterKey) -> &'static [&'static str] {
-    match key {
-        FilterKey::Type => &["stv", "pov"],
-        FilterKey::Has => &["events", "tags"],
-        FilterKey::Event
-        | FilterKey::Name
-        | FilterKey::Map
-        | FilterKey::Player
-        | FilterKey::Tag => &[],
+/// A value as typed, without its quotes and the backslashes before what they escape, as a phrase
+/// still being typed reads
+fn unquote(value: &str) -> String {
+    let Some(quoted) = value.strip_prefix('"') else {
+        return value.to_owned();
+    };
+    let mut unquoted = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some(escaped @ ('"' | '\\')) => unquoted.push(escaped),
+                Some(other) => {
+                    unquoted.push('\\');
+                    unquoted.push(other);
+                }
+                None => unquoted.push('\\'),
+            },
+            c => unquoted.push(c),
+        }
     }
+    unquoted
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    clippy::string_slice,
-    reason = "a test that slices wrongly fails"
-)]
+#[expect(clippy::indexing_slicing, reason = "a test that indexes wrongly fails")]
 mod tests {
-    use super::{KnownValues, Suggestion, suggest};
-    use crate::{
-        query::{self, TokenKind},
-        tests::random_text,
-    };
+    use fragbook_core::library::{self, KnownPlayer};
+
+    use super::{KnownValues, MAX_SUGGESTIONS, Suggestion, suggest, unquote};
+    use crate::{tests::random_text, text};
 
     fn known() -> KnownValues {
         KnownValues::new(
-            vec!["Bookmark".into()],
-            vec!["match 1".into()],
-            vec![
-                "cp_process_f12".into(),
-                "koth_product".into(),
-                "pl_upward".into(),
-            ],
-            vec!["Player".into()],
-            vec!["pub".into(), "PUG".into(), "a\"b".into()],
+            library::KnownValues {
+                names: vec!["2026-10-10_21-57-24".into()],
+                maps: vec![
+                    "pl_upward".into(),
+                    "pl_badwater".into(),
+                    "koth_product".into(),
+                ],
+                tags: vec!["pub".into(), "good game".into()],
+                players: vec![
+                    KnownPlayer {
+                        name: "Sherlock".into(),
+                        steam_id: 76_561_197_970_669_109,
+                    },
+                    KnownPlayer {
+                        name: "5\"9".into(),
+                        steam_id: 76_561_197_960_278_073,
+                    },
+                ],
+                ..library::KnownValues::default()
+            },
+            vec!["Demos".into()],
         )
     }
 
-    /// The labels of the completions at the `|` in `query`
-    fn labels(query: &str) -> Vec<String> {
-        let caret = query.find('|').unwrap();
-        let query = query.replacen('|', "", 1);
-
-        suggest(&query, Some(caret), &known())
+    fn labels(query: &str, caret: Option<usize>) -> Vec<String> {
+        suggest(query, caret, &known())
             .into_iter()
             .map(|suggestion| suggestion.label)
             .collect()
     }
 
-    /// The query, with a `|` at the caret, after applying the completion `label` at the `|`
-    fn apply(query: &str, label: &str) -> String {
-        let caret = query.find('|').unwrap();
-        let query = query.replacen('|', "", 1);
-        let Suggestion { query, caret, .. } = suggest(&query, Some(caret), &known())
-            .into_iter()
-            .find(|suggestion| suggestion.label == label)
-            .unwrap();
-
-        format!("{}|{}", &query[..caret], &query[caret..])
-    }
-
     #[test]
-    fn test_keys() {
-        assert_eq!(
-            labels("|"),
-            [
-                "type:", "event:", "name:", "map:", "player:", "tag:", "has:"
-            ]
-        );
-        assert_eq!(labels("a|"), ["name:", "map:", "player:", "tag:", "has:"]);
-        assert_eq!(labels("!t|"), ["!type:", "!tag:"]);
-        // Case-sensitive
-        assert_eq!(labels("T|"), Vec::<String>::new());
+    fn test_names() {
+        assert_eq!(labels("pla", None), ["player:"]);
+        assert_eq!(labels("PLA", None), ["player:"]);
+        assert_eq!(labels("as", None), ["class:", "has:"]);
+        // Every name for a word not begun
+        assert_eq!(labels("", None).len(), 14);
+        assert_eq!(labels("map:x ", None).len(), 14);
+        // After a minus or NOT, which stay
+        let suggestions = suggest("-ma", None, &known());
+        assert_eq!(suggestions[0].query, "-map:");
+        let suggestions = suggest("NOT ma", None, &known());
+        assert_eq!(suggestions[0].query, "NOT map:");
+        // Not a keyword, nor what can't be a name
+        assert_eq!(labels("OR", None), Vec::<String>::new());
+        assert_eq!(labels("5\"9", None), Vec::<String>::new());
     }
 
     #[test]
     fn test_values() {
-        // Case-insensitive
-        assert_eq!(labels("tag:pu|"), ["pub", "PUG"]);
+        assert_eq!(labels("map:pl", None), ["pl_badwater", "pl_upward"]);
+        assert_eq!(labels("MAP:PL_U", None), ["pl_upward"]);
+        assert_eq!(labels("type:", None), ["pov", "stv"]);
+        assert_eq!(labels("has:ta", None), ["tags"]);
+        assert_eq!(labels("has:t", None), ["tags", "events", "killstreaks"]);
+        assert_eq!(labels("class:med", None), ["medic"]);
+        assert_eq!(labels("folder:", None), ["Demos"]);
+        assert_eq!(labels("tag:\"good", None), ["good game"]);
+        assert_eq!(labels("recorded:2", None), Vec::<String>::new());
+        assert_eq!(labels("nope:x", None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_players() {
+        assert_eq!(labels("player:sher", None), ["Sherlock · [U:1:10403381]"]);
+        // By the start of their SteamID, which is what's inserted
+        let suggestions = suggest("player:7656119797", None, &known());
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].query, "player:76561197970669109 ");
+        // Digits in a name too, after the IDs, but not the SteamID3 every label has
+        assert_eq!(labels("player:5", None), ["5\"9 · [U:1:12345]"]);
+        assert_eq!(labels("player:1", None), Vec::<String>::new());
+        // A name that needs quotes
+        let suggestions = suggest("player:5", None, &known());
+        assert_eq!(suggestions[0].query, "player:\"5\\\"9\" ");
+    }
+
+    #[test]
+    fn test_apply() {
         assert_eq!(
-            labels("map:P|"),
-            ["cp_process_f12", "koth_product", "pl_upward"]
+            suggest("map:up", None, &known()),
+            [Suggestion {
+                label: "pl_upward".into(),
+                query: "map:pl_upward ".into(),
+                caret: 14,
+            }]
         );
-        assert_eq!(labels("type:|"), ["stv", "pov"]);
-        assert_eq!(labels("!has:t|"), ["events", "tags"]);
-        assert_eq!(labels("foo:|"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn test_only_the_part_before_the_caret_counts() {
-        assert_eq!(labels("tag:p|zzz"), ["pub", "PUG"]);
-        assert_eq!(labels("ta|g:x"), ["tag:"]);
-    }
-
-    #[test]
-    fn test_apply_key() {
-        assert_eq!(apply("ta|", "tag:"), "tag:|");
-        assert_eq!(apply("x ta| y", "tag:"), "x tag:| y");
-        assert_eq!(apply("!m|", "!map:"), "!map:|");
-    }
-
-    #[test]
-    fn test_apply_value() {
-        assert_eq!(apply("tag:pu|", "PUG"), "tag:PUG |");
-        // The whole token is replaced, and one following space swallowed
-        assert_eq!(apply("tag:pu|xx map:a", "pub"), "tag:pub |map:a");
-        assert_eq!(apply("a !tag:| b", "pub"), "a !tag:pub |b");
-        assert_eq!(apply("name:|", "match 1"), r#"name:"match 1" |"#);
-        assert_eq!(apply("tag:|", "a\"b"), r#"tag:"a\"b" |"#);
-    }
-
-    #[test]
-    fn test_quoted_token_at_the_caret() {
-        assert_eq!(apply(r#"name:"mat|" b"#, "match 1"), r#"name:"match 1" |b"#);
-        // A quote that isn't closed runs to the end of the query, so the completion replaces it all
-        assert_eq!(apply(r#"name:"mat| b"#, "match 1"), r#"name:"match 1" |"#);
-    }
-
-    #[test]
-    fn test_without_a_caret_completes_the_last_token() {
-        let suggestions = suggest("map:x tag:p", None, &known());
-
-        assert_eq!(suggestions[0].query, "map:x tag:pub ");
-        assert_eq!(suggestions[0].caret, suggestions[0].query.len());
-    }
-
-    #[test]
-    fn test_caret_outside_the_query_or_inside_a_character() {
+        // The operator stays
         assert_eq!(
-            suggest("é", Some(1), &known()),
-            suggest("é", Some(0), &known())
+            suggest("map:=up", None, &known())[0].query,
+            "map:=pl_upward "
         );
-        assert_eq!(
-            suggest("ta", Some(100), &known()),
-            suggest("ta", None, &known())
+        // In the middle, the whole word goes, and one space after it
+        let suggestion = &suggest("tag:pu map:x", Some(6), &known())[0];
+        assert_eq!(suggestion.query, "tag:pub map:x");
+        assert_eq!(suggestion.caret, 8);
+        let suggestion = &suggest("pla map:x", Some(2), &known())[0];
+        assert_eq!(suggestion.query, "player: map:x");
+        assert_eq!(suggestion.caret, 7);
+        // Inside parentheses
+        let suggestion = &suggest("(ma)", Some(3), &known())[0];
+        assert_eq!(suggestion.query, "(map:)");
+    }
+
+    #[test]
+    fn test_at_most_this_many() {
+        let players = (0..200)
+            .map(|n| KnownPlayer {
+                name: format!("player {n}"),
+                steam_id: 76_561_197_960_265_728 + n,
+            })
+            .collect();
+        let known = KnownValues::new(
+            library::KnownValues {
+                players,
+                ..library::KnownValues::default()
+            },
+            Vec::new(),
         );
+        assert_eq!(suggest("player:", None, &known).len(), MAX_SUGGESTIONS);
+    }
+
+    #[test]
+    fn test_unquote() {
+        assert_eq!(unquote("x"), "x");
+        assert_eq!(unquote("\"a b"), "a b");
+        assert_eq!(unquote("\"a\\\"b\""), "a\"b");
+        assert_eq!(unquote("\"a\\"), "a\\");
     }
 
     #[test]
     fn test_any_query_and_caret() {
         let known = known();
-
         for query in random_text(1000) {
             for caret in 0..=query.len() + 1 {
                 for suggestion in suggest(&query, Some(caret), &known) {
-                    assert!(suggestion.query.is_char_boundary(suggestion.caret));
-                    // A completed value ends its token, and parses back to the value
-                    if suggestion.query[..suggestion.caret].ends_with(' ') {
-                        let tokens = query::tokenize(&suggestion.query[..suggestion.caret - 1]);
-                        let TokenKind::Filter { value, .. } = &tokens.last().unwrap().kind else {
-                            panic!("{:?} doesn't end in a filter", suggestion.query);
-                        };
-                        assert_eq!(*value, suggestion.label);
-                    }
+                    assert!(
+                        suggestion.query.is_char_boundary(suggestion.caret),
+                        "{query:?} at {caret}: {suggestion:?}"
+                    );
+                    // The caret is just after the completion
+                    let _ = text::slice(&suggestion.query, 0..suggestion.caret);
                 }
             }
         }

@@ -67,6 +67,18 @@ template $FragbookHeaderEnd: Gtk.Box {
 menu main_menu {
   section {
     item {
+      label: "_Refresh";
+      action: "win.refresh";
+    }
+
+    item {
+      label: "Search S_yntax";
+      action: "win.search-syntax";
+    }
+  }
+
+  section {
+    item {
       label: "_Settings";
       action: "win.settings";
     }

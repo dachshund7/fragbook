@@ -16,12 +16,13 @@
 //! [`Services::run`]: crate::services::Services::run
 
 pub mod add_folder;
-pub mod demo_list;
 pub mod details;
 pub mod dialogs;
+pub mod library;
 pub mod rcon_pages;
+pub mod search_syntax;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fragbook_core::Progress;
 
@@ -39,7 +40,17 @@ pub struct Context {
     pub rcon: RconStatus,
     pub pause: Option<AnalysisPause>,
     pub progress: Progress,
+    /// Whether a scan of the library's folders is running
+    pub scanning: bool,
 }
+
+/// How long a folder must stay unchanged before it's scanned, so that a demo being copied or a
+/// batch of renames makes one scan
+pub const FOLDER_SETTLE: Duration = Duration::from_secs(2);
+
+/// How long a folder that keeps changing waits for a scan at most, as while TF2 records a demo
+/// into it
+pub const FOLDER_MAX_WAIT: Duration = Duration::from_secs(10);
 
 /// A page's identity on the stack, never reused
 pub type PageId = u64;
@@ -54,9 +65,8 @@ pub enum Target {
 /// A page to open
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// The demo folders, at the bottom of the stack
-    Folders,
-    DemoList(DemoDir),
+    /// The library, at the bottom of the stack
+    Library,
     /// The details of the demo at this path
     Details(String),
     RconSetup,
@@ -67,9 +77,7 @@ pub enum Route {
 /// A page of the stack
 #[derive(Debug)]
 pub enum Page {
-    /// The demo folders. Its state is the settings'.
-    Folders,
-    DemoList(Box<demo_list::DemoList>),
+    Library(Box<library::Library>),
     Details(Box<details::Details>),
     RconSetup(rcon_pages::RconSetup),
     RconConsole(rcon_pages::RconConsole),
@@ -125,7 +133,7 @@ pub enum Effect {
 /// A message for a page
 #[derive(Clone, Debug)]
 pub enum PageMsg {
-    DemoList(demo_list::Msg),
+    Library(library::Msg),
     Details(details::Msg),
     RconSetup(rcon_pages::SetupMsg),
     RconConsole(rcon_pages::ConsoleMsg),
@@ -158,6 +166,14 @@ pub enum Msg {
     AddFolder(add_folder::Msg),
     /// Opens or closes the settings dialog
     ShowSettings(bool),
+    /// Opens or closes the help on the search syntax
+    ShowSearchSyntax(bool),
+    /// The library changed, here or in another instance of the app
+    LibraryChanged,
+    /// Something changed in one of the library's folders: a scan follows once they've settled
+    FolderChanged,
+    /// Scans the library's folders now, as when the window comes back into focus
+    Refresh,
     /// The answer to the first launch's question: whether to import DemoMan's settings
     FirstLaunch {
         import: bool,
@@ -181,13 +197,20 @@ pub struct App {
     next_id: PageId,
     add_folder: Option<add_folder::AddFolder>,
     settings_open: bool,
+    search_syntax_open: bool,
+    /// When the folders' changes are scanned
+    scan_due: Option<Instant>,
+    /// When the first change waiting for that scan came
+    first_change: Option<Instant>,
+    /// Whether to scan again once the scan running ends
+    scan_again: bool,
     /// DemoMan's settings, while the first launch asks whether to import them
     first_launch: Option<FirstLaunch>,
 }
 
 impl App {
-    /// The app as it starts: the folder list, under the details of `file` if the app was opened
-    /// with a demo. On a first launch, it asks whether to import DemoMan's settings if `first_launch`
+    /// The app as it starts, scanning its folders: the library, under the details of `file` if
+    /// the app was opened with a demo. On a first launch, it asks whether to import DemoMan's settings if `first_launch`
     /// found some, or else ends the first launch at once.
     #[must_use]
     pub fn new(
@@ -202,11 +225,16 @@ impl App {
             next_id: 1,
             add_folder: None,
             settings_open: false,
+            search_syntax_open: false,
+            scan_due: None,
+            first_change: None,
+            scan_again: false,
             first_launch: None,
         };
         let mut effects = Vec::new();
 
-        app.push(Route::Folders, now, &mut effects);
+        app.scan(&mut effects);
+        app.push(Route::Library, now, &mut effects);
         if let Some(file) = file {
             app.push(Route::Details(file), now, &mut effects);
         }
@@ -262,6 +290,12 @@ impl App {
         self.settings_open
     }
 
+    /// Whether the help on the search syntax is open
+    #[must_use]
+    pub const fn is_search_syntax_open(&self) -> bool {
+        self.search_syntax_open
+    }
+
     /// DemoMan's settings, while the first launch asks whether to import them
     #[must_use]
     pub fn first_launch_import(&self) -> Option<&Imported> {
@@ -274,10 +308,11 @@ impl App {
         self.pages
             .iter()
             .filter_map(|(_id, page)| match page {
-                Page::Folders | Page::RconSetup(_) | Page::RconConsole(_) => None,
-                Page::DemoList(list) => list.next_deadline(),
+                Page::RconSetup(_) | Page::RconConsole(_) => None,
+                Page::Library(library) => library.next_deadline(),
                 Page::Details(details) => details.next_deadline(),
             })
+            .chain(self.scan_due)
             .min()
     }
 
@@ -289,15 +324,28 @@ impl App {
             Msg::Reply(Target::Page(id), reply) => {
                 self.update_page(id, PageMsg::Reply(reply), now, &mut effects);
             }
-            Msg::Reply(Target::App, reply) => {
-                if let Reply::Settings(Err(error)) = reply {
+            Msg::Reply(Target::App, reply) => match reply {
+                Reply::Settings(Err(error)) => {
                     log::error!("Could not save the settings: {error}");
                     effects.push(Effect::Ui {
                         target: Target::App,
                         effect: UiEffect::Notify(format!("Could not save the settings: {error}")),
                     });
                 }
-            }
+                Reply::Scanned(result) => {
+                    if let Err(error) = result {
+                        log::error!("Could not scan the library's folders: {error}");
+                    }
+                    self.context.scanning = false;
+                    if std::mem::take(&mut self.scan_again) {
+                        self.scan(&mut effects);
+                    }
+                    self.context_changed(now, &mut effects);
+                    // What the scan found, which another instance may have written before it
+                    self.library_changed(now);
+                }
+                _ => {}
+            },
             Msg::Popped(id) => {
                 if let Some(index) = self.index(id) {
                     self.pages.truncate(index);
@@ -315,22 +363,33 @@ impl App {
                 }
             }
             Msg::Settings(settings) => {
+                let folders_changed = settings.demo_dirs != self.context.settings.demo_dirs;
                 self.context.settings = settings;
-                self.context_changed(now);
+                if folders_changed {
+                    self.scan(&mut effects);
+                }
+                self.context_changed(now, &mut effects);
             }
             Msg::RconStatus(status) => self.context.rcon = status,
             Msg::Pause(pause) => {
                 self.context.pause = pause;
-                self.context_changed(now);
+                self.context_changed(now, &mut effects);
             }
             Msg::Progress(progress) => {
                 self.context.progress = progress;
-                self.context_changed(now);
+                self.context_changed(now, &mut effects);
             }
             Msg::Tick => self.tick(now, &mut effects),
             Msg::ChangeSettings(change) => effects.push(change_settings(change)),
             Msg::AddFolder(msg) => self.update_add_folder(msg, &mut effects),
             Msg::ShowSettings(open) => self.settings_open = open,
+            Msg::ShowSearchSyntax(open) => self.search_syntax_open = open,
+            Msg::LibraryChanged => self.library_changed(now),
+            Msg::FolderChanged => {
+                let first = *self.first_change.get_or_insert(now);
+                self.scan_due = Some((now + FOLDER_SETTLE).min(first + FOLDER_MAX_WAIT));
+            }
+            Msg::Refresh => self.scan(&mut effects),
             Msg::FirstLaunch { import } => {
                 if let Some(found) = self.first_launch.take() {
                     effects.push(change_settings(SettingsChange::EndFirstLaunch {
@@ -344,6 +403,29 @@ impl App {
         effects
     }
 
+    /// Scans the library's folders, or once more after the scan that's running
+    fn scan(&mut self, effects: &mut Vec<Effect>) {
+        self.scan_due = None;
+        self.first_change = None;
+        if self.context.scanning {
+            self.scan_again = true;
+            return;
+        }
+        self.context.scanning = true;
+        effects.push(Effect::Request {
+            target: Target::App,
+            request: Request::Scan,
+        });
+    }
+
+    fn library_changed(&mut self, now: Instant) {
+        for (_id, page) in &mut self.pages {
+            if let Page::Library(library) = page {
+                library.library_changed(now);
+            }
+        }
+    }
+
     fn index(&self, id: PageId) -> Option<usize> {
         self.pages
             .iter()
@@ -355,10 +437,9 @@ impl App {
         self.next_id += 1;
 
         let (page, commands) = match route {
-            Route::Folders => (Page::Folders, Vec::new()),
-            Route::DemoList(dir) => {
-                let (list, commands) = demo_list::DemoList::new(dir, &self.context, now);
-                (Page::DemoList(Box::new(list)), commands)
+            Route::Library => {
+                let (library, commands) = library::Library::new(&self.context, now);
+                (Page::Library(Box::new(library)), commands)
             }
             Route::Details(path) => {
                 let (details, commands) = details::Details::new(path);
@@ -388,8 +469,8 @@ impl App {
         };
 
         let commands = match (page, msg) {
-            (Page::DemoList(list), PageMsg::DemoList(msg)) => list.update(msg, context, now),
-            (Page::DemoList(list), PageMsg::Reply(reply)) => list.reply(reply, context, now),
+            (Page::Library(library), PageMsg::Library(msg)) => library.update(msg, context, now),
+            (Page::Library(library), PageMsg::Reply(reply)) => library.reply(reply, context, now),
             (Page::Details(details), PageMsg::Details(msg)) => details.update(msg, context, now),
             (Page::Details(details), PageMsg::Reply(reply)) => details.reply(reply, now),
             (Page::RconSetup(setup), PageMsg::RconSetup(msg)) => setup.update(msg, context),
@@ -402,8 +483,7 @@ impl App {
                 console.reply(reply);
                 Vec::new()
             }
-            // The folder list has no messages of its own, and IDs aren't reused, so a message
-            // for another kind of page can't happen
+            // IDs aren't reused, so a message for another kind of page can't happen
             _ => Vec::new(),
         };
         self.run(id, commands, now, effects);
@@ -440,8 +520,8 @@ impl App {
                 continue;
             }
             let commands = match page {
-                Page::Folders | Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
-                Page::DemoList(list) => list.demos_changed(&self.context, now),
+                Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
+                Page::Library(library) => library.demos_changed(&self.context, now),
                 Page::Details(details) => details.demos_changed(),
             };
             all_commands.push((*id, commands));
@@ -452,21 +532,34 @@ impl App {
         }
     }
 
-    fn context_changed(&mut self, now: Instant) {
-        for (_id, page) in &mut self.pages {
+    fn context_changed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        let mut all_commands = Vec::new();
+        for (id, page) in &mut self.pages {
             match page {
-                Page::Folders | Page::Details(_) | Page::RconSetup(_) | Page::RconConsole(_) => {}
-                Page::DemoList(list) => list.context_changed(&self.context, now),
+                Page::Details(_) | Page::RconSetup(_) | Page::RconConsole(_) => {}
+                Page::Library(library) => {
+                    all_commands.push((*id, library.context_changed(&self.context, now)));
+                }
             }
+        }
+
+        for (id, commands) in all_commands {
+            self.run(id, commands, now, effects);
         }
     }
 
     fn tick(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.scan_due.is_some_and(|due| now >= due) {
+            self.scan(effects);
+        }
+
         let mut all_commands = Vec::new();
         for (id, page) in &mut self.pages {
             match page {
-                Page::Folders | Page::RconSetup(_) | Page::RconConsole(_) => {}
-                Page::DemoList(list) => all_commands.push((*id, list.tick(&self.context, now))),
+                Page::RconSetup(_) | Page::RconConsole(_) => {}
+                Page::Library(library) => {
+                    all_commands.push((*id, library.tick(&self.context, now)));
+                }
                 Page::Details(details) => details.tick(now),
             }
         }
@@ -516,10 +609,14 @@ pub(crate) mod tests {
 
     use fragbook_core::Progress;
 
-    use super::{App, Context, Effect, FirstLaunch, Msg, Page, Route, Target};
+    use std::time::Duration;
+
+    use super::{
+        App, Context, Effect, FOLDER_MAX_WAIT, FOLDER_SETTLE, FirstLaunch, Msg, Page, Route, Target,
+    };
     use crate::{
         rcon_monitor::RconStatus,
-        request::Request,
+        request::{Reply, Request},
         settings::{DemoDir, Imported, Settings, SettingsChange},
     };
 
@@ -532,6 +629,7 @@ pub(crate) mod tests {
             rcon: RconStatus::Unknown,
             pause: None,
             progress: Progress::default(),
+            scanning: false,
         }
     }
 
@@ -542,23 +640,104 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_starts_with_the_folders() {
-        let (app, effects) = App::new(context(), None, None, Instant::now());
+    const SCAN: Effect = Effect::Request {
+        target: Target::App,
+        request: Request::Scan,
+    };
 
-        assert!(matches!(app.pages(), [(_, Page::Folders)]));
-        assert_eq!(effects, []);
+    /// The app's effects that aren't its pages'
+    fn app_effects(effects: &[Effect]) -> Vec<&Effect> {
+        effects
+            .iter()
+            .filter(|effect| {
+                matches!(
+                    effect,
+                    Effect::Request {
+                        target: Target::App,
+                        ..
+                    }
+                )
+            })
+            .collect()
     }
 
     #[test]
-    fn test_a_file_opens_above_the_folders() {
+    fn test_starts_with_the_library_and_a_scan() {
+        let (app, effects) = App::new(context(), None, None, Instant::now());
+
+        assert!(matches!(app.pages(), [(_, Page::Library(_))]));
+        assert_eq!(app_effects(&effects), [&SCAN]);
+        assert!(app.context().scanning);
+    }
+
+    #[test]
+    fn test_a_file_opens_above_the_library() {
         let (app, effects) = App::new(context(), Some("/demos/a.dem".into()), None, Instant::now());
 
         assert!(matches!(
             app.pages(),
-            [(_, Page::Folders), (_, Page::Details(_))]
+            [(_, Page::Library(_)), (_, Page::Details(_))]
         ));
-        assert_eq!(effects.len(), 2);
+        // The scan, the library's search, and the details' two loads
+        assert_eq!(effects.len(), 4);
+    }
+
+    #[test]
+    fn test_folder_changes_settle_before_a_scan() {
+        let start = Instant::now();
+        let (mut app, _effects) = App::new(context(), None, None, start);
+        app.update(Msg::Reply(Target::App, Reply::Scanned(Ok(()))), start);
+        assert!(!app.context().scanning);
+
+        app.update(Msg::FolderChanged, start);
+        assert_eq!(app.scan_due, Some(start + FOLDER_SETTLE));
+        // Each change postpones it, but not past the longest wait
+        let mut now = start;
+        for _ in 0..10 {
+            now += Duration::from_secs(1);
+            app.update(Msg::FolderChanged, now);
+        }
+        assert_eq!(app.scan_due, Some(start + FOLDER_MAX_WAIT));
+        assert_eq!(
+            app_effects(&app.update(Msg::Tick, start + FOLDER_MAX_WAIT / 2)),
+            Vec::<&Effect>::new()
+        );
+        let effects = app.update(Msg::Tick, start + FOLDER_MAX_WAIT);
+        assert_eq!(app_effects(&effects), [&SCAN]);
+        assert!(app.context().scanning);
+
+        // Asked for during a scan: once more, after it
+        assert_eq!(
+            app_effects(&app.update(Msg::Refresh, now)),
+            Vec::<&Effect>::new()
+        );
+        let effects = app.update(Msg::Reply(Target::App, Reply::Scanned(Ok(()))), now);
+        assert_eq!(app_effects(&effects), [&SCAN]);
+    }
+
+    #[test]
+    fn test_new_folders_are_scanned() {
+        let now = Instant::now();
+        let (mut app, _effects) = App::new(context(), None, None, now);
+        app.update(Msg::Reply(Target::App, Reply::Scanned(Ok(()))), now);
+
+        let mut settings = app.context().settings.clone();
+        settings.rcon_password = "x".into();
+        assert_eq!(
+            app_effects(&app.update(Msg::Settings(settings.clone()), now)),
+            Vec::<&Effect>::new()
+        );
+        settings.demo_dirs.push(dir());
+        let effects = app.update(Msg::Settings(settings), now);
+        assert_eq!(app_effects(&effects), [&SCAN]);
+        // And the library searches again
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Request {
+                request: Request::Search { .. },
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -576,14 +755,17 @@ pub(crate) mod tests {
 
         assert_eq!(app.first_launch_import(), None);
         assert_eq!(
-            effects,
-            [Effect::Request {
-                target: Target::App,
-                request: Request::Settings(SettingsChange::EndFirstLaunch {
-                    import: None,
-                    tf2_demo_dir: Some(tf2),
-                }),
-            }]
+            app_effects(&effects),
+            [
+                &SCAN,
+                &Effect::Request {
+                    target: Target::App,
+                    request: Request::Settings(SettingsChange::EndFirstLaunch {
+                        import: None,
+                        tf2_demo_dir: Some(tf2),
+                    }),
+                }
+            ]
         );
     }
 
@@ -606,7 +788,7 @@ pub(crate) mod tests {
         };
 
         let (mut app, effects) = App::new(context(), None, Some(found()), Instant::now());
-        assert_eq!(effects, []);
+        assert_eq!(app_effects(&effects), [&SCAN]);
         assert_eq!(app.first_launch_import(), Some(&demoman));
         let effects = app.update(Msg::FirstLaunch { import: true }, Instant::now());
         assert_eq!(effects, [end(Some(demoman.clone()))]);
@@ -638,12 +820,12 @@ pub(crate) mod tests {
     fn test_popped_pages_are_gone() {
         let now = Instant::now();
         let (mut app, _effects) = App::new(context(), None, None, now);
-        app.update(Msg::Open(Route::DemoList(dir())), now);
-        let list = app.pages().last().map(|(id, _page)| *id).unwrap();
+        app.update(Msg::Open(Route::Details("/demos/a.dem".into())), now);
+        let details = app.pages().last().map(|(id, _page)| *id).unwrap();
 
-        app.update(Msg::Popped(list), now);
+        app.update(Msg::Popped(details), now);
 
         assert_eq!(app.pages().len(), 1);
-        assert!(app.page(list).is_none());
+        assert!(app.page(details).is_none());
     }
 }

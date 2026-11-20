@@ -1,0 +1,978 @@
+//! The library: every demo of the folders the user added, with the search field, the sort, the
+//! list with its selection, and the bottom bar
+//!
+//! The search applies half a second after the last edit. The list on screen stays until a new
+//! one arrives, and replies to older searches are dropped. The library's changes, as background
+//! analysis makes them, search again, at most every [`REFRESH_INTERVAL`]. A new list carries the
+//! selection over by path, and one equal to the list shown changes nothing, its revision
+//! included, so that those searches don't disturb a selection or a click. A click on a row of an
+//! older revision is dropped.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use fragbook_core::demo::Demo;
+
+use super::{
+    Command, Context, Route, UiEffect,
+    dialogs::{self, Dialog, Done, Outcome},
+};
+use crate::{
+    autocomplete::{self, KnownValues, Suggestion},
+    format,
+    list::{Listed, ListedDemo, Sort},
+    play,
+    progress::{AnalysisPause, ProgressDisplay},
+    query::{self, Highlight, Problem, Query},
+    request::{Reply, Request},
+    selection::{Selection, Totals},
+    settings::DemoDir,
+    text,
+};
+
+/// How long after the last edit the search applies
+pub const SEARCH_DELAY: Duration = Duration::from_millis(500);
+
+/// How often at most the library's changes search again
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Msg {
+    /// The search field's text and caret, a byte offset
+    Edited {
+        text: String,
+        caret: usize,
+    },
+    /// Applies the suggestion at `index` of the suggestions of `revision`
+    Suggest {
+        revision: u64,
+        index: usize,
+    },
+    Sort(Sort),
+    /// A click on the checkbox of the row at `index` of the list of `revision`
+    Select {
+        revision: u64,
+        index: usize,
+        shift: bool,
+    },
+    /// Selects every demo of the list of `revision`
+    SelectAll {
+        revision: u64,
+    },
+    DeselectAll,
+    /// Opens the details of the demo at this path
+    Open(String),
+    /// Plays the demo at this path in TF2 over RCON
+    Play(String),
+    ShowInFolder(String),
+    Rename(String),
+    Delete(String),
+    TagSelected,
+    DeleteSelected,
+    Dialog(dialogs::Msg),
+    /// Searches again after an error
+    Retry,
+}
+
+/// Why the list is empty
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Empty {
+    /// The user added no folders yet
+    NoFolders,
+    /// The first scan hasn't found the folders' demos yet
+    Scanning,
+    /// The folders have no demos
+    NoDemos,
+    /// The search found nothing
+    NoMatches,
+}
+
+#[derive(Debug)]
+pub struct Library {
+    /// The search field as the user left it
+    text: String,
+    caret: usize,
+    /// `text`, parsed, for its highlights
+    typed: Query,
+    suggestions: Vec<Suggestion>,
+    /// Bumped whenever `suggestions` changes
+    suggestions_revision: u64,
+    /// The search the list shows, or is loading, and its text
+    query: Query,
+    query_text: String,
+    /// When the text applies
+    search_due: Option<Instant>,
+    /// When the library's changes search again
+    refresh_due: Option<Instant>,
+    last_search: Option<Instant>,
+    sort: Sort,
+    known: KnownValues,
+    /// Whether to ask for the known values again once a search answers
+    known_stale: bool,
+    known_generation: u64,
+    listed: Listed,
+    /// The demos of `listed`, which the selection and the dialogs go by
+    demos: Arc<[Arc<Demo>]>,
+    /// Bumped with each list that arrives and isn't the one shown
+    revision: u64,
+    /// Of the last search
+    generation: u64,
+    loading: bool,
+    error: Option<String>,
+    selection: Selection,
+    progress: ProgressDisplay,
+    /// The folders as the last search had them, to search again when they change
+    folders: Vec<DemoDir>,
+    dialog: Option<Dialog>,
+}
+
+impl Library {
+    /// The library, and the commands that search it
+    #[must_use]
+    pub fn new(context: &Context, now: Instant) -> (Self, Vec<Command>) {
+        let known = KnownValues::default();
+        let mut library = Self {
+            suggestions: autocomplete::suggest("", Some(0), &known),
+            suggestions_revision: 0,
+            text: String::new(),
+            caret: 0,
+            typed: Query::parse(""),
+            query: Query::parse(""),
+            query_text: String::new(),
+            search_due: None,
+            refresh_due: None,
+            last_search: None,
+            sort: Sort::default(),
+            known,
+            known_stale: true,
+            known_generation: 0,
+            listed: Listed::default(),
+            demos: Arc::new([]),
+            revision: 0,
+            generation: 0,
+            loading: false,
+            error: None,
+            selection: Selection::new(0),
+            progress: ProgressDisplay::default(),
+            folders: context.settings.demo_dirs.clone(),
+            dialog: None,
+        };
+        library.context_changed(context, now);
+        let commands = library.load(now);
+
+        (library, commands)
+    }
+
+    /// The parts of the search field's text to show as syntax
+    #[must_use]
+    pub fn highlights(&self) -> &[Highlight] {
+        self.typed.highlights()
+    }
+
+    /// The problems of the search field's text as it's typed, whose errors it underlines
+    #[must_use]
+    pub fn typed_problems(&self) -> &[Problem] {
+        self.typed.problems()
+    }
+
+    /// What to say about the search the list shows: its first error, or else a hint. It follows
+    /// the text half a second late, as the search does.
+    #[must_use]
+    pub fn problem(&self) -> Option<&Problem> {
+        query::problem(&self.query)
+    }
+
+    /// The completions of the word at the caret, each the whole new search
+    #[must_use]
+    pub fn suggestions(&self) -> &[Suggestion] {
+        &self.suggestions
+    }
+
+    /// Changes whenever [`Self::suggestions`] does
+    #[must_use]
+    pub const fn suggestions_revision(&self) -> u64 {
+        self.suggestions_revision
+    }
+
+    #[must_use]
+    pub const fn sort(&self) -> Sort {
+        self.sort
+    }
+
+    /// The demos shown, with their folders' labels
+    #[must_use]
+    pub fn listed(&self) -> &Arc<[ListedDemo]> {
+        &self.listed.demos
+    }
+
+    /// The demos shown
+    #[must_use]
+    pub const fn demos(&self) -> &Arc<[Arc<Demo>]> {
+        &self.demos
+    }
+
+    /// Changes whenever [`Self::demos`] does
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether a search is running. The old list stays on screen meanwhile.
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Why the search failed
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Why the list is empty, if it is
+    #[must_use]
+    pub fn empty(&self, context: &Context) -> Option<Empty> {
+        // Before the first answer, there's nothing to say yet
+        if !self.demos.is_empty() || self.error.is_some() || (self.loading && self.revision == 0) {
+            return None;
+        }
+        Some(if context.settings.demo_dirs.is_empty() {
+            Empty::NoFolders
+        } else if !self.query.matches_all() {
+            Empty::NoMatches
+        } else if context.scanning {
+            Empty::Scanning
+        } else {
+            Empty::NoDemos
+        })
+    }
+
+    /// Whether rows say which folder their demo is in, which they do with more than one
+    #[must_use]
+    pub fn shows_folders(context: &Context) -> bool {
+        context.settings.demo_dirs.len() > 1
+    }
+
+    #[must_use]
+    pub const fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// The bottom bar's counts and sizes
+    #[must_use]
+    pub fn totals(&self) -> Totals {
+        Totals::of(&self.demos, &self.selection)
+    }
+
+    /// What the bottom bar says about background analysis, if anything
+    #[must_use]
+    pub fn progress_text(&self, context: &Context) -> Option<String> {
+        self.progress.text(context.pause, context.progress.left)
+    }
+
+    /// What the bottom bar says about the demos the search couldn't look at, as it's about what
+    /// only their analysis knows, and why they aren't analysed if nothing will change it soon
+    #[must_use]
+    pub fn unanalysed_text(&self, context: &Context) -> Option<String> {
+        let count = self.listed.unanalysed;
+        if count == 0 || !self.query.needs().analysis() {
+            return None;
+        }
+        let demos = format::count(count, "demo isn't", "demos aren't");
+        let why = if !context.settings.background_analysis {
+            "; background analysis is off in Preferences"
+        } else if context.pause == Some(AnalysisPause::Tf2Running) {
+            "; background analysis waits until TF2 closes"
+        } else {
+            ""
+        };
+        Some(format!(
+            "{demos} analysed yet, so the search can't tell whether they match{why}"
+        ))
+    }
+
+    #[must_use]
+    pub const fn dialog(&self) -> Option<&Dialog> {
+        self.dialog.as_ref()
+    }
+
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.search_due,
+            self.refresh_due,
+            self.progress.next_change(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub fn update(&mut self, msg: Msg, context: &Context, now: Instant) -> Vec<Command> {
+        match msg {
+            Msg::Edited { text, caret } => {
+                self.edited(text, caret, now);
+                Vec::new()
+            }
+            Msg::Suggest { revision, index } => {
+                if revision != self.suggestions_revision {
+                    return Vec::new();
+                }
+                let Some(suggestion) = self.suggestions.get(index).cloned() else {
+                    return Vec::new();
+                };
+                self.edited(suggestion.query.clone(), suggestion.caret, now);
+                vec![Command::Ui(UiEffect::SetSearchText {
+                    text: suggestion.query,
+                    caret: suggestion.caret,
+                })]
+            }
+            Msg::Sort(sort) => {
+                if sort == self.sort {
+                    return Vec::new();
+                }
+                self.sort = sort;
+                self.load(now)
+            }
+            Msg::Select {
+                revision,
+                index,
+                shift,
+            } => {
+                if revision == self.revision {
+                    self.selection.click(index, shift);
+                }
+                Vec::new()
+            }
+            Msg::SelectAll { revision } => {
+                if revision == self.revision {
+                    self.selection.select_all();
+                }
+                Vec::new()
+            }
+            Msg::DeselectAll => {
+                self.selection.deselect_all();
+                Vec::new()
+            }
+            Msg::Open(path) => vec![Command::Push(Route::Details(path))],
+            Msg::Play(path) => vec![match play::playdemo_command(&path) {
+                Ok(command) => Command::Request(Request::Rcon { command }),
+                Err(error) => Command::Ui(UiEffect::Notify(format!(
+                    "Could not play the demo: {error}"
+                ))),
+            }],
+            Msg::ShowInFolder(path) => vec![Command::Ui(UiEffect::ShowInFolder(path))],
+            Msg::Rename(path) => {
+                self.open_dialog(&path, Dialog::rename);
+                Vec::new()
+            }
+            Msg::Delete(path) => {
+                self.open_dialog(&path, Dialog::delete);
+                Vec::new()
+            }
+            Msg::TagSelected => {
+                let demos = self.selection.demos(&self.demos);
+                if demos.is_empty() || self.dialog.is_some() {
+                    return Vec::new();
+                }
+                let (dialog, request) = Dialog::tag_each(demos);
+                self.dialog = Some(dialog);
+                vec![Command::Request(request)]
+            }
+            Msg::DeleteSelected => {
+                let demos = self.selection.demos(&self.demos);
+                if !demos.is_empty() && self.dialog.is_none() {
+                    self.dialog = Some(Dialog::delete_each(demos));
+                }
+                Vec::new()
+            }
+            Msg::Dialog(msg) => {
+                let Some(dialog) = &mut self.dialog else {
+                    return Vec::new();
+                };
+                let outcome = dialog.update(msg, context.settings.skip_trash);
+                self.apply(outcome, now)
+            }
+            Msg::Retry => self.load(now),
+        }
+    }
+
+    /// A reply to one of the page's requests
+    pub fn reply(&mut self, reply: Reply, _context: &Context, now: Instant) -> Vec<Command> {
+        match reply {
+            Reply::Search { generation, result } if generation == self.generation => {
+                self.loading = false;
+                match result {
+                    Ok(listed) => {
+                        self.show(listed);
+                        self.error = None;
+                        if self.known_stale {
+                            self.known_stale = false;
+                            self.known_generation += 1;
+                            return vec![Command::Request(Request::KnownValues {
+                                generation: self.known_generation,
+                            })];
+                        }
+                        Vec::new()
+                    }
+                    Err(error) => {
+                        log::error!("Could not search the library: {error}");
+                        self.error = Some(error);
+                        Vec::new()
+                    }
+                }
+            }
+            Reply::KnownValues { generation, values } if generation == self.known_generation => {
+                self.known = values;
+                self.suggest();
+                Vec::new()
+            }
+            Reply::Rcon {
+                result: Err(error), ..
+            } => vec![Command::Ui(UiEffect::Notify(format!(
+                "Could not play the demo: {error}"
+            )))],
+            reply => match &mut self.dialog {
+                Some(dialog) => {
+                    let outcome = dialog.reply(&reply);
+                    self.apply(outcome, now)
+                }
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// Shows a new list, unless it's the one shown
+    fn show(&mut self, listed: Listed) {
+        if listed.demos != self.listed.demos {
+            let demos: Arc<[Arc<Demo>]> = listed
+                .demos
+                .iter()
+                .map(|listed| Arc::clone(&listed.demo))
+                .collect();
+            self.selection = self.selection.carried(&self.demos, &demos);
+            self.demos = demos;
+            self.revision += 1;
+        }
+        self.listed = listed;
+    }
+
+    /// Another page changed demos
+    pub fn demos_changed(&mut self, _context: &Context, now: Instant) -> Vec<Command> {
+        self.load(now)
+    }
+
+    /// The library changed: the search runs again, once it's been [`REFRESH_INTERVAL`] since the
+    /// last one
+    pub fn library_changed(&mut self, now: Instant) {
+        self.known_stale = true;
+        if self.refresh_due.is_none() {
+            let earliest = self
+                .last_search
+                .map_or(now, |last| (last + REFRESH_INTERVAL).max(now));
+            self.refresh_due = Some(earliest);
+        }
+    }
+
+    /// The context changed: a change of folders searches again
+    pub fn context_changed(&mut self, context: &Context, now: Instant) -> Vec<Command> {
+        self.progress.update(
+            context.settings.background_analysis,
+            context.progress.left,
+            now,
+        );
+        if context.settings.demo_dirs == self.folders {
+            return Vec::new();
+        }
+        self.folders.clone_from(&context.settings.demo_dirs);
+        self.known_stale = true;
+        self.load(now)
+    }
+
+    pub fn tick(&mut self, _context: &Context, now: Instant) -> Vec<Command> {
+        self.progress.tick(now);
+        let mut commands = Vec::new();
+
+        if self.search_due.is_some_and(|due| now >= due) {
+            self.search_due = None;
+            if self.text != self.query_text {
+                self.query_text.clone_from(&self.text);
+                self.query = self.typed.clone();
+                commands = self.load(now);
+            }
+        }
+        if self.refresh_due.is_some_and(|due| now >= due) && commands.is_empty() {
+            commands = self.load(now);
+        }
+
+        commands
+    }
+
+    fn edited(&mut self, text: String, caret: usize, now: Instant) {
+        if text != self.text {
+            self.typed = Query::parse(&text);
+            self.text = text;
+            self.search_due = Some(now + SEARCH_DELAY);
+        }
+        self.caret = text::floor_boundary(&self.text, caret);
+        self.suggest();
+    }
+
+    /// The completions at the caret, a new revision of them if they changed
+    fn suggest(&mut self) {
+        let suggestions = autocomplete::suggest(&self.text, Some(self.caret), &self.known);
+        if suggestions != self.suggestions {
+            self.suggestions = suggestions;
+            self.suggestions_revision += 1;
+        }
+    }
+
+    fn load(&mut self, now: Instant) -> Vec<Command> {
+        self.generation += 1;
+        self.loading = true;
+        self.last_search = Some(now);
+        self.refresh_due = None;
+
+        vec![Command::Request(Request::Search {
+            generation: self.generation,
+            query: self.query.clone(),
+            sort: self.sort,
+        })]
+    }
+
+    fn open_dialog(&mut self, path: &str, dialog: impl FnOnce(&Demo) -> Dialog) {
+        if self.dialog.is_none()
+            && let Some(demo) = self.demos.iter().find(|demo| demo.path == path)
+        {
+            self.dialog = Some(dialog(demo));
+        }
+    }
+
+    fn apply(&mut self, outcome: Outcome, now: Instant) -> Vec<Command> {
+        let mut commands: Vec<Command> =
+            outcome.request.into_iter().map(Command::Request).collect();
+        if outcome.close {
+            self.dialog = None;
+        }
+        if let Some(Done::Renamed { .. } | Done::Deleted { .. } | Done::Batch) = outcome.done {
+            commands.extend(self.load(now));
+            commands.push(Command::DemosChanged);
+        }
+
+        commands
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Instant};
+
+    use fragbook_core::demo::{Demo, SortKey};
+
+    use super::{Empty, Library, Msg, REFRESH_INTERVAL, SEARCH_DELAY};
+    use crate::{
+        list::{Listed, ListedDemo, Sort},
+        query::Query,
+        request::{Reply, Request},
+        screens::{
+            Command, Context, Route, UiEffect, dialogs,
+            tests::{context, dir},
+        },
+        selection::tests::demo,
+    };
+
+    fn listed(names: &[&str]) -> Listed {
+        Listed {
+            demos: names
+                .iter()
+                .map(|name| ListedDemo {
+                    demo: demo(name, 1000, &[]),
+                    folder: "Demos".into(),
+                })
+                .collect(),
+            unanalysed: 0,
+        }
+    }
+
+    fn generation(commands: &[Command]) -> u64 {
+        match commands {
+            [Command::Request(Request::Search { generation, .. })] => *generation,
+            _ => panic!("not a search: {commands:?}"),
+        }
+    }
+
+    /// A list that has found `names`
+    fn loaded(names: &[&str], now: Instant) -> Library {
+        let (mut library, commands) = Library::new(&context(), now);
+        let reply = Reply::Search {
+            generation: generation(&commands),
+            result: Ok(listed(names)),
+        };
+        library.reply(reply, &context(), now);
+        library
+    }
+
+    fn names(demos: &[Arc<Demo>]) -> Vec<&str> {
+        demos.iter().map(|demo| demo.name.as_str()).collect()
+    }
+
+    #[test]
+    fn test_searches_on_open() {
+        let now = Instant::now();
+        let (mut library, commands) = Library::new(&context(), now);
+
+        assert_eq!(
+            commands,
+            [Command::Request(Request::Search {
+                generation: 1,
+                query: Query::parse(""),
+                sort: Sort::default(),
+            })]
+        );
+        assert!(library.is_loading());
+        let reply = Reply::Search {
+            generation: 1,
+            result: Ok(listed(&["a", "b"])),
+        };
+        let commands = library.reply(reply, &context(), now);
+
+        assert_eq!(
+            commands,
+            [Command::Request(Request::KnownValues { generation: 1 })]
+        );
+        assert!(!library.is_loading());
+        assert_eq!(names(library.demos()), ["a", "b"]);
+        assert_eq!(library.revision(), 1);
+    }
+
+    #[test]
+    fn test_drops_replies_to_older_searches() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+
+        let sort = Sort {
+            key: SortKey::Name,
+            descending: false,
+        };
+        let first = generation(&library.update(Msg::Sort(sort), &context(), now));
+        let second = generation(&library.update(Msg::Sort(Sort::default()), &context(), now));
+        library.reply(
+            Reply::Search {
+                generation: second,
+                result: Ok(listed(&["new"])),
+            },
+            &context(),
+            now,
+        );
+        library.reply(
+            Reply::Search {
+                generation: first,
+                result: Ok(listed(&["old"])),
+            },
+            &context(),
+            now,
+        );
+
+        assert_eq!(names(library.demos()), ["new"]);
+    }
+
+    #[test]
+    fn test_search_applies_after_a_pause() {
+        let start = Instant::now();
+        let mut library = loaded(&["a"], start);
+
+        library.update(
+            Msg::Edited {
+                text: "map:cp".into(),
+                caret: 6,
+            },
+            &context(),
+            start,
+        );
+        assert_eq!(library.next_deadline(), Some(start + SEARCH_DELAY));
+        // Highlighted at once
+        assert_eq!(library.highlights().len(), 1);
+        // Typing on postpones it
+        let later = start + SEARCH_DELAY / 2;
+        library.update(
+            Msg::Edited {
+                text: "map:cp_".into(),
+                caret: 7,
+            },
+            &context(),
+            later,
+        );
+        assert_eq!(library.tick(&context(), start + SEARCH_DELAY), []);
+
+        let commands = library.tick(&context(), later + SEARCH_DELAY);
+        let [Command::Request(Request::Search { query, .. })] = &commands[..] else {
+            panic!("not a search: {commands:?}")
+        };
+        assert_eq!(query, &Query::parse("map:cp_"));
+        assert_eq!(library.next_deadline(), None);
+    }
+
+    #[test]
+    fn test_the_problem_follows_the_search() {
+        let start = Instant::now();
+        let mut library = loaded(&["a"], start);
+        library.update(
+            Msg::Edited {
+                text: "recorded:abc".into(),
+                caret: 12,
+            },
+            &context(),
+            start,
+        );
+        assert!(library.problem().is_none());
+        library.tick(&context(), start + SEARCH_DELAY);
+        assert!(
+            library
+                .problem()
+                .is_some_and(crate::query::Problem::is_error)
+        );
+    }
+
+    #[test]
+    fn test_a_suggestion_sets_the_text() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+        library.update(
+            Msg::Edited {
+                text: "ma".into(),
+                caret: 2,
+            },
+            &context(),
+            now,
+        );
+        let index = library
+            .suggestions()
+            .iter()
+            .position(|suggestion| suggestion.label == "map:")
+            .unwrap();
+
+        let revision = library.suggestions_revision();
+        let commands = library.update(Msg::Suggest { revision, index }, &context(), now);
+
+        assert_eq!(
+            commands,
+            [Command::Ui(UiEffect::SetSearchText {
+                text: "map:".into(),
+                caret: 4,
+            })]
+        );
+    }
+
+    #[test]
+    fn test_the_library_changing_searches_again_now_and_then() {
+        let start = Instant::now();
+        let mut library = loaded(&["a"], start);
+
+        library.library_changed(start);
+        // Not before the interval since the last search
+        assert_eq!(library.next_deadline(), Some(start + REFRESH_INTERVAL));
+        assert_eq!(library.tick(&context(), start + REFRESH_INTERVAL / 2), []);
+        // Changes meanwhile make one search
+        library.library_changed(start + REFRESH_INTERVAL / 2);
+        let commands = library.tick(&context(), start + REFRESH_INTERVAL);
+        let generation = generation(&commands);
+        assert_eq!(library.tick(&context(), start + REFRESH_INTERVAL * 2), []);
+
+        // And the known values once it answers
+        let commands = library.reply(
+            Reply::Search {
+                generation,
+                result: Ok(listed(&["a"])),
+            },
+            &context(),
+            start + REFRESH_INTERVAL,
+        );
+        assert!(matches!(
+            &commands[..],
+            [Command::Request(Request::KnownValues { .. })]
+        ));
+    }
+
+    #[test]
+    fn test_the_same_list_keeps_its_revision_and_selection() {
+        let now = Instant::now();
+        let mut library = loaded(&["a", "b", "c"], now);
+        let revision = library.revision();
+        library.update(
+            Msg::Select {
+                revision,
+                index: 1,
+                shift: false,
+            },
+            &context(),
+            now,
+        );
+
+        let commands = library.demos_changed(&context(), now);
+        library.reply(
+            Reply::Search {
+                generation: generation(&commands),
+                result: Ok(listed(&["a", "b", "c"])),
+            },
+            &context(),
+            now,
+        );
+        assert_eq!(library.revision(), revision);
+        assert!(library.selection().is_selected(1));
+
+        // Another list carries it over by path
+        let commands = library.demos_changed(&context(), now);
+        library.reply(
+            Reply::Search {
+                generation: generation(&commands),
+                result: Ok(listed(&["b", "c"])),
+            },
+            &context(),
+            now,
+        );
+        assert_eq!(library.revision(), revision + 1);
+        assert!(library.selection().is_selected(0));
+        assert_eq!(library.selection().count(), 1);
+
+        // A click on a row of an older list
+        library.update(
+            Msg::Select {
+                revision,
+                index: 1,
+                shift: false,
+            },
+            &context(),
+            now,
+        );
+        assert_eq!(library.selection().count(), 1);
+    }
+
+    #[test]
+    fn test_why_it_is_empty() {
+        let now = Instant::now();
+        let mut library = loaded(&[], now);
+        let mut context = context();
+        assert_eq!(library.empty(&context), Some(Empty::NoFolders));
+        context.settings.demo_dirs = vec![dir()];
+        assert_eq!(library.empty(&context), Some(Empty::NoDemos));
+        context.scanning = true;
+        assert_eq!(library.empty(&context), Some(Empty::Scanning));
+
+        library.update(
+            Msg::Edited {
+                text: "x".into(),
+                caret: 1,
+            },
+            &context,
+            now,
+        );
+        let commands = library.tick(&context, now + SEARCH_DELAY);
+        library.reply(
+            Reply::Search {
+                generation: generation(&commands),
+                result: Ok(listed(&[])),
+            },
+            &context,
+            now,
+        );
+        assert_eq!(library.empty(&context), Some(Empty::NoMatches));
+    }
+
+    #[test]
+    fn test_unanalysed_demos() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+        let mut context: Context = context();
+        library.update(
+            Msg::Edited {
+                text: "player:x".into(),
+                caret: 8,
+            },
+            &context,
+            now,
+        );
+        let commands = library.tick(&context, now + SEARCH_DELAY);
+        let mut found = listed(&[]);
+        found.unanalysed = 3;
+        library.reply(
+            Reply::Search {
+                generation: generation(&commands),
+                result: Ok(found),
+            },
+            &context,
+            now,
+        );
+        let text = library.unanalysed_text(&context).unwrap();
+        assert!(text.starts_with("3 demos aren't analysed yet"), "{text}");
+        context.settings.background_analysis = false;
+        let text = library.unanalysed_text(&context).unwrap();
+        assert!(
+            text.ends_with("background analysis is off in Preferences"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_a_change_of_folders_searches_again() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+        let mut context = context();
+        assert_eq!(library.context_changed(&context, now), []);
+        context.settings.demo_dirs = vec![dir()];
+        assert_eq!(generation(&library.context_changed(&context, now)), 2);
+    }
+
+    #[test]
+    fn test_row_actions() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+
+        assert_eq!(
+            library.update(Msg::Open("/demos/a.dem".into()), &context(), now),
+            [Command::Push(Route::Details("/demos/a.dem".into()))]
+        );
+        assert_eq!(
+            library.update(Msg::Play("/demos/a.dem".into()), &context(), now),
+            [Command::Request(Request::Rcon {
+                command: "playdemo \"/demos/a.dem\"".into()
+            })]
+        );
+    }
+
+    #[test]
+    fn test_a_rename_refreshes_every_list() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+
+        library.update(Msg::Rename("/demos/a.dem".into()), &context(), now);
+        library.update(Msg::Dialog(dialogs::Msg::Text("b".into())), &context(), now);
+        let commands = library.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
+        assert_eq!(
+            commands,
+            [Command::Request(Request::Rename {
+                path: "/demos/a.dem".into(),
+                new_path: dialogs::tests::in_demos("b.dem"),
+            })]
+        );
+
+        let commands = library.reply(
+            Reply::Renamed {
+                path: "/demos/a.dem".into(),
+                new_path: dialogs::tests::in_demos("b.dem"),
+                result: Ok(()),
+            },
+            &context(),
+            now,
+        );
+        assert!(library.dialog().is_none());
+        assert!(matches!(
+            &commands[..],
+            [
+                Command::Request(Request::Search { .. }),
+                Command::DemosChanged
+            ]
+        ));
+    }
+}

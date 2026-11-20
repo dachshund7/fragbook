@@ -68,6 +68,7 @@ pub fn main() -> ExitCode {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     gtk_app.set_accels_for_action("win.settings", &["<Control>comma"]);
+    gtk_app.set_accels_for_action("win.refresh", &["<Control>r", "F5"]);
     // One window, so closing it quits, through its close request that keeps its size
     gtk_app.set_accels_for_action("window.close", &["<Control>w", "<Control>q"]);
     // The icon X11 window managers show; Wayland's take it from the `.desktop` file. GTK finds it
@@ -125,9 +126,18 @@ fn log_panics() {
 
 fn start_services() -> Result<Services, String> {
     let cache_dir = paths::cache_dir().map_err(|error| error.to_string())?;
+    let data_dir = paths::data_dir().map_err(|error| error.to_string())?;
     let settings_path = settings::default_path().map_err(|error| error.to_string())?;
+    // Debug builds keep a library of their own, as they do with the parsed-demo cache: the
+    // analysis of each would otherwise be another version to the other
+    let library = if cfg!(debug_assertions) {
+        "library-dev.db"
+    } else {
+        "library.db"
+    };
 
-    Services::start(&cache_dir, settings_path).map_err(|error| error.to_string())
+    Services::start(&cache_dir, &data_dir.join(library), settings_path)
+        .map_err(|error| error.to_string())
 }
 
 fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<String>, state: &State) {
@@ -138,11 +148,14 @@ fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<Strin
     let mut rcon = services.rcon_status();
     let mut pause = services.analysis_pause();
     let mut progress = services.progress();
+    let mut library = services.library_revision();
+    library.borrow_and_update();
     let context = Context {
         settings: settings.borrow_and_update().clone(),
         rcon: rcon.borrow_and_update().clone(),
         pause: *pause.borrow_and_update(),
         progress: *progress.borrow_and_update(),
+        scanning: false,
     };
     let first_launch = services.is_first_launch().then(find_first_launch);
     let (app, effects) = screens::App::new(context, file, first_launch, Instant::now());
@@ -151,6 +164,7 @@ fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<Strin
     forward(services, rcon, &sender, Msg::RconStatus);
     forward(services, pause, &sender, Msg::Pause);
     forward(services, progress, &sender, Msg::Progress);
+    forward(services, library, &sender, |_revision| Msg::LibraryChanged);
 
     let mut ui = Ui::new(gtk_app, Rc::clone(services), sender);
     if let Some(aside) = services.settings_moved_aside() {

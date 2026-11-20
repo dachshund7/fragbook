@@ -1,5 +1,5 @@
-//! A demo in the list's `gio::ListStore`, with whether it's selected as a property that its row
-//! follows
+//! A demo in the list's `gio::ListStore`, with its folder's label, and whether it's selected as a
+//! property that its row follows
 
 use std::sync::Arc;
 
@@ -21,6 +21,7 @@ mod imp {
         #[property(get, set)]
         selected: Cell<bool>,
         pub demo: OnceCell<Arc<Demo>>,
+        pub folder: OnceCell<String>,
     }
 
     #[glib::object_subclass]
@@ -38,13 +39,19 @@ glib::wrapper! {
 }
 
 impl DemoItem {
-    pub fn new(demo: Arc<Demo>) -> Self {
+    pub fn new(demo: Arc<Demo>, folder: String) -> Self {
         let item: Self = glib::Object::new();
         let _set = item.imp().demo.set(demo);
+        let _set = item.imp().folder.set(folder);
         item
     }
 
     pub fn demo(&self) -> Option<&Arc<Demo>> {
         self.imp().demo.get()
+    }
+
+    /// The label of the demo's folder
+    pub fn folder(&self) -> &str {
+        self.imp().folder.get().map_or("", String::as_str)
     }
 }

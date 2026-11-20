@@ -384,7 +384,7 @@ impl DetailsView {
             ("Server", demo.server_name.clone(), true),
             (
                 "Recorded",
-                crate::demo_list::format_date(demo.birthtime),
+                crate::library::format_date(demo.birthtime),
                 false,
             ),
             ("Size", format::file_size(demo.filesize), false),

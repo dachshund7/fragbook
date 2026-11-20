@@ -50,6 +50,11 @@ actionbar.selection-mode > revealer > box {
   background-color: alpha(@accent_bg_color, 0.2);
 }
 
+/* The help on the search syntax: each example as it's typed */
+row.syntax label.title {
+  font-family: monospace;
+}
+
 .search-filter {
   border-radius: 4px;
 }

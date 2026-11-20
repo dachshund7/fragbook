@@ -19,7 +19,11 @@ use std::{
     thread,
 };
 
-use fragbook_core::{Backend, Progress, rcon};
+use fragbook_core::{
+    Backend, Progress,
+    library::{Folder, normalize_folder},
+    rcon,
+};
 use tokio::{
     runtime::{Handle, Runtime},
     sync::{oneshot, watch},
@@ -29,10 +33,11 @@ use tokio::{
 use crate::{
     autocomplete::KnownValues,
     batch::Failure,
+    list::{Listed, ListedDemo},
     progress::AnalysisPause,
     rcon_monitor::{self, RconStatus},
     request::{Reply, Request},
-    settings::{Settings, SettingsFile},
+    settings::{Settings, SettingsChange, SettingsFile},
 };
 
 /// Why [`Services::start`] failed
@@ -40,6 +45,8 @@ use crate::{
 pub enum StartError {
     #[error("could not start the runtime or the backend's threads: {0}")]
     Threads(io::Error),
+    #[error("could not open the library: {0}")]
+    Library(fragbook_core::demo::Error),
     #[error("could not read the settings in {}: {error}", path.display())]
     Settings { path: PathBuf, error: io::Error },
 }
@@ -63,22 +70,28 @@ pub struct Services {
     settings: watch::Receiver<Settings>,
     settings_moved_aside: Option<PathBuf>,
     progress: watch::Receiver<Progress>,
+    library: watch::Receiver<u64>,
     rcon: rcon_monitor::Receivers,
 }
 
 impl Services {
     /// Reads the settings from `settings_path`, and starts the backend, with its caches in
-    /// `cache_dir`, and the RCON monitor, which pauses background analysis until TF2 answers or
-    /// doesn't
+    /// `cache_dir` and its library at `library_path`, and the RCON monitor, which pauses
+    /// background analysis until TF2 answers or doesn't
     ///
     /// # Errors
-    /// If a thread can't be started, or the settings can't be read
-    pub fn start(cache_dir: &Path, settings_path: PathBuf) -> Result<Self, StartError> {
-        Self::start_with(cache_dir, settings_path, rcon_monitor::Rcon)
+    /// If a thread can't be started, the settings can't be read, or the library can't be opened
+    pub fn start(
+        cache_dir: &Path,
+        library_path: &Path,
+        settings_path: PathBuf,
+    ) -> Result<Self, StartError> {
+        Self::start_with(cache_dir, library_path, settings_path, rcon_monitor::Rcon)
     }
 
     fn start_with(
         cache_dir: &Path,
+        library_path: &Path,
         settings_path: PathBuf,
         tf2: impl rcon_monitor::Tf2,
     ) -> Result<Self, StartError> {
@@ -98,11 +111,15 @@ impl Services {
 
         let (progress_sender, progress) = watch::channel(Progress::default());
         let backend = Arc::new(
-            Backend::start(cache_dir, move |new_progress| {
+            Backend::start_with_library(cache_dir, library_path, move |new_progress| {
                 progress_sender.send_replace(new_progress);
             })
-            .map_err(StartError::Threads)?,
+            .map_err(StartError::Library)?,
         );
+        backend.set_folders(folders(&settings));
+        let library = backend
+            .library_revision()
+            .unwrap_or_else(|| watch::channel(0).1);
 
         let (settings_sender, settings_receiver) = watch::channel(settings.clone());
         // Paused before it's enabled, so that no parse starts in between
@@ -133,6 +150,7 @@ impl Services {
             settings: settings_receiver,
             settings_moved_aside,
             progress,
+            library,
             rcon,
         })
     }
@@ -207,6 +225,12 @@ impl Services {
         unchanged(&self.progress)
     }
 
+    /// Goes up whenever the library changes, by this instance or another
+    #[must_use]
+    pub fn library_revision(&self) -> watch::Receiver<u64> {
+        unchanged(&self.library)
+    }
+
     /// What the last RCON ping found
     #[must_use]
     pub fn rcon_status(&self) -> watch::Receiver<RconStatus> {
@@ -231,9 +255,68 @@ impl Services {
     pub fn run(&self, request: Request) -> JoinHandle<Reply> {
         match request {
             Request::Settings(change) => {
+                // Only an explicit removal removes a folder's demos from the library: settings
+                // that fell back to no folders mustn't empty it
+                let removed = match &change {
+                    SettingsChange::RemoveDemoDir { path } => Some(normalize_folder(path)),
+                    _ => None,
+                };
                 let update = self.update_settings(move |settings| change.apply(settings));
+                let backend = Arc::clone(&self.backend);
                 self.spawn(async move {
-                    Reply::Settings(update.await.map(drop).map_err(|error| error.to_string()))
+                    let result = update.await;
+                    if let (Ok(settings), Some(removed)) = (&result, removed) {
+                        backend.set_folders(folders(settings));
+                        backend.remove_folder(&removed);
+                    }
+                    Reply::Settings(result.map(drop).map_err(|error| error.to_string()))
+                })
+            }
+            Request::Search {
+                generation,
+                query,
+                sort,
+            } => {
+                let settings = self.settings.borrow().clone();
+                let backend = Arc::clone(&self.backend);
+                self.spawn(async move {
+                    let folders = folders(&settings);
+                    backend.set_folders(folders.clone());
+                    let result = backend
+                        .search(query, sort.key, sort.descending)
+                        .await
+                        .map(|result| listed(result, &folders))
+                        .map_err(|error| error.to_string());
+                    Reply::Search { generation, result }
+                })
+            }
+            Request::Scan => {
+                let settings = self.settings.borrow().clone();
+                let backend = Arc::clone(&self.backend);
+                self.spawn(async move {
+                    backend.set_folders(folders(&settings));
+                    Reply::Scanned(backend.scan().await.map_err(|error| error.to_string()))
+                })
+            }
+            Request::KnownValues { generation } => {
+                let labels = self
+                    .settings
+                    .borrow()
+                    .demo_dirs
+                    .iter()
+                    .map(|dir| dir.label.clone())
+                    .collect();
+                let backend = Arc::clone(&self.backend);
+                self.spawn(async move {
+                    let known = backend
+                        .known_values()
+                        .await
+                        .inspect_err(|error| log::error!("Could not read the library: {error}"))
+                        .unwrap_or_default();
+                    Reply::KnownValues {
+                        generation,
+                        values: KnownValues::new(known, labels),
+                    }
                 })
             }
             Request::Rcon { command } => {
@@ -256,29 +339,6 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
     let message = |error: fragbook_core::demo::error::Error| error.to_string();
 
     match request {
-        Request::Demos {
-            generation,
-            dir,
-            sort,
-            filters,
-        } => Reply::Demos {
-            generation,
-            result: backend
-                .get_demos_in_directory(&dir, sort.key, sort.descending, &filters)
-                .await
-                .map(Arc::from)
-                .map_err(message),
-        },
-        Request::KnownValues { generation } => Reply::KnownValues {
-            generation,
-            values: KnownValues::new(
-                backend.get_known_events().await,
-                backend.get_known_demo_names().await,
-                backend.get_known_maps().await,
-                backend.get_known_players().await,
-                backend.get_known_tags().await,
-            ),
-        },
         Request::Demo { generation, path } => Reply::Demo {
             generation,
             result: backend.get_demo(path).await.map_err(message),
@@ -287,7 +347,12 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
             generation,
             result: backend.get_demo_details(&path).await.map_err(message),
         },
-        Request::KnownTags => Reply::KnownTags(backend.get_known_tags().await),
+        Request::KnownTags => Reply::KnownTags(
+            backend
+                .known_values()
+                .await
+                .map_or_else(|_error| Vec::new(), |known| known.tags),
+        ),
         Request::SetTags { path, tags } => Reply::TagsSet {
             result: backend
                 .set_demo_tags(path.clone(), tags)
@@ -337,6 +402,15 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
         }
         // `Services::run` runs these itself, since they need more than the backend
         Request::Settings(_) => Reply::Settings(Err("not a backend request".into())),
+        Request::Search { generation, .. } => Reply::Search {
+            generation,
+            result: Err("not a backend request".into()),
+        },
+        Request::Scan => Reply::Scanned(Err("not a backend request".into())),
+        Request::KnownValues { generation } => Reply::KnownValues {
+            generation,
+            values: KnownValues::default(),
+        },
         Request::Rcon { command } => Reply::Rcon {
             command,
             result: Err("not a backend request".into()),
@@ -371,6 +445,35 @@ fn unchanged<T>(receiver: &watch::Receiver<T>) -> watch::Receiver<T> {
 
 /// Applies the settings changes from `changes` to `file`, one after another, until the queue
 /// closes, publishing the settings on `sender` and applying background analysis to `backend`
+/// The library's folders, as the settings have them
+fn folders(settings: &Settings) -> Vec<Folder> {
+    settings
+        .demo_dirs
+        .iter()
+        .map(|dir| Folder {
+            path: normalize_folder(&dir.path),
+            label: dir.label.clone(),
+        })
+        .collect()
+}
+
+/// What a search found, with the labels of its folders
+fn listed(result: fragbook_core::library::SearchResult, folders: &[Folder]) -> Listed {
+    Listed {
+        demos: result
+            .hits
+            .into_iter()
+            .map(|hit| ListedDemo {
+                demo: hit.demo,
+                folder: folders
+                    .get(hit.folder)
+                    .map_or_else(String::new, |folder| folder.label.clone()),
+            })
+            .collect(),
+        unanalysed: result.unanalysed,
+    }
+}
+
 fn write_settings(
     mut file: SettingsFile,
     changes: &mpsc::Receiver<Change>,
@@ -437,6 +540,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let services = Services::start_with(
             &dir.path().join("cache"),
+            &dir.path().join("library.db"),
             dir.path().join("settings.json"),
             Closed,
         )

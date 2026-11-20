@@ -1,12 +1,29 @@
-//! The demo list's sort menu and the text of its rows
+//! The demo list's sort menu, what a search lists, and the text of its rows
 
-use fragbook_core::demo::SortKey;
+use std::sync::Arc;
+
+use fragbook_core::demo::{Demo, SortKey};
 
 use crate::format;
 
+/// A demo of the library's list, with the label of its folder
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedDemo {
+    pub demo: Arc<Demo>,
+    pub folder: String,
+}
+
+/// What a search of the library found
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub demos: Arc<[ListedDemo]>,
+    /// The demos the search may find once they're analysed
+    pub unanalysed: usize,
+}
+
 /// Every sort key with its label, in the order of the sort menu
 pub const SORT_KEYS: [(SortKey, &str); 6] = [
-    (SortKey::Birthtime, "File creation time"),
+    (SortKey::Birthtime, "Recorded"),
     (SortKey::FileSize, "File size"),
     (SortKey::Name, "File name"),
     (SortKey::MapName, "Map name"),

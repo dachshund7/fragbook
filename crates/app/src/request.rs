@@ -9,21 +9,30 @@
 
 use std::sync::Arc;
 
-use fragbook_core::demo::{Demo, DemoEvent, Filter, analyser::GameSummary};
+use fragbook_core::{
+    demo::{Demo, DemoEvent, analyser::GameSummary},
+    search::Query,
+};
 
-use crate::{autocomplete::KnownValues, batch::Failure, list::Sort, settings::SettingsChange};
+use crate::{
+    autocomplete::KnownValues,
+    batch::Failure,
+    list::{Listed, Sort},
+    settings::SettingsChange,
+};
 
 /// A backend operation
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    /// The demos of the folder at `dir` that pass `filters`, sorted
-    Demos {
+    /// The library's demos that `query` finds, sorted
+    Search {
         generation: u64,
-        dir: String,
+        query: Query,
         sort: Sort,
-        filters: Vec<Filter>,
     },
-    /// The values the search field completes, from every demo listed so far
+    /// Lists the library's folders, and brings the library up to date with them
+    Scan,
+    /// The values the search field completes, from the library
     KnownValues {
         generation: u64,
     },
@@ -37,7 +46,7 @@ pub enum Request {
         generation: u64,
         path: String,
     },
-    /// The tags of every demo listed so far
+    /// The tags of the library's demos
     KnownTags,
     SetTags {
         path: String,
@@ -74,10 +83,11 @@ pub enum Request {
 /// What a [`Request`] returned. Errors are their messages, which the screens show.
 #[derive(Clone, Debug)]
 pub enum Reply {
-    Demos {
+    Search {
         generation: u64,
-        result: Result<Arc<[Arc<Demo>]>, String>,
+        result: Result<Listed, String>,
     },
+    Scanned(Result<(), String>),
     KnownValues {
         generation: u64,
         values: KnownValues,
@@ -125,10 +135,11 @@ impl Request {
     pub fn failed(self, error: &str) -> Reply {
         let error = error.to_owned();
         match self {
-            Self::Demos { generation, .. } => Reply::Demos {
+            Self::Search { generation, .. } => Reply::Search {
                 generation,
                 result: Err(error),
             },
+            Self::Scan => Reply::Scanned(Err(error)),
             Self::KnownValues { generation } => Reply::KnownValues {
                 generation,
                 values: KnownValues::default(),

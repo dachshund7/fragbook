@@ -1,8 +1,9 @@
-//! The demos of one folder
+//! The library: the demos of every folder the user added
 //!
 //! The list is a `gtk::ListView` over a `gio::ListStore` of [`DemoItem`]s. A new list replaces
-//! only the items between the unchanged ends, so GTK keeps the rows and the scroll position
-//! around them. Rows follow their item's `selected` property.
+//! only the items between the ends it shares with the old one, compared by value, since each
+//! search reads the demos anew, so GTK keeps the rows and the scroll position around them. Rows
+//! follow their item's `selected` property.
 //!
 //! Rows say how long ago their demo was recorded, so a timer brings the rows the list has built
 //! up to date every minute.
@@ -18,11 +19,10 @@ use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
     format,
-    list::{self, SORT_KEYS, Sort},
+    list::{self, ListedDemo, SORT_KEYS, Sort},
     screens::{
-        Context, Msg, PageId, PageMsg,
-        demo_list::{self, DemoList},
-        dialogs as dialog_model,
+        Context, Msg, PageId, PageMsg, dialogs as dialog_model,
+        library::{self, Empty, Library},
     },
     selection::Selection,
 };
@@ -42,12 +42,14 @@ mod imp {
     use gtk::{CompositeTemplate, glib};
 
     #[derive(CompositeTemplate, Default)]
-    #[template(resource = "/io/github/dachshund7/Fragbook/ui/demo-list.ui")]
-    pub struct DemoListPage {
+    #[template(resource = "/io/github/dachshund7/Fragbook/ui/library.ui")]
+    pub struct LibraryPage {
         #[template_child]
         pub header_end: gtk::TemplateChild<crate::header::HeaderEnd>,
         #[template_child]
         pub search: gtk::TemplateChild<gtk::Entry>,
+        #[template_child]
+        pub banner: gtk::TemplateChild<adw::Banner>,
         #[template_child]
         pub sort_button: gtk::TemplateChild<gtk::MenuButton>,
         #[template_child]
@@ -56,6 +58,8 @@ mod imp {
         pub error_page: gtk::TemplateChild<adw::StatusPage>,
         #[template_child]
         pub empty_page: gtk::TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub add_folder: gtk::TemplateChild<gtk::Button>,
         #[template_child]
         pub list_view: gtk::TemplateChild<gtk::ListView>,
         #[template_child]
@@ -67,6 +71,8 @@ mod imp {
         #[template_child]
         pub progress: gtk::TemplateChild<gtk::Label>,
         #[template_child]
+        pub unanalysed: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
         pub select_all: gtk::TemplateChild<gtk::Button>,
         #[template_child]
         pub tag_selected: gtk::TemplateChild<gtk::Button>,
@@ -77,9 +83,9 @@ mod imp {
     }
 
     #[glib::object_subclass]
-    impl ObjectSubclass for DemoListPage {
-        const NAME: &'static str = "FragbookDemoListPage";
-        type Type = super::DemoListPage;
+    impl ObjectSubclass for LibraryPage {
+        const NAME: &'static str = "FragbookLibraryPage";
+        type Type = super::LibraryPage;
         type ParentType = adw::NavigationPage;
 
         fn class_init(class: &mut Self::Class) {
@@ -92,9 +98,9 @@ mod imp {
         }
     }
 
-    impl ObjectImpl for DemoListPage {}
-    impl WidgetImpl for DemoListPage {}
-    impl NavigationPageImpl for DemoListPage {}
+    impl ObjectImpl for LibraryPage {}
+    impl WidgetImpl for LibraryPage {}
+    impl NavigationPageImpl for LibraryPage {}
 
     #[derive(CompositeTemplate, Default)]
     #[template(resource = "/io/github/dachshund7/Fragbook/ui/demo-row.ui")]
@@ -123,6 +129,8 @@ mod imp {
         pub menu: gtk::TemplateChild<gtk::MenuButton>,
         /// The item shown, and its `notify::selected` handler
         pub bound: std::cell::RefCell<Option<(super::DemoItem, glib::SignalHandlerId)>>,
+        /// The folder the row shows, if it shows one
+        pub folder: std::cell::RefCell<Option<String>>,
     }
 
     #[glib::object_subclass]
@@ -146,7 +154,7 @@ mod imp {
 }
 
 glib::wrapper! {
-    pub struct DemoListPage(ObjectSubclass<imp::DemoListPage>)
+    pub struct LibraryPage(ObjectSubclass<imp::LibraryPage>)
         @extends adw::NavigationPage, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
@@ -158,7 +166,8 @@ glib::wrapper! {
 }
 
 impl DemoRow {
-    fn bind(&self, item: &DemoItem, images: &Images) {
+    /// Shows `item`, with its folder if `shows_folder`
+    fn bind(&self, item: &DemoItem, images: &Images, shows_folder: bool) {
         let imp = self.imp();
         let Some(demo) = item.demo() else {
             return;
@@ -179,7 +188,9 @@ impl DemoRow {
         imp.client.set_visible(!demo.is_stv);
         imp.time
             .set_tooltip_text(Some(&format!("Recorded {}", format_date(demo.birthtime))));
-        show_time(&imp.time, demo, unix_now());
+        let folder = shows_folder.then(|| item.folder().to_owned());
+        show_time(&imp.time, demo, folder.as_deref(), unix_now());
+        imp.folder.replace(folder);
 
         while let Some(child) = imp.tags.first_child() {
             imp.tags.remove(&child);
@@ -242,7 +253,8 @@ impl DemoRow {
             .as_ref()
             .and_then(|(item, _)| item.demo().cloned());
         if let Some(demo) = demo {
-            show_time(&imp.time, &demo, now);
+            let folder = imp.folder.borrow().clone();
+            show_time(&imp.time, &demo, folder.as_deref(), now);
         }
     }
 
@@ -258,13 +270,18 @@ impl DemoRow {
     }
 }
 
-/// How long ago the demo was recorded, and its playing time
-fn show_time(label: &gtk::Label, demo: &Demo, now: u64) {
-    label.set_label(&format!(
+/// How long ago the demo was recorded, its playing time, and its folder if there's one to show
+fn show_time(label: &gtk::Label, demo: &Demo, folder: Option<&str>, now: u64) {
+    let mut text = format!(
         "{} · {}",
         format::time_ago(demo.birthtime, now),
         format::duration(f64::from(demo.playback_time))
-    ));
+    );
+    if let Some(folder) = folder {
+        text.push_str(" · ");
+        text.push_str(folder);
+    }
+    label.set_label(&text);
 }
 
 /// The time in seconds since the Unix epoch, as `Demo::birthtime` counts it
@@ -343,21 +360,23 @@ struct Emit {
 }
 
 impl Emit {
-    fn send(&self, msg: demo_list::Msg) {
+    fn send(&self, msg: library::Msg) {
         // Only fails once the loop has ended, with the window
         let _closed = self
             .sender
-            .try_send(Msg::Page(self.page, PageMsg::DemoList(msg)));
+            .try_send(Msg::Page(self.page, PageMsg::Library(msg)));
     }
 }
 
 /// The page and what it shows
-pub struct DemoListView {
-    page: DemoListPage,
+pub struct LibraryView {
+    page: LibraryPage,
     search: Search,
     store: gio::ListStore,
     /// The demos in the store
-    shown: Arc<[Arc<Demo>]>,
+    shown: Arc<[ListedDemo]>,
+    /// Whether rows show their folder, which they do with more than one folder
+    shows_folders: Rc<Cell<bool>>,
     /// The revision of the list the store holds, for selection clicks
     revision: Rc<Cell<u64>>,
     shown_selection: Option<Selection>,
@@ -369,7 +388,7 @@ pub struct DemoListView {
     time_updates: Option<glib::SourceId>,
 }
 
-impl Drop for DemoListView {
+impl Drop for LibraryView {
     fn drop(&mut self) {
         if let Some(source) = self.time_updates.take() {
             source.remove();
@@ -377,10 +396,9 @@ impl Drop for DemoListView {
     }
 }
 
-impl DemoListView {
-    pub fn new(id: PageId, list: &DemoList, sender: Sender<Msg>, images: &Rc<Images>) -> Self {
-        let page: DemoListPage = glib::Object::new();
-        page.set_title(&list.dir().label);
+impl LibraryView {
+    pub fn new(id: PageId, sender: Sender<Msg>, images: &Rc<Images>) -> Self {
+        let page: LibraryPage = glib::Object::new();
         let imp = page.imp();
         let emit = Emit { sender, page: id };
 
@@ -388,9 +406,9 @@ impl DemoListView {
             let emit = emit.clone();
             move |event| {
                 emit.send(match event {
-                    search::Event::Edited { text, caret } => demo_list::Msg::Edited { text, caret },
+                    search::Event::Edited { text, caret } => library::Msg::Edited { text, caret },
                     search::Event::Suggest { revision, index } => {
-                        demo_list::Msg::Suggest { revision, index }
+                        library::Msg::Suggest { revision, index }
                     }
                 });
             }
@@ -398,11 +416,17 @@ impl DemoListView {
 
         let store = gio::ListStore::new::<DemoItem>();
         let revision = Rc::new(Cell::new(0));
+        let shows_folders = Rc::new(Cell::new(false));
         let rows = Rc::new(RefCell::new(Vec::new()));
         imp.list_view
             .set_model(Some(&gtk::NoSelection::new(Some(store.clone()))));
-        imp.list_view
-            .set_factory(Some(&factory(&emit, &revision, &rows, images)));
+        imp.list_view.set_factory(Some(&factory(
+            &emit,
+            &revision,
+            &shows_folders,
+            &rows,
+            images,
+        )));
         let time_updates = glib::timeout_add_seconds_local(60, move || {
             // Not borrowed while the labels change, in case GTK builds a row meanwhile
             let live: Vec<DemoRow> = {
@@ -423,7 +447,7 @@ impl DemoListView {
                 if let Some(demo) = store.item(position).and_downcast::<DemoItem>()
                     && let Some(demo) = demo.demo()
                 {
-                    emit.send(demo_list::Msg::Open(demo.path.clone()));
+                    emit.send(library::Msg::Open(demo.path.clone()));
                 }
             }
         });
@@ -433,7 +457,7 @@ impl DemoListView {
 
         let send_dialog: Rc<dyn Fn(dialog_model::Msg)> = Rc::new({
             let emit = emit.clone();
-            move |msg| emit.send(demo_list::Msg::Dialog(msg))
+            move |msg| emit.send(library::Msg::Dialog(msg))
         });
 
         Self {
@@ -441,6 +465,7 @@ impl DemoListView {
             search,
             store,
             shown: Arc::new([]),
+            shows_folders,
             revision,
             shown_selection: None,
             sort_key,
@@ -470,38 +495,64 @@ impl DemoListView {
         self.search.set_text(text, caret);
     }
 
-    pub fn render(&mut self, list: &DemoList, context: &Context) {
+    pub fn render(&mut self, list: &Library, context: &Context) {
         let imp = self.page.imp();
 
         self.search.render(
-            list.tokens(),
+            list.highlights(),
+            list.typed_problems(),
             list.suggestions(),
             list.suggestions_revision(),
         );
         self.render_sort(list.sort());
+        match list.problem() {
+            Some(problem) => {
+                imp.banner.set_title(&problem.message());
+                imp.banner.set_revealed(true);
+            }
+            None => imp.banner.set_revealed(false),
+        }
 
         let visible = if let Some(error) = list.error() {
             imp.error_page
                 .set_description(Some(&glib::markup_escape_text(error)));
             "error"
-        } else if list.revision() == 0 {
-            "loading"
-        } else if list.demos().is_empty() {
-            imp.empty_page
-                .set_description(Some(if list.tokens().is_empty() {
-                    "This folder has no demos"
-                } else {
-                    "No demos match the search"
-                }));
-            "empty"
         } else {
-            "list"
+            match list.empty(context) {
+                None if list.revision() == 0 => "loading",
+                None => "list",
+                Some(Empty::Scanning) => "loading",
+                Some(empty) => {
+                    let (title, description) = match empty {
+                        Empty::NoFolders => {
+                            ("No Demo Folders", "Add the folders where you keep demos")
+                        }
+                        Empty::NoDemos => ("No Demos", "The demo folders have no demos yet"),
+                        Empty::NoMatches | Empty::Scanning => {
+                            ("No Demos Found", "No demos match the search")
+                        }
+                    };
+                    imp.empty_page.set_title(title);
+                    imp.empty_page.set_description(Some(description));
+                    imp.add_folder.set_visible(empty == Empty::NoFolders);
+                    "empty"
+                }
+            }
         };
         imp.stack.set_visible_child_name(visible);
 
-        if !Arc::ptr_eq(&self.shown, list.demos()) {
-            splice(&self.store, &self.shown, list.demos());
-            self.shown = Arc::clone(list.demos());
+        // Rows show their folder or not as they're bound, so a change binds them all again
+        let shows_folders = Library::shows_folders(context);
+        if shows_folders != self.shows_folders.get() {
+            self.shows_folders.set(shows_folders);
+            self.store.remove_all();
+            self.shown = Arc::new([]);
+        }
+        if self.shown != *list.listed() {
+            splice(&self.store, &self.shown, list.listed());
+            self.shown = Arc::clone(list.listed());
+            // New items start unselected
+            self.shown_selection = None;
         }
         self.revision.set(list.revision());
         if self.shown_selection.as_ref() != Some(list.selection()) {
@@ -551,7 +602,7 @@ impl DemoListView {
             });
     }
 
-    fn render_bottom_bar(&self, list: &DemoList, context: &Context) {
+    fn render_bottom_bar(&self, list: &Library, context: &Context) {
         let imp = self.page.imp();
         let totals = list.totals();
         let selecting = list.selection().is_active();
@@ -563,6 +614,11 @@ impl DemoListView {
         imp.progress
             .set_label(progress.as_deref().unwrap_or_default());
         imp.progress.set_visible(progress.is_some());
+        let unanalysed = list.unanalysed_text(context);
+        imp.unanalysed
+            .set_label(unanalysed.as_deref().unwrap_or_default());
+        imp.unanalysed.set_tooltip_text(unanalysed.as_deref());
+        imp.unanalysed.set_visible(unanalysed.is_some());
 
         if list.selection().all_selected() {
             imp.select_all.set_label("_Deselect All");
@@ -584,11 +640,11 @@ impl DemoListView {
 }
 
 /// Replaces the items of `store`, which shows `old`, between the ends that `new` shares with it
-fn splice(store: &gio::ListStore, old: &[Arc<Demo>], new: &[Arc<Demo>]) {
+fn splice(store: &gio::ListStore, old: &[ListedDemo], new: &[ListedDemo]) {
     let prefix = old
         .iter()
         .zip(new)
-        .take_while(|(old, new)| Arc::ptr_eq(old, new))
+        .take_while(|(old, new)| old == new)
         .count();
     let (old_rest, new_rest) = (
         old.get(prefix..).unwrap_or_default(),
@@ -598,7 +654,7 @@ fn splice(store: &gio::ListStore, old: &[Arc<Demo>], new: &[Arc<Demo>]) {
         .iter()
         .rev()
         .zip(new_rest.iter().rev())
-        .take_while(|(old, new)| Arc::ptr_eq(old, new))
+        .take_while(|(old, new)| old == new)
         .count();
 
     let removed = old_rest.len() - suffix;
@@ -606,7 +662,7 @@ fn splice(store: &gio::ListStore, old: &[Arc<Demo>], new: &[Arc<Demo>]) {
         .get(..new_rest.len() - suffix)
         .unwrap_or_default()
         .iter()
-        .map(|demo| DemoItem::new(Arc::clone(demo)))
+        .map(|listed| DemoItem::new(Arc::clone(&listed.demo), listed.folder.clone()))
         .collect();
     store.splice(
         u32::try_from(prefix).unwrap_or(u32::MAX),
@@ -619,6 +675,7 @@ fn splice(store: &gio::ListStore, old: &[Arc<Demo>], new: &[Arc<Demo>]) {
 fn factory(
     emit: &Emit,
     revision: &Rc<Cell<u64>>,
+    shows_folders: &Rc<Cell<bool>>,
     rows: &Rc<RefCell<Vec<glib::WeakRef<DemoRow>>>>,
     images: &Rc<Images>,
 ) -> gtk::SignalListItemFactory {
@@ -653,7 +710,7 @@ fn factory(
                     let shift = gesture
                         .current_event_state()
                         .contains(gdk::ModifierType::SHIFT_MASK);
-                    emit.send(demo_list::Msg::Select {
+                    emit.send(library::Msg::Select {
                         revision: revision.get(),
                         index,
                         shift,
@@ -667,6 +724,7 @@ fn factory(
     });
     factory.connect_bind({
         let images = Rc::clone(images);
+        let shows_folders = Rc::clone(shows_folders);
         move |_factory, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
                 return;
@@ -675,7 +733,7 @@ fn factory(
                 item.child().and_downcast::<DemoRow>(),
                 item.item().and_downcast::<DemoItem>(),
             ) {
-                row.bind(&demo, &images);
+                row.bind(&demo, &images, shows_folders.get());
             }
         }
     });
@@ -692,22 +750,21 @@ fn factory(
 }
 
 /// A message about the demo at a path
-type WithPath = fn(String) -> demo_list::Msg;
+type WithPath = fn(String) -> library::Msg;
 
 /// Installs the page's `list.*` actions, and returns the two that hold the sort
 fn add_actions(
-    page: &DemoListPage,
+    page: &LibraryPage,
     emit: &Emit,
     revision: &Rc<Cell<u64>>,
 ) -> (gio::SimpleAction, gio::SimpleAction) {
     let actions = gio::SimpleActionGroup::new();
 
     for (name, msg) in [
-        ("open-folder", demo_list::Msg::OpenFolder),
-        ("retry", demo_list::Msg::Retry),
-        ("deselect-all", demo_list::Msg::DeselectAll),
-        ("tag-selected", demo_list::Msg::TagSelected),
-        ("delete-selected", demo_list::Msg::DeleteSelected),
+        ("retry", library::Msg::Retry),
+        ("deselect-all", library::Msg::DeselectAll),
+        ("tag-selected", library::Msg::TagSelected),
+        ("delete-selected", library::Msg::DeleteSelected),
     ] {
         let action = gio::SimpleAction::new(name, None);
         let emit = emit.clone();
@@ -721,7 +778,7 @@ fn add_actions(
         let emit = emit.clone();
         let revision = Rc::clone(revision);
         move |_action, _parameter| {
-            emit.send(demo_list::Msg::SelectAll {
+            emit.send(library::Msg::SelectAll {
                 revision: revision.get(),
             });
         }
@@ -729,10 +786,10 @@ fn add_actions(
     actions.add_action(&select_all);
 
     let with_path: [(&str, WithPath); 4] = [
-        ("play", demo_list::Msg::Play),
-        ("show-in-folder", demo_list::Msg::ShowInFolder),
-        ("rename", demo_list::Msg::Rename),
-        ("delete", demo_list::Msg::Delete),
+        ("play", library::Msg::Play),
+        ("show-in-folder", library::Msg::ShowInFolder),
+        ("rename", library::Msg::Rename),
+        ("delete", library::Msg::Delete),
     ];
     for (name, msg) in with_path {
         let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
@@ -763,7 +820,7 @@ fn add_actions(
                 .and_then(u32::from_variant)
                 .and_then(|index| SORT_KEYS.get(usize::try_from(index).ok()?));
             if let Some((key, _label)) = key {
-                emit.send(demo_list::Msg::Sort(Sort {
+                emit.send(library::Msg::Sort(Sort {
                     key: *key,
                     descending: descending
                         .state()
@@ -784,7 +841,7 @@ fn add_actions(
             if let (Some((key, _label)), Some(descending)) =
                 (key, parameter.and_then(bool::from_variant))
             {
-                emit.send(demo_list::Msg::Sort(Sort {
+                emit.send(library::Msg::Sort(Sort {
                     key: *key,
                     descending,
                 }));

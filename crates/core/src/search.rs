@@ -36,6 +36,38 @@ use values::{DateRange, NumberRange};
 /// How deep parentheses can go
 const MAX_DEPTH: usize = 64;
 
+/// A word of a search's text, as the search reads it, for completions
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Word {
+    /// In bytes of the text
+    pub range: Range<usize>,
+    /// `AND`, `OR` or `NOT`, rather than a term
+    pub is_keyword: bool,
+}
+
+/// The words of `text`: terms, with their fields and values, and the keywords between them, but
+/// not the parentheses and the `-` before a term
+#[must_use]
+pub fn words(text: &str) -> Vec<Word> {
+    lexer::tokens(text)
+        .into_iter()
+        .filter_map(|spanned| match spanned.token {
+            lexer::Token::Word(_) => Some(Word {
+                range: spanned.span,
+                is_keyword: false,
+            }),
+            lexer::Token::And | lexer::Token::Or | lexer::Token::Not => Some(Word {
+                range: spanned.span,
+                is_keyword: true,
+            }),
+            lexer::Token::Open
+            | lexer::Token::Close
+            | lexer::Token::Minus
+            | lexer::Token::LoneMinus => None,
+        })
+        .collect()
+}
+
 /// A parsed search
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {

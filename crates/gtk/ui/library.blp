@@ -1,7 +1,9 @@
 using Gtk 4.0;
 using Adw 1;
 
-template $FragbookDemoListPage: Adw.NavigationPage {
+template $FragbookLibraryPage: Adw.NavigationPage {
+  title: "Demos";
+
   child: Adw.ToolbarView {
     [top]
     Adw.HeaderBar {
@@ -24,13 +26,15 @@ template $FragbookDemoListPage: Adw.NavigationPage {
         icon-name: "view-sort-descending-symbolic";
         tooltip-text: "Sort";
       }
+    }
 
-      [end]
-      Gtk.Button {
-        icon-name: "folder-open-symbolic";
-        tooltip-text: "Open Folder";
-        action-name: "list.open-folder";
-      }
+    // What the search's error or hint is, half a second after the last edit, as the search
+    [top]
+    Adw.Banner banner {
+      // The messages quote the syntax, which has < and >
+      use-markup: false;
+      button-label: "Search _Syntax";
+      action-name: "win.search-syntax";
     }
 
     content: Gtk.Stack stack {
@@ -51,7 +55,7 @@ template $FragbookDemoListPage: Adw.NavigationPage {
 
         child: Adw.StatusPage error_page {
           icon-name: "dialog-error-symbolic";
-          title: "Could Not List the Demos";
+          title: "Could Not Search the Demos";
 
           child: Gtk.Button {
             label: "_Try Again";
@@ -72,6 +76,18 @@ template $FragbookDemoListPage: Adw.NavigationPage {
         child: Adw.StatusPage empty_page {
           icon-name: "folder-symbolic";
           title: "No Demos";
+
+          child: Gtk.Button add_folder {
+            label: "_Add Demo Folder";
+            use-underline: true;
+            halign: center;
+            action-name: "win.add-folder";
+
+            styles [
+              "pill",
+              "suggested-action",
+            ]
+          };
         };
       }
 
@@ -106,6 +122,17 @@ template $FragbookDemoListPage: Adw.NavigationPage {
 
       [start]
       Gtk.Label progress {
+        styles [
+          "dim-label",
+        ]
+      }
+
+      // Long, so ellipsized, with the whole of it as its tooltip
+      [start]
+      Gtk.Label unanalysed {
+        ellipsize: end;
+        max-width-chars: 60;
+
         styles [
           "dim-label",
         ]

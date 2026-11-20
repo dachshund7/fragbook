@@ -1,7 +1,8 @@
 //! The demo list's selection, by index into the list as it's shown
 //!
-//! Indices only hold for one list, so the selection is cleared whenever the list changes: a new
-//! sort, a new filter, any change to a demo.
+//! Indices only hold for one list, so a new list carries the selection over by path
+//! ([`Selection::carried`]): the library's list is searched again whenever the library changes,
+//! as while background analysis runs.
 
 use std::sync::Arc;
 
@@ -88,6 +89,28 @@ impl Selection {
 
         // A range that ends selection mode doesn't leave an anchor behind
         self.anchor = self.is_active().then_some(index);
+    }
+
+    /// The selection of `old`, a list of `old_demos`, in the list `new_demos`: the same demos, by
+    /// path, with the anchor on the same one if it's still listed
+    #[must_use]
+    pub fn carried(&self, old_demos: &[Arc<Demo>], new_demos: &[Arc<Demo>]) -> Self {
+        let selected: std::collections::HashSet<&str> = self
+            .indices()
+            .filter_map(|index| old_demos.get(index))
+            .map(|demo| demo.path.as_str())
+            .collect();
+        let anchor = self
+            .anchor
+            .and_then(|anchor| old_demos.get(anchor))
+            .and_then(|demo| new_demos.iter().position(|new| new.path == demo.path));
+        Self {
+            selected: new_demos
+                .iter()
+                .map(|demo| selected.contains(demo.path.as_str()))
+                .collect(),
+            anchor,
+        }
     }
 
     pub fn select_all(&mut self) {

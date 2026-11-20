@@ -558,6 +558,44 @@ pub fn settings_moved_aside(path: &std::path::Path, parent: &gtk::Widget) {
 }
 
 /// The about dialog
+/// The help on the search syntax, which says when it's closed
+pub fn search_syntax(parent: &gtk::Widget, on_closed: impl Fn() + 'static) -> adw::Dialog {
+    let page = adw::PreferencesPage::new();
+    for section in fragbook_app::screens::search_syntax::sections() {
+        // Both are markup, and the examples have < and >
+        let group = adw::PreferencesGroup::builder()
+            .title(gtk::glib::markup_escape_text(section.title))
+            .description(gtk::glib::markup_escape_text(section.description))
+            .build();
+        for row in section.rows {
+            group.add(
+                &adw::ActionRow::builder()
+                    .title(&row.syntax)
+                    .subtitle(&row.description)
+                    .use_markup(false)
+                    .title_selectable(true)
+                    .activatable(false)
+                    .css_classes(["syntax"])
+                    .build(),
+            );
+        }
+        page.add(&group);
+    }
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(&page));
+
+    let dialog = adw::Dialog::builder()
+        .title("Search Syntax")
+        .content_width(600)
+        .content_height(640)
+        .child(&view)
+        .build();
+    dialog.connect_closed(move |_dialog| on_closed());
+    dialog.present(Some(parent));
+    dialog
+}
+
 pub fn about(parent: &gtk::Widget) {
     let dialog = adw::AboutDialog::builder()
         .application_name("Fragbook")

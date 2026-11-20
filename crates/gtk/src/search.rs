@@ -4,6 +4,10 @@
 //! The entry owns its text and caret. It reports both on every change, and is only set when a
 //! completion is applied.
 //!
+//! The popover opens when the user asks for it: an edit, a click in the entry, or the Down
+//! arrow. Focus alone doesn't open it, since the entry has the focus whenever the window opens
+//! or comes back, and the popover would cover the list. Escape and leaving the entry close it.
+//!
 //! Nothing is highlighted in the popover until an arrow key moves there, so Return and Tab do
 //! what they always do until then. A completion is reported with the revision of the list it
 //! was chosen from.
@@ -39,8 +43,8 @@ pub struct Search {
     suggestion_list: gtk::ListBox,
     nothing_found: gtk::Label,
     focus: gtk::EventControllerFocus,
-    /// Hidden with Escape until the next edit
-    dismissed: Rc<Cell<bool>>,
+    /// Whether the user asked for the popover since the entry got the focus or Escape closed it
+    wanted: Rc<Cell<bool>>,
     /// What the text shows as syntax, and the spans of its errors
     shown: (Vec<Highlight>, Vec<Problem>),
     shown_suggestions: Rc<RefCell<Vec<Suggestion>>>,
@@ -67,44 +71,61 @@ impl Search {
             move |_entry| popover.unparent()
         });
 
-        let dismissed = Rc::new(Cell::new(false));
+        let wanted = Rc::new(Cell::new(false));
         let shown_suggestions = Rc::new(RefCell::new(Vec::new()));
         let revision = Rc::new(Cell::new(0));
 
         let report = {
             let on_event = on_event.clone();
-            let dismissed = Rc::clone(&dismissed);
             move |entry: &gtk::Entry| {
                 let text = entry.text().to_string();
                 let caret = usize::try_from(entry.position()).unwrap_or_default();
                 let caret = text::char_to_byte(&text, caret);
-                dismissed.set(false);
                 on_event(Event::Edited { text, caret });
             }
         };
-        entry.connect_changed(report.clone());
-        entry.connect_notify_local(Some("cursor-position"), move |entry, _| report(entry));
-
-        let focus = gtk::EventControllerFocus::new();
-        focus.connect_enter({
-            let popover = popover.clone();
-            let dismissed = Rc::clone(&dismissed);
-            move |_controller| {
-                if !dismissed.get() {
-                    popover.popup();
-                }
+        // The render that follows the report opens the popover. A caret that moves alone, as
+        // when the focus comes back and the text is selected, doesn't ask for it.
+        entry.connect_changed({
+            let report = report.clone();
+            let wanted = Rc::clone(&wanted);
+            move |entry| {
+                wanted.set(true);
+                report(entry);
             }
         });
+        entry.connect_notify_local(Some("cursor-position"), move |entry, _| report(entry));
+
+        // In the capture phase, as the entry's text claims the clicks it gets. A click that
+        // doesn't move the caret reports nothing, so it opens the popover itself.
+        let click = gtk::GestureClick::builder()
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        click.connect_pressed({
+            let popover = popover.clone();
+            let wanted = Rc::clone(&wanted);
+            move |_gesture, _presses, _x, _y| {
+                wanted.set(true);
+                popover.popup();
+            }
+        });
+        entry.add_controller(click);
+
+        let focus = gtk::EventControllerFocus::new();
         focus.connect_leave({
             let popover = popover.clone();
-            move |_controller| popover.popdown()
+            let wanted = Rc::clone(&wanted);
+            move |_controller| {
+                wanted.set(false);
+                popover.popdown();
+            }
         });
         entry.add_controller(focus.clone());
 
         entry.add_controller(keys(
             &popover,
             &suggestion_list,
-            &dismissed,
+            &wanted,
             &revision,
             on_event.clone(),
         ));
@@ -127,7 +148,7 @@ impl Search {
             popover,
             suggestion_list,
             nothing_found,
-            dismissed,
+            wanted,
             shown: (Vec::new(), Vec::new()),
             shown_suggestions,
             revision,
@@ -162,7 +183,7 @@ impl Search {
             *self.shown_suggestions.borrow_mut() = suggestions.to_vec();
         }
 
-        if self.focus.contains_focus() && !self.dismissed.get() {
+        if self.focus.contains_focus() && self.wanted.get() {
             self.popover.popup();
         }
     }
@@ -175,12 +196,12 @@ impl Search {
     }
 }
 
-/// The entry's keys while the popover is open: the arrows move through the suggestions, Return
-/// and Tab apply the one they chose, and Escape hides the popover
+/// The entry's keys: Down opens the popover, and while it's open the arrows move through the
+/// suggestions, Return and Tab apply the one they chose, and Escape closes it
 fn keys(
     popover: &gtk::Popover,
     suggestion_list: &gtk::ListBox,
-    dismissed: &Rc<Cell<bool>>,
+    wanted: &Rc<Cell<bool>>,
     revision: &Rc<Cell<u64>>,
     on_event: impl Fn(Event) + 'static,
 ) -> gtk::EventControllerKey {
@@ -189,11 +210,16 @@ fn keys(
     keys.connect_key_pressed({
         let popover = popover.clone();
         let list = suggestion_list.clone();
-        let dismissed = Rc::clone(dismissed);
+        let wanted = Rc::clone(wanted);
         let revision = Rc::clone(revision);
         move |_controller, key, _code, _modifiers| {
             if !popover.is_visible() {
-                return glib::Propagation::Proceed;
+                if key != gdk::Key::Down {
+                    return glib::Propagation::Proceed;
+                }
+                wanted.set(true);
+                popover.popup();
+                return glib::Propagation::Stop;
             }
             let selected = list.selected_row().map(|row| row.index());
             match key {
@@ -215,7 +241,7 @@ fn keys(
                     });
                 }
                 gdk::Key::Escape => {
-                    dismissed.set(true);
+                    wanted.set(false);
                     popover.popdown();
                 }
                 _ => return glib::Propagation::Proceed,

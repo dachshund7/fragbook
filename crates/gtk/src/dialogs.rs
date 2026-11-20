@@ -557,7 +557,6 @@ pub fn settings_moved_aside(path: &std::path::Path, parent: &gtk::Widget) {
     dialog.present(Some(parent));
 }
 
-/// The about dialog
 /// The help on the search syntax, which says when it's closed
 pub fn search_syntax(parent: &gtk::Widget, on_closed: impl Fn() + 'static) -> adw::Dialog {
     let page = adw::PreferencesPage::new();
@@ -596,6 +595,7 @@ pub fn search_syntax(parent: &gtk::Widget, on_closed: impl Fn() + 'static) -> ad
     dialog
 }
 
+/// The about dialog
 pub fn about(parent: &gtk::Widget) {
     let dialog = adw::AboutDialog::builder()
         .application_name("Fragbook")

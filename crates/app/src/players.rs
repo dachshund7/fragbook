@@ -1,6 +1,8 @@
 //! The details view's players tab: the teams, a player's classes, and their scoreboards
 
-use fragbook_core::demo::analyser::{Class, GameSummary, PlayerSummary, Scoreboard, Team};
+use fragbook_core::demo::analyser::{
+    Class, GameSummary, MIN_CLASS_SECONDS, PlayerSummary, Scoreboard, Team, tick_seconds,
+};
 
 use crate::format;
 
@@ -133,7 +135,7 @@ pub struct ClassTime {
 /// second or less are left out, but count towards the total that the fractions divide.
 #[must_use]
 pub fn class_times(player: &PlayerSummary, interval_per_tick: f32) -> Vec<ClassTime> {
-    let interval_per_tick = decimal_f64(interval_per_tick);
+    let interval_per_tick = tick_seconds(interval_per_tick);
     // Saturating: the values come from a cache entry, which could be garbage that decodes
     let total = player
         .time_on_class
@@ -144,7 +146,7 @@ pub fn class_times(player: &PlayerSummary, interval_per_tick: f32) -> Vec<ClassT
         .into_iter()
         .zip(player.time_on_class)
         // Some demos have classes played for less than a second
-        .filter(|&(_class, ticks)| as_f64(ticks) * interval_per_tick > 1.0)
+        .filter(|&(_class, ticks)| as_f64(ticks) * interval_per_tick > MIN_CLASS_SECONDS)
         .collect();
     classes.sort_by_key(|&(_class, ticks)| std::cmp::Reverse(ticks));
 
@@ -160,15 +162,6 @@ pub fn class_times(player: &PlayerSummary, interval_per_tick: f32) -> Vec<ClassT
             ),
         })
         .collect()
-}
-
-/// `value` as the decimal it stands for: `0.015` for `0.015f32`, which is `0.01499999966…`, and
-/// would put 4000 ticks at 59.99 seconds. JSON passed the shortest decimal to the old UI, too.
-fn decimal_f64(value: f32) -> f64 {
-    value
-        .to_string()
-        .parse()
-        .unwrap_or_else(|_| f64::from(value))
 }
 
 #[expect(

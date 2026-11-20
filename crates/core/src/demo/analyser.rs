@@ -59,7 +59,26 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyser's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYSER_VERSION: u32 = 5;
+pub(crate) const ANALYSER_VERSION: u32 = 6;
+
+/// The least time a class must be played for to count as played, in seconds: some demos have
+/// classes played for less. The players tab and the search's `class:` both go by it.
+pub const MIN_CLASS_SECONDS: f64 = 1.0;
+
+/// The most names kept of a player, so that one renaming every second can't make the summary
+/// huge
+const MAX_NAMES: usize = 16;
+
+/// A tick of `interval_per_tick` seconds as the decimal it stands for: `0.015` for `0.015f32`,
+/// which is `0.01499999966…`, and would put 4000 ticks at 59.99 seconds. JSON passed the shortest
+/// decimal to the old UI, too.
+#[must_use]
+pub fn tick_seconds(interval_per_tick: f32) -> f64 {
+    interval_per_tick
+        .to_string()
+        .parse()
+        .unwrap_or_else(|_| f64::from(interval_per_tick))
+}
 
 // `death_flags` of the player_death event (TF_DEATH_* in tf_shareddefs.h)
 const DEATH_FLAG_DOMINATION: u16 = 0x0001;
@@ -396,7 +415,14 @@ pub enum Highlight {
 
 #[derive(Default, Debug, Deserialize, Serialize, PartialEq)]
 pub struct GameSummary {
+    /// The player who recorded the demo, in a POV demo. It's the default in a SourceTV demo, and
+    /// in a POV demo whose recorder's slot no player holds.
     pub local_user_id: UserId,
+    /// Whether SourceTV recorded the demo, as its server info says
+    pub is_stv: bool,
+    /// The server's name as it gave it, which a POV demo's header doesn't have: its server field
+    /// is the address the player connected to
+    pub server_name: String,
     pub highlights: Vec<HighlightEvent>,
     pub red_team_score: u32,
     pub blue_team_score: u32,
@@ -485,6 +511,8 @@ impl<T> IndexMut<Team> for Teams<T> {
 #[derive(Debug, Default)]
 pub(crate) struct PlayerState {
     name: String,
+    /// The names before `name`, each once
+    earlier_names: Vec<String>,
     steam_id: u64,
     user_id: UserId,
     entity_id: EntityId,
@@ -625,9 +653,18 @@ impl PlayerState {
         self.present_this_round = self.connected;
     }
 
+    /// Gives the player a new name, keeping the one they had among the earlier ones
+    fn rename(&mut self, name: String) {
+        let old = std::mem::replace(&mut self.name, name);
+        if !self.earlier_names.contains(&old) && self.earlier_names.len() < MAX_NAMES {
+            self.earlier_names.push(old);
+        }
+    }
+
     fn into_summary(self, sources: StatSources, round_in_progress: Option<u32>) -> PlayerSummary {
         let PlayerState {
             name,
+            earlier_names,
             steam_id,
             user_id,
             stats,
@@ -654,8 +691,15 @@ impl PlayerState {
             round_scoreboards.insert(round, scoreboard.since(&previous_totals));
         }
 
+        let mut names = earlier_names;
+        if !names.contains(&name) {
+            names.push(name.clone());
+        }
+        names.truncate(MAX_NAMES);
+
         PlayerSummary {
             name,
+            names,
             steam_id: steam_id.to_string(),
             user_id,
             time_on_class: time_on_class.into_real_classes(),
@@ -669,7 +713,10 @@ impl PlayerState {
 /// A player of the match, with what they did in it
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct PlayerSummary {
+    /// The name they had last
     pub name: String,
+    /// Every name they had, in the order they first had it, `name` among them; at most 16
+    pub names: Vec<String>,
     /// The 64-bit Steam ID, as text: as a number it would lose precision in JavaScript. `"0"` for a
     /// bot, or an ID that doesn't parse.
     pub steam_id: String,
@@ -828,7 +875,7 @@ impl Players {
 
             if player.name != name {
                 trace!("{user_id:?}: name changed from {} to {name}", player.name);
-                player.name = name;
+                player.rename(name);
             }
             if player.entity_id != entity_id {
                 trace!(
@@ -852,7 +899,7 @@ impl Players {
                     "Player reconnected with a different name: {} -> {name}",
                     player.name
                 );
-                player.name = name;
+                player.rename(name);
             }
 
             player.user_id = user_id;
@@ -907,6 +954,7 @@ pub(crate) struct GameDetailsAnalyser {
     mediguns: FastHashMap<EntityId, MedigunState>,
     red_team_entity_id: EntityId,
     blue_team_entity_id: EntityId,
+    server_name: String,
     red_team_score: u32,
     blue_team_score: u32,
     teams_switched: bool,
@@ -1124,6 +1172,7 @@ impl MessageHandler for GameDetailsAnalyser {
                 self.local_entity_id = EntityId::from(u32::from(message.player_slot) + 1);
                 self.interval_per_tick = message.interval_per_tick;
                 self.is_stv = message.stv;
+                self.server_name.clone_from(&message.server_name);
             }
             _ => {}
         }
@@ -1201,12 +1250,18 @@ impl MessageHandler for GameDetailsAnalyser {
             seen_events,
             map_name,
             match_state,
+            server_name,
             ..
         } = self;
 
-        let local_user_id = players
-            .get_by_entity_id(local_entity_id)
-            .map_or_default(|player| player.user_id);
+        // SourceTV's slot holds no player
+        let local_user_id = if is_stv {
+            UserId::default()
+        } else {
+            players
+                .get_by_entity_id(local_entity_id)
+                .map_or_default(|player| player.user_id)
+        };
 
         // POV demos always contain these events. Only infer from entity props for SourceTV demos
         // without them; in POV demos, the props of entities outside the PVS are not sent.
@@ -1225,6 +1280,8 @@ impl MessageHandler for GameDetailsAnalyser {
 
         Self::Output {
             local_user_id,
+            is_stv,
+            server_name,
             highlights,
             red_team_score,
             blue_team_score,
@@ -2414,6 +2471,24 @@ fn parse_demo(path: &str) -> (Header, GameSummary) {
 fn test_parser() {
     let (header, state) = parse_demo(&test_demo_path());
     println!("HEADER: {header:#?}\nSTATE: {state:#?}");
+}
+
+#[test]
+fn test_names_are_kept_once_each() {
+    let mut player = PlayerState {
+        name: "a".into(),
+        ..PlayerState::default()
+    };
+    for name in ["b", "a", "c", "b"] {
+        player.rename(name.into());
+    }
+    assert_eq!(player.name, "b");
+    assert_eq!(player.earlier_names, ["a", "b", "c"]);
+
+    for i in 0..100 {
+        player.rename(i.to_string());
+    }
+    assert_eq!(player.earlier_names.len(), MAX_NAMES);
 }
 
 #[test]

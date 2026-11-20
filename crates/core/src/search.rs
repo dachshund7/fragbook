@@ -507,10 +507,23 @@ impl Class {
         })
     }
 
-    /// Its index in `PlayerSummary::time_on_class`
+    /// Its index in `PlayerSummary::time_on_class`, which follows the game's numbers for the
+    /// classes, from 1 for Scout to 9 for Engineer
     #[must_use]
     pub fn index(self) -> usize {
-        self as usize
+        use crate::demo::analyser::Class as Numbered;
+        let numbered = match self {
+            Self::Scout => Numbered::Scout,
+            Self::Soldier => Numbered::Soldier,
+            Self::Pyro => Numbered::Pyro,
+            Self::Demoman => Numbered::Demoman,
+            Self::Heavy => Numbered::Heavy,
+            Self::Engineer => Numbered::Engineer,
+            Self::Medic => Numbered::Medic,
+            Self::Sniper => Numbered::Sniper,
+            Self::Spy => Numbered::Spy,
+        };
+        (numbered as usize).saturating_sub(1)
     }
 }
 

@@ -1,6 +1,7 @@
 //! Whether a demo matches a query
 
 use super::{DemoType, Field, Has, Node, Term, Test, Truth};
+use crate::demo::analyser::MIN_CLASS_SECONDS;
 
 /// What a query looks at in a demo, borrowed from wherever the demo is kept. The text is folded,
 /// as [`super::fold`] folds it.
@@ -38,15 +39,12 @@ pub struct Player<'a> {
     pub steam_id: u64,
     /// Every name they had in the demo, folded
     pub names: &'a [String],
-    /// Seconds played as each class, in the order of [`super::Class::ALL`]
-    pub class_seconds: [f32; 9],
+    /// Seconds played as each class, in the order of `PlayerSummary::time_on_class` (see
+    /// [`super::Class::index`])
+    pub class_seconds: [f64; 9],
     /// Whether they recorded the demo
     pub is_recorder: bool,
 }
-
-/// The time a class must be played for to count, as the players tab counts it: some demos have
-/// classes played for less
-const CLASS_MIN_SECONDS: f32 = 1.0;
 
 pub(super) fn matches(node: &Node, demo: &Candidate) -> Truth {
     eval(node, demo, None)
@@ -183,7 +181,7 @@ fn eval_term(term: &Term, demo: &Candidate, player: Option<&Player>) -> Truth {
             Test::Class(class) => player
                 .class_seconds
                 .get(class.index())
-                .is_some_and(|&seconds| seconds > CLASS_MIN_SECONDS),
+                .is_some_and(|&seconds| seconds > MIN_CLASS_SECONDS),
             _ => false,
         }),
     };

@@ -28,7 +28,7 @@ struct Demo {
 struct TestPlayer {
     steam_id: u64,
     names: Vec<String>,
-    class_seconds: [f32; 9],
+    class_seconds: [f64; 9],
     is_recorder: bool,
 }
 
@@ -36,7 +36,7 @@ const SHERLOCK: u64 = 76_561_197_970_669_109;
 const WATSON: u64 = 76_561_197_960_278_073;
 const MORIARTY: u64 = 76_561_198_000_000_000;
 
-fn player(steam_id: u64, name: &str, classes: &[(usize, f32)]) -> TestPlayer {
+fn player(steam_id: u64, name: &str, classes: &[(usize, f64)]) -> TestPlayer {
     let mut class_seconds = [0.0; 9];
     for &(class, seconds) in classes {
         class_seconds[class] = seconds;
@@ -49,11 +49,11 @@ fn player(steam_id: u64, name: &str, classes: &[(usize, f32)]) -> TestPlayer {
     }
 }
 
-// The indices of `Class::ALL`
+// The indices of `PlayerSummary::time_on_class`
 const SCOUT: usize = 0;
-const SOLDIER: usize = 1;
-const MEDIC: usize = 6;
-const SPY: usize = 8;
+const SOLDIER: usize = 2;
+const MEDIC: usize = 4;
+const SPY: usize = 7;
 
 /// A POV demo recorded by Sherlock, playing Spy, with Watson as Medic and Moriarty as Scout
 fn pov() -> Demo {
@@ -571,6 +571,26 @@ fn test_mixed_or() {
         which("player:watson (player:moriarty OR class:scout)"),
         [true, true, false]
     );
+}
+
+#[test]
+fn test_classes_are_indexed_as_time_on_class() {
+    use super::Class;
+    // `players::CLASSES` in fragbook-app lists them in this order
+    let order = [
+        Class::Scout,
+        Class::Sniper,
+        Class::Soldier,
+        Class::Demoman,
+        Class::Medic,
+        Class::Heavy,
+        Class::Pyro,
+        Class::Spy,
+        Class::Engineer,
+    ];
+    for (index, class) in order.into_iter().enumerate() {
+        assert_eq!(class.index(), index, "{class:?}");
+    }
 }
 
 #[test]

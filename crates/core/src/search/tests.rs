@@ -1,0 +1,634 @@
+//! Tests of the whole search: parsing, binding and matching
+
+#![expect(clippy::indexing_slicing, reason = "tests index what they just built")]
+
+use super::{Candidate, Player, ProblemKind, Query, fold};
+
+/// A demo to match, with what tests set
+#[derive(Clone, Default)]
+struct Demo {
+    name: String,
+    map: String,
+    server: String,
+    hostname: Option<String>,
+    client: String,
+    folder_label: String,
+    folder_path: String,
+    tags: Vec<String>,
+    bookmarks: Vec<String>,
+    killstreaks: Vec<String>,
+    recorded: i64,
+    length: i64,
+    size: i64,
+    is_stv: bool,
+    players: Option<Vec<TestPlayer>>,
+}
+
+#[derive(Clone, Default)]
+struct TestPlayer {
+    steam_id: u64,
+    names: Vec<String>,
+    class_seconds: [f32; 9],
+    is_recorder: bool,
+}
+
+const SHERLOCK: u64 = 76_561_197_970_669_109;
+const WATSON: u64 = 76_561_197_960_278_073;
+const MORIARTY: u64 = 76_561_198_000_000_000;
+
+fn player(steam_id: u64, name: &str, classes: &[(usize, f32)]) -> TestPlayer {
+    let mut class_seconds = [0.0; 9];
+    for &(class, seconds) in classes {
+        class_seconds[class] = seconds;
+    }
+    TestPlayer {
+        steam_id,
+        names: vec![fold(name)],
+        class_seconds,
+        is_recorder: false,
+    }
+}
+
+// The indices of `Class::ALL`
+const SCOUT: usize = 0;
+const SOLDIER: usize = 1;
+const MEDIC: usize = 6;
+const SPY: usize = 8;
+
+/// A POV demo recorded by Sherlock, playing Spy, with Watson as Medic and Moriarty as Scout
+fn pov() -> Demo {
+    let mut sherlock = player(SHERLOCK, "Sherlock", &[(SPY, 1200.0), (SCOUT, 0.5)]);
+    sherlock.is_recorder = true;
+    sherlock.names.push(fold("Sherlock (2)"));
+    Demo {
+        name: "2026-10-10_21-57-24".into(),
+        map: "pl_upward".into(),
+        server: "108.181.62.21:27015".into(),
+        hostname: Some(fold("Uncletopia | Seattle | 1")),
+        client: fold("Sherlock"),
+        folder_label: fold("demos"),
+        folder_path: fold("/home/x/tf/demos"),
+        tags: vec!["pub".into(), "good spy".into()],
+        bookmarks: vec!["general".into()],
+        recorded: 1_791_000_000,
+        length: 1860,
+        size: 56_200_000,
+        players: Some(vec![
+            sherlock,
+            player(WATSON, "Dr. Watson", &[(MEDIC, 1500.0)]),
+            player(MORIARTY, "Moriarty", &[(SCOUT, 900.0), (SOLDIER, 300.0)]),
+            player(0, "BOT Gentlemanne", &[(SPY, 10.0)]),
+        ]),
+        ..Demo::default()
+    }
+}
+
+/// A SourceTV demo with Watson as Scout and Moriarty as Medic, which the POV demo's recorder
+/// isn't in
+fn stv() -> Demo {
+    Demo {
+        name: "20251026-214229-pl_borneo".into(),
+        map: "pl_borneo".into(),
+        server: fold("Uncletopia | Seattle | 2 | All Maps+"),
+        hostname: Some(fold("Uncletopia | Seattle | 2 | All Maps+")),
+        client: fold("SourceTV Demo"),
+        folder_label: fold("Sherlock"),
+        folder_path: fold("/home/x/tf/demos/sherlock"),
+        recorded: 1_761_500_000,
+        length: 1700,
+        size: 120_000_000,
+        is_stv: true,
+        players: Some(vec![
+            player(WATSON, "Watson", &[(SCOUT, 1500.0)]),
+            player(MORIARTY, "Moriarty", &[(MEDIC, 1600.0)]),
+        ]),
+        ..Demo::default()
+    }
+}
+
+/// A POV demo that hasn't been analysed: no players and no hostname
+fn unparsed() -> Demo {
+    Demo {
+        name: "2026-11-01_20-00-00".into(),
+        map: "koth_product_final".into(),
+        server: "74.91.117.2:27015".into(),
+        client: fold("Sherlock"),
+        folder_label: fold("demos"),
+        recorded: 1_793_500_000,
+        length: 600,
+        size: 20_000_000,
+        ..Demo::default()
+    }
+}
+
+fn matches(query: &str, demo: &Demo) -> bool {
+    let players: Option<Vec<Player>> = demo.players.as_ref().map(|players| {
+        players
+            .iter()
+            .map(|player| Player {
+                steam_id: player.steam_id,
+                names: &player.names,
+                class_seconds: player.class_seconds,
+                is_recorder: player.is_recorder,
+            })
+            .collect()
+    });
+    let candidate = Candidate {
+        name: &demo.name,
+        map: &demo.map,
+        server: &demo.server,
+        hostname: demo.hostname.as_deref(),
+        client: &demo.client,
+        folder_label: &demo.folder_label,
+        folder_path: &demo.folder_path,
+        tags: &demo.tags,
+        bookmarks: &demo.bookmarks,
+        killstreaks: &demo.killstreaks,
+        recorded: demo.recorded,
+        length: demo.length,
+        size: demo.size,
+        is_stv: demo.is_stv,
+        players: players.as_deref(),
+    };
+    Query::parse(query)
+        .matches(&candidate, 1_793_600_000)
+        .is_true()
+}
+
+/// Whether `query` is unknown for the demo that hasn't been analysed
+fn unknown_unparsed(query: &str) -> bool {
+    let demo = unparsed();
+    let candidate = Candidate {
+        name: &demo.name,
+        map: &demo.map,
+        server: &demo.server,
+        client: &demo.client,
+        folder_label: &demo.folder_label,
+        recorded: demo.recorded,
+        length: demo.length,
+        size: demo.size,
+        ..Candidate::default()
+    };
+    Query::parse(query).matches(&candidate, 1_793_600_000) == super::Truth::Unknown
+}
+
+/// Which of the three demos match: the POV one, the SourceTV one, the unparsed one
+fn which(query: &str) -> [bool; 3] {
+    [
+        matches(query, &pov()),
+        matches(query, &stv()),
+        matches(query, &unparsed()),
+    ]
+}
+
+fn problems(query: &str) -> Vec<ProblemKind> {
+    Query::parse(query)
+        .problems()
+        .iter()
+        .map(|problem| problem.kind.clone())
+        .collect()
+}
+
+#[test]
+fn test_words_search_the_demos_own_text() {
+    assert_eq!(which(""), [true, true, true]);
+    assert_eq!(which("upward"), [true, false, false]);
+    // Every word, anywhere in the demo's own text
+    assert_eq!(which("UPWARD uncletopia"), [true, false, false]);
+    assert_eq!(which("uncletopia"), [true, true, false]);
+    assert_eq!(which("\"good spy\""), [true, false, false]);
+    assert_eq!(which("general"), [true, false, false]);
+    // Not the players' names
+    assert_eq!(which("watson"), [false, false, false]);
+    assert_eq!(which("sherlock"), [true, false, true]);
+}
+
+#[test]
+fn test_or_and_not() {
+    assert_eq!(which("upward OR borneo"), [true, true, false]);
+    // AND binds tighter than OR
+    assert_eq!(which("upward OR borneo koth"), [true, false, false]);
+    assert_eq!(which("(upward OR borneo) uncletopia"), [true, true, false]);
+    assert_eq!(which("-upward"), [false, true, true]);
+    assert_eq!(which("NOT upward"), [false, true, true]);
+    assert_eq!(which("--upward"), [true, false, false]);
+    // Lowercase operators are words
+    assert_eq!(which("upward or borneo"), [false, false, false]);
+}
+
+#[test]
+fn test_what_doesnt_parse_is_ignored() {
+    for query in [
+        "upward )",
+        "upward -",
+        "upward OR",
+        "OR upward",
+        "upward AND",
+        "(upward",
+        "upward ( ",
+    ] {
+        assert_eq!(which(query), [true, false, false], "{query}");
+        assert!(!Query::parse(query).has_errors(), "{query}");
+    }
+}
+
+#[test]
+fn test_fields() {
+    assert_eq!(which("map:pl_"), [true, true, false]);
+    assert_eq!(which("map:=pl_upward"), [true, false, false]);
+    assert_eq!(which("map:!=pl_upward"), [false, true, true]);
+    assert_eq!(which("MAP:UPWARD"), [true, false, false]);
+    assert_eq!(which("name:2026"), [true, false, true]);
+    assert_eq!(which("client:sherlock"), [true, false, true]);
+    assert_eq!(which("client:sourcetv"), [false, true, false]);
+    assert_eq!(which("tag:pub"), [true, false, false]);
+    assert_eq!(which("event:general"), [true, false, false]);
+    assert_eq!(which("folder:sherlock"), [false, true, false]);
+    assert_eq!(which("folder:tf/demos"), [true, true, false]);
+    assert_eq!(which("type:stv"), [false, true, false]);
+    assert_eq!(which("type:pov"), [true, false, true]);
+    assert_eq!(which("has:tags"), [true, false, false]);
+    assert_eq!(which("has:events"), [true, false, false]);
+    assert_eq!(which("has:bookmarks"), [true, false, false]);
+    assert_eq!(which("has:killstreaks"), [false, false, false]);
+    assert_eq!(which("-has:tags"), [false, true, true]);
+    // Spaces after the colon, as pasted
+    assert_eq!(which("map: upward"), [true, false, false]);
+    // A field group
+    assert_eq!(which("map:(upward OR borneo)"), [true, true, false]);
+    assert_eq!(which("map:(pl -upward)"), [false, true, false]);
+}
+
+#[test]
+fn test_server_looks_at_the_header_and_the_hostname() {
+    // The POV demo's header has an address, and its parse the name
+    assert_eq!(which("server:uncletopia"), [true, true, false]);
+    assert_eq!(which("server:108.181"), [true, false, false]);
+    assert_eq!(which("server:74.91"), [false, false, true]);
+    assert!(Query::parse("server:x").needs().hostname);
+    assert!(!Query::parse("server:x").needs().players);
+}
+
+#[test]
+fn test_numbers() {
+    assert_eq!(which("length:>30min"), [true, false, false]);
+    assert_eq!(which("length:<=10:00"), [false, false, true]);
+    assert_eq!(which("length:28min..31min"), [true, true, false]);
+    assert_eq!(which("length:31:00"), [true, false, false]);
+    assert_eq!(which("size:56.2MB"), [true, false, false]);
+    assert_eq!(which("size:56MB"), [true, false, false]);
+    assert_eq!(which("size:57MB"), [false, false, false]);
+    assert_eq!(which("size:>100MB"), [false, true, false]);
+    assert_eq!(which("size:10MB..60MB"), [true, false, true]);
+    assert_eq!(which("recorded:2026"), [true, false, true]);
+    assert_eq!(which("recorded:<2026"), [false, true, false]);
+    // In the last 30 days, at the time the tests match at
+    assert_eq!(which("recorded:-30d"), [false, false, true]);
+}
+
+#[test]
+fn test_errors_match_nothing() {
+    for (query, kind) in [
+        (
+            "recorded:abc",
+            ProblemKind::NotADate(super::Field::Recorded),
+        ),
+        ("length:5x", ProblemKind::NotALength(super::Field::Length)),
+        ("size:5x", ProblemKind::NotASize(super::Field::Size)),
+        ("class:wizard", ProblemKind::NotAClass("wizard".into())),
+        ("map:<x", ProblemKind::CantCompare(super::Field::Map)),
+        ("player:>x", ProblemKind::CantCompare(super::Field::Player)),
+        ("length:30min..20min upward", ProblemKind::ReversedRange),
+        ("has:wings", ProblemKind::UnknownHas("wings".into())),
+        ("type:hltv", ProblemKind::UnknownType("hltv".into())),
+        (
+            "player:https://steamcommunity.com/id/sherlock",
+            ProblemKind::VanityUrl,
+        ),
+        ("map:(tag:x)", ProblemKind::FieldInGroup),
+        ("map::x", ProblemKind::Reserved),
+    ] {
+        assert_eq!(problems(query), [kind], "{query}");
+        assert_eq!(which(query), [false, false, false], "{query}");
+        // Inside OR and NOT too
+        assert_eq!(which(&format!("upward OR {query}")), [false, false, false]);
+        assert_eq!(which(&format!("-({query})")), [false, false, false]);
+    }
+}
+
+#[test]
+fn test_values_still_being_typed_are_left_out() {
+    for query in [
+        "upward recorded:20",
+        "upward recorded:2026-1",
+        "upward recorded:-3",
+        "upward length:5m",
+        "upward length:3:",
+        "upward size:56.",
+        "upward class:sc",
+        "upward has:ta",
+        "upward type:s",
+        "upward map:",
+        "upward player:",
+        "upward \"",
+    ] {
+        assert!(!Query::parse(query).has_errors(), "{query}");
+        assert_eq!(which(query), [true, false, false], "{query}");
+    }
+    // But not before more text, nor what can't become a value
+    assert!(Query::parse("class:sc upward").has_errors());
+    assert!(Query::parse("recorded:2026-13").has_errors());
+    // A range whose end is being typed reads as open
+    assert_eq!(which("length:20min..3"), [true, true, false]);
+}
+
+#[test]
+fn test_hints_dont_change_what_matches() {
+    assert_eq!(problems("!"), [ProblemKind::LoneBang]);
+    assert_eq!(which("! upward"), [true, false, false]);
+    assert_eq!(problems("!tag:pub"), [ProblemKind::LoneBang]);
+    assert_eq!(problems(">2000"), [ProblemKind::NoFieldToCompare]);
+    assert_eq!(
+        problems("playr:sherlock"),
+        [ProblemKind::DidYouMean {
+            typed: "playr".into(),
+            field: "player"
+        }]
+    );
+    // Searched as text
+    assert_eq!(which("Re: x"), [false, false, false]);
+    assert_eq!(problems("12:30"), Vec::<ProblemKind>::new());
+    let deep = format!("{}upward{}", "(".repeat(100), ")".repeat(100));
+    assert_eq!(problems(&deep), [ProblemKind::TooDeep]);
+    // A long run of minus signs is counted, not nested
+    let minuses = format!("{}upward", "-".repeat(10_001));
+    assert_eq!(which(&minuses), [false, true, true]);
+}
+
+#[test]
+fn test_quotes() {
+    let mut demo = pov();
+    demo.tags.push("5\"9 gaming".into());
+    // A quote inside a word is text
+    assert!(matches(r#"tag:5"9"#, &demo));
+    assert!(matches(r#"5"9"#, &demo));
+    // A phrase keeps its spaces, and takes a quote after a backslash
+    assert!(matches(r#""5\"9 gaming""#, &demo));
+    assert!(matches(r#"tag:"5\"9 gaming""#, &demo));
+    assert!(!matches(r#""9 gaming upward""#, &demo));
+}
+
+#[test]
+fn test_player_by_name_or_steam_id() {
+    assert_eq!(which("player:watson"), [true, true, false]);
+    assert_eq!(which("player:\"dr. watson\""), [true, false, false]);
+    assert_eq!(which("player:=watson"), [false, true, false]);
+    // Any name they had
+    assert_eq!(which("player:\"sherlock (2)\""), [true, false, false]);
+    for id in [
+        "76561197960278073",
+        "[U:1:12345]",
+        "U:1:12345",
+        "STEAM_0:1:6172",
+        "STEAM_1:1:6172",
+        "https://steamcommunity.com/profiles/76561197960278073/",
+    ] {
+        assert_eq!(which(&format!("player:{id}")), [true, true, false], "{id}");
+        // A SteamID alone looks for the player too
+        assert_eq!(which(id), [true, true, false], "{id}");
+    }
+    assert_eq!(which("player:76561197970669109"), [true, false, false]);
+    // Not who played in a demo that hasn't been analysed, which nobody knows
+    assert_eq!(which("-player:76561197970669109"), [false, true, false]);
+    // A bot has no SteamID to find
+    assert_eq!(which("player:bot"), [true, false, false]);
+    assert!(Query::parse("player:x").needs().players);
+    assert!(Query::parse("[U:1:5]").needs().players);
+}
+
+#[test]
+fn test_class_binds_to_the_player_beside_it() {
+    // That player played Scout
+    assert_eq!(which("player:moriarty class:scout"), [true, false, false]);
+    assert_eq!(which("player:moriarty class:medic"), [false, true, false]);
+    assert_eq!(which("[U:1:12345] class:medic"), [true, false, false]);
+    // Both players are in the demo
+    assert_eq!(which("player:watson player:moriarty"), [true, true, false]);
+    assert_eq!(which("player:watson player:sherlock"), [true, false, false]);
+    // Each with a class of their own
+    assert_eq!(
+        which("(player:watson class:medic) (player:moriarty class:scout)"),
+        [true, false, false]
+    );
+    assert_eq!(
+        which("(player:watson class:scout) (player:moriarty class:medic)"),
+        [false, true, false]
+    );
+    // That player, not playing Medic
+    assert_eq!(which("player:watson -class:medic"), [false, true, false]);
+    // Either class
+    assert_eq!(
+        which("player:moriarty class:(scout OR medic)"),
+        [true, true, false]
+    );
+    assert_eq!(
+        which("player:moriarty (class:soldier OR class:medic)"),
+        [true, true, false]
+    );
+    // Either player
+    assert_eq!(
+        which("(player:watson OR player:moriarty) class:scout"),
+        [true, true, false]
+    );
+    assert_eq!(
+        which("player:(watson OR sherlock) class:spy"),
+        [true, false, false]
+    );
+    // Several players with one class: each of them
+    assert_eq!(
+        which("player:watson player:moriarty class:medic"),
+        [false, false, false]
+    );
+    // The player who recorded the demo
+    assert_eq!(which("client:sherlock class:spy"), [true, false, false]);
+    assert_eq!(which("client:sherlock class:medic"), [false, false, false]);
+    // Anyone
+    assert_eq!(which("class:spy"), [true, false, false]);
+    assert_eq!(which("class:medic"), [true, true, false]);
+    assert_eq!(which("-class:spy"), [false, true, false]);
+    assert_eq!(which("class:scout class:medic"), [true, true, false]);
+    // A class played for a second or less doesn't count
+    assert_eq!(which("player:sherlock class:scout"), [false, false, false]);
+    // Short names
+    assert_eq!(which("player:watson class:Medic"), [true, false, false]);
+    assert_eq!(which("player:moriarty class:demo"), [false, false, false]);
+}
+
+#[test]
+fn test_negated_players_name_no_one() {
+    // A demo without Sherlock, with a Scout
+    assert_eq!(which("-player:sherlock class:scout"), [false, true, false]);
+    // Not Watson as Medic
+    assert_eq!(which("-(player:watson class:medic)"), [false, true, false]);
+}
+
+#[test]
+fn test_what_needs_analysis_is_unknown_without_it() {
+    for query in [
+        "player:x",
+        "-player:x",
+        "class:spy",
+        "-class:spy",
+        "[U:1:5]",
+        "client:sherlock class:spy",
+        "server:uncletopia",
+        "-server:uncletopia",
+        "map:koth player:x",
+        "map:upward OR player:x",
+    ] {
+        assert!(unknown_unparsed(query), "{query}");
+    }
+    for query in [
+        // Known from the header alone
+        "map:upward player:x",
+        "map:koth",
+        "client:sherlock",
+        "server:74.91",
+        "map:koth OR player:x OR name:2026",
+        "map:upward -player:x",
+    ] {
+        assert!(!unknown_unparsed(query), "{query}");
+    }
+}
+
+#[test]
+fn test_attributes_go_to_player_rather_than_client() {
+    // Watson played Medic in a demo Sherlock recorded
+    assert_eq!(
+        which("client:sherlock player:watson class:medic"),
+        [true, false, false]
+    );
+    assert_eq!(
+        which("client:sherlock player:moriarty class:medic"),
+        [false, false, false]
+    );
+    // With no player: beside it, client: takes them
+    assert_eq!(which("client:sherlock class:spy"), [true, false, false]);
+}
+
+#[test]
+fn test_a_group_of_player_is_one_player() {
+    let mut demo = pov();
+    if let Some(players) = &mut demo.players {
+        players.push(player(5, "Mad Dog", &[]));
+        players.push(player(6, "Max Power", &[]));
+    }
+    // Two players with a word each, but not one with both
+    assert!(!matches("player:(mad max)", &demo));
+    assert!(matches("player:mad player:max", &demo));
+    assert!(matches("player:(mad dog)", &demo));
+    assert!(matches("player:(mad -max)", &demo));
+    assert!(matches("player:(watson OR nobody) class:medic", &demo));
+    assert!(!matches("player:(moriarty -scout) class:medic", &demo));
+}
+
+#[test]
+fn test_client_takes_a_steam_id() {
+    assert_eq!(which("client:76561197970669109"), [true, false, false]);
+    assert_eq!(which("client:[U:1:12345]"), [false, false, false]);
+    assert_eq!(
+        which("client:76561197970669109 class:spy"),
+        [true, false, false]
+    );
+    assert!(Query::parse("client:[U:1:5]").needs().players);
+}
+
+#[test]
+fn test_client_alone_reads_the_header() {
+    // Which a demo that isn't analysed has
+    assert_eq!(which("client:sherlock"), [true, false, true]);
+    assert!(!Query::parse("client:sherlock").needs().analysis());
+    assert!(Query::parse("client:sherlock class:spy").needs().players);
+}
+
+#[test]
+fn test_the_type_of_a_demo_with_a_recorder() {
+    // `client:` on a SourceTV demo names no player, so it has no class
+    assert_eq!(which("client:sourcetv class:scout"), [false, false, false]);
+}
+
+#[test]
+fn test_mixed_or() {
+    // Moriarty is in the demo, or anyone played Spy
+    assert_eq!(which("player:moriarty OR class:spy"), [true, true, false]);
+    // Moriarty, playing Scout or on borneo
+    assert_eq!(
+        which("player:moriarty (class:scout OR map:borneo)"),
+        [true, true, false]
+    );
+    // Watson, with Moriarty in the demo or Watson playing Scout
+    assert_eq!(
+        which("player:watson (player:moriarty OR class:scout)"),
+        [true, true, false]
+    );
+}
+
+#[test]
+fn test_highlights() {
+    use super::HighlightKind as K;
+    let query = Query::parse("map:upward -(player:x OR tag:y) word");
+    let highlights: Vec<_> = query
+        .highlights()
+        .iter()
+        .map(|highlight| (highlight.range.clone(), highlight.kind))
+        .collect();
+    assert_eq!(
+        highlights,
+        [
+            (0..10, K::Term),
+            (11..12, K::Operator),
+            (12..13, K::Operator),
+            (13..21, K::Term),
+            (22..24, K::Operator),
+            (25..30, K::Term),
+            (30..31, K::Operator),
+        ]
+    );
+}
+
+/// Random text from a small alphabet of what the syntax treats specially, as `fragbook-app`'s
+/// property tests make it
+fn random_text(count: usize) -> Vec<String> {
+    const ALPHABET: [&str; 24] = [
+        " ", "\"", "\\", ":", "!", "-", "(", ")", "=", "<", ">", ".", "OR", "AND", "NOT", "map",
+        "class", "player", "é", "\u{301}", "€", "😀", "\t", "1",
+    ];
+    let mut rng = fastrand::Rng::with_seed(0x005e_a7c4);
+    (0..count)
+        .map(|_| {
+            let len = rng.usize(0..20);
+            (0..len)
+                .map(|_| ALPHABET[rng.usize(0..ALPHABET.len())])
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn test_any_text_parses() {
+    for text in random_text(5000) {
+        let query = Query::parse(&text);
+        for range in query
+            .highlights()
+            .iter()
+            .map(|highlight| &highlight.range)
+            .chain(query.problems().iter().map(|problem| &problem.span))
+        {
+            assert!(
+                text.get(range.clone()).is_some(),
+                "{text:?}: {range:?} isn't a range of the text"
+            );
+        }
+        let _ = which(&text);
+    }
+}

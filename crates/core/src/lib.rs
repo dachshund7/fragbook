@@ -9,6 +9,7 @@ pub mod demo;
 pub mod logging;
 pub mod paths;
 pub mod rcon;
+pub mod search;
 pub mod steam;
 
 mod background_analysis;

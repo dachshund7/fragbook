@@ -1,0 +1,587 @@
+//! Reads the tokens of a search into a query:
+//!
+//! ```text
+//! query  := or                 or := and ('OR' and)*
+//! and    := unary ('AND'? unary)*
+//! unary  := ('-' | 'NOT') unary | '(' or ')'? | term
+//! term   := field ':' op? value | field ':' '(' or ')'? | ('has' | 'type') ':' name | value
+//! ```
+//!
+//! In a field's parentheses, each bare value takes the field. NOT binds tighter than AND, and AND
+//! than OR. Whatever doesn't parse is left out or searched as text, as a search box is typed into.
+
+use std::ops::Range;
+
+use super::{
+    Class, DemoType, Field, Has, Highlight, HighlightKind, Kind, MAX_DEPTH, Needs, Node, Op,
+    Problem, ProblemKind, Query, Term, Test, bind,
+    fold::fold,
+    lexer::{Spanned, Token, Word, tokens},
+    steam_id::{self, Shape},
+    values,
+};
+
+/// What a name before a colon is
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Name {
+    Field(Field),
+    Has,
+    Type,
+}
+
+impl Name {
+    /// The name, ignoring ASCII case
+    fn parse(name: &str) -> Option<Self> {
+        if let Some(field) = Field::from_name(name) {
+            Some(Self::Field(field))
+        } else if name.eq_ignore_ascii_case("has") {
+            Some(Self::Has)
+        } else if name.eq_ignore_ascii_case("type") {
+            Some(Self::Type)
+        } else {
+            None
+        }
+    }
+
+    /// All the names the syntax knows
+    fn all() -> impl Iterator<Item = &'static str> {
+        Field::ALL
+            .iter()
+            .map(|field| field.name())
+            .chain(["has", "type"])
+    }
+}
+
+/// Every name before a colon that the syntax knows, for completions: the fields, `has` and `type`
+pub fn names() -> impl Iterator<Item = &'static str> {
+    Name::all()
+}
+
+pub(super) fn parse(text: &str) -> Query {
+    let tokens = tokens(text);
+    let mut highlights: Vec<Highlight> = tokens
+        .iter()
+        .filter(|spanned| {
+            matches!(
+                spanned.token,
+                Token::Open | Token::Close | Token::Minus | Token::And | Token::Or | Token::Not
+            )
+        })
+        .map(|spanned| Highlight {
+            range: spanned.span.clone(),
+            kind: HighlightKind::Operator,
+        })
+        .collect();
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        problems: Vec::new(),
+        terms: Vec::new(),
+    };
+    let mut nodes = Vec::new();
+    loop {
+        nodes.push(parser.or(None));
+        // A stray ")" is ignored
+        if parser.peek() == Some(&Token::Close) {
+            parser.pos += 1;
+        } else {
+            break;
+        }
+    }
+    let root = bind::bind(and(nodes));
+    let mut needs = Needs::default();
+    root.add_needs(&mut needs);
+    highlights.extend(parser.terms.into_iter().map(|range| Highlight {
+        range,
+        kind: HighlightKind::Term,
+    }));
+    highlights.sort_by_key(|highlight| highlight.range.start);
+    let mut problems = parser.problems;
+    problems.sort_by_key(|problem| problem.span.start);
+    Query {
+        root,
+        needs,
+        problems,
+        highlights,
+    }
+}
+
+struct Parser {
+    tokens: Vec<Spanned>,
+    pos: usize,
+    depth: usize,
+    problems: Vec<Problem>,
+    /// The spans of the terms read, for highlighting
+    terms: Vec<Range<usize>>,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos).map(|spanned| &spanned.token)
+    }
+
+    fn span(&self) -> Range<usize> {
+        self.tokens
+            .get(self.pos)
+            .map_or(0..0, |spanned| spanned.span.clone())
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    fn problem(&mut self, span: Range<usize>, kind: ProblemKind) {
+        self.problems.push(Problem { span, kind });
+    }
+
+    /// Terms with OR between them; `field` is the field of the parentheses they're in, if any
+    fn or(&mut self, field: Option<Field>) -> Node {
+        let mut nodes = vec![self.and(field)];
+        while self.peek() == Some(&Token::Or) {
+            self.pos += 1;
+            // An OR at the end is ignored, as is one at the start, which `and` gave nothing
+            if matches!(self.peek(), None | Some(Token::Close | Token::Or)) {
+                continue;
+            }
+            nodes.push(self.and(field));
+        }
+        or(nodes)
+    }
+
+    fn and(&mut self, field: Option<Field>) -> Node {
+        let mut nodes = Vec::new();
+        loop {
+            match self.peek() {
+                None | Some(Token::Close | Token::Or) => break,
+                // Ignored, as is an AND with nothing on one side
+                Some(Token::LoneMinus | Token::And) => self.pos += 1,
+                Some(_) => nodes.push(self.unary(field)),
+            }
+        }
+        and(nodes)
+    }
+
+    fn unary(&mut self, field: Option<Field>) -> Node {
+        // Each "-" or NOT turns the term around; they're counted rather than nested, so that a
+        // long run of them can't go deep
+        let mut negated = false;
+        while matches!(self.peek(), Some(Token::Minus | Token::Not)) {
+            self.pos += 1;
+            negated = !negated;
+            if matches!(
+                self.peek(),
+                None | Some(Token::Close | Token::Or | Token::And)
+            ) {
+                return Node::All;
+            }
+        }
+        let node = match self.peek() {
+            Some(Token::Open) => self.group(field),
+            Some(Token::Word(_)) => self.term(field),
+            _ => return Node::All,
+        };
+        // Leaving out an unfinished term leaves out nothing
+        if negated && node != Node::All {
+            not(node)
+        } else {
+            node
+        }
+    }
+
+    /// Parentheses; past the deepest they can go, they're ignored
+    fn group(&mut self, field: Option<Field>) -> Node {
+        let span = self.span();
+        self.pos += 1;
+        if self.depth >= MAX_DEPTH {
+            if !self.problems.iter().any(|p| p.kind == ProblemKind::TooDeep) {
+                self.problem(span, ProblemKind::TooDeep);
+            }
+            return Node::All;
+        }
+        self.depth += 1;
+        let node = self.or(field);
+        self.depth -= 1;
+        if self.peek() == Some(&Token::Close) {
+            self.pos += 1;
+        }
+        match (field, node) {
+            (Some(Field::Player), node) if node != Node::All => Node::PlayerGroup(Box::new(node)),
+            (_, node @ Node::And(_)) => Node::Group(Box::new(node)),
+            (_, node) => node,
+        }
+    }
+
+    fn term(&mut self, group_field: Option<Field>) -> Node {
+        let span = self.span();
+        let Some(Token::Word(word)) = self.peek().cloned() else {
+            return Node::All;
+        };
+        self.pos += 1;
+        let start = word.unquoted_start();
+
+        // A name, before a colon, of letters only
+        let name = start
+            .split_once(':')
+            .map(|(name, _)| name)
+            .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic()));
+        let Some(name) = name else {
+            return match group_field {
+                Some(field) => self.value_term(field, &word, span),
+                None => self.word(&word, span),
+            };
+        };
+        let value = word.after(name.len() + 1);
+
+        if let Some(known) = Name::parse(name) {
+            if group_field.is_some() {
+                self.problem(span, ProblemKind::FieldInGroup);
+                return Node::All;
+            }
+            return match known {
+                Name::Field(field) => self.field_term(field, &value, span),
+                Name::Has => self.flag_term(Flag::Has, &word, &value, span),
+                Name::Type => self.flag_term(Flag::Type, &word, &value, span),
+            };
+        }
+
+        // Not a name the syntax knows, so it's text, as in "Re: x" or "STEAM_0:1:5"
+        if let Some(field) = near_name(name) {
+            self.problem(
+                span.clone(),
+                ProblemKind::DidYouMean {
+                    typed: name.to_owned(),
+                    field,
+                },
+            );
+        }
+        match group_field {
+            Some(field) => self.value_term(field, &word, span),
+            None => self.word(&word, span),
+        }
+    }
+
+    /// A word or a phrase, searched in the demo's own text; or a SteamID, which looks for the
+    /// player
+    fn word(&mut self, word: &Word, span: Range<usize>) -> Node {
+        let text = word.text();
+        let start = word.unquoted_start();
+        if start == "!" && word.pieces.len() == 1 {
+            self.problem(span, ProblemKind::LoneBang);
+            return Node::All;
+        }
+        if start.starts_with('!') && start.len() > 1 && has_known_name(&word.after(1)) {
+            self.problem(span.clone(), ProblemKind::LoneBang);
+        } else if start.starts_with(['<', '>']) {
+            self.problem(span.clone(), ProblemKind::NoFieldToCompare);
+        }
+        if let Shape::Id(id) = steam_id::parse(&text) {
+            self.terms.push(span);
+            return Node::SteamId(id);
+        }
+        let folded = fold(&text);
+        if folded.is_empty() {
+            Node::All
+        } else {
+            Node::Word(folded)
+        }
+    }
+
+    /// A field and what follows its colon
+    fn field_term(&mut self, field: Field, value: &Word, span: Range<usize>) -> Node {
+        if value.unquoted_start().starts_with(':') {
+            self.problem(span, ProblemKind::Reserved);
+            return Node::All;
+        }
+        if !value.is_empty() {
+            return self.value_term(field, value, span);
+        }
+        // `class:(scout OR soldier)`, and spaces after the colon, as in a pasted "Map: badwater"
+        match self.peek() {
+            Some(Token::Open) => {
+                self.terms.push(span);
+                self.group(Some(field))
+            }
+            Some(Token::Word(next)) if !has_known_name(next) => {
+                let value_span = self.span();
+                let Some(Token::Word(value)) = self.peek().cloned() else {
+                    return Node::All;
+                };
+                self.pos += 1;
+                self.value_term(field, &value, span.start..value_span.end)
+            }
+            // Unfinished, as while it's being typed
+            _ => Node::All,
+        }
+    }
+
+    /// A field's term, from its value with the operator before it
+    fn value_term(&mut self, field: Field, value: &Word, span: Range<usize>) -> Node {
+        let start = value.unquoted_start();
+        let (op, op_len) = [
+            ("==", Op::Equals),
+            ("!=", Op::Equals),
+            ("<>", Op::Equals),
+            ("<=", Op::LessOrEqual),
+            (">=", Op::GreaterOrEqual),
+            ("=", Op::Equals),
+            ("<", Op::Less),
+            (">", Op::Greater),
+        ]
+        .into_iter()
+        .find(|(prefix, _)| start.starts_with(prefix))
+        .map_or((Op::Contains, 0), |(prefix, op)| (op, prefix.len()));
+        let negated = start.starts_with("!=") || start.starts_with("<>");
+        let value = value.after(op_len);
+        let raw = value.text();
+        if value.is_empty() {
+            return Node::All;
+        }
+        let at_end = self.at_end();
+        let test = match values::ordered(field, op, &raw, at_end) {
+            // A range whose end is still being typed reads as open
+            Some((test, _opened)) => test,
+            None => match field.kind() {
+                Kind::Player => player_test(op, &raw, field),
+                Kind::Class => class_test(op, &raw, at_end),
+                _ => text_test(op, &raw, field),
+            },
+        };
+        let test = match test {
+            Ok(test) => test,
+            // A value still being typed is left out until it's whole
+            Err(ProblemKind::Incomplete) => return Node::All,
+            Err(kind) => {
+                self.problem(span, kind);
+                return Node::All;
+            }
+        };
+        self.terms.push(span);
+        let term = Node::Term(Term { field, test });
+        if negated { not(term) } else { term }
+    }
+
+    /// `has:` and `type:`, whose values follow their colons: a pasted "Type: x" is text
+    fn flag_term(&mut self, flag: Flag, word: &Word, value: &Word, span: Range<usize>) -> Node {
+        if value.is_empty() {
+            if self.at_end() {
+                return Node::All;
+            }
+            return self.word(word, span);
+        }
+        let name = value.text();
+        let node = match flag {
+            Flag::Has => Has::from_name(&name).map(Node::Has),
+            Flag::Type => DemoType::from_name(&name).map(Node::Type),
+        };
+        if let Some(node) = node {
+            self.terms.push(span);
+            return node;
+        }
+        let known: Vec<&str> = match flag {
+            Flag::Has => Has::ALL.iter().map(|has| has.name()).collect(),
+            Flag::Type => DemoType::ALL
+                .iter()
+                .map(|demo_type| demo_type.name())
+                .collect(),
+        };
+        // Still being typed, as `has:ta` on its way to `has:tags`
+        if self.at_end() && being_typed(&name, known) {
+            return Node::All;
+        }
+        let kind = match flag {
+            Flag::Has => ProblemKind::UnknownHas(name),
+            Flag::Type => ProblemKind::UnknownType(name),
+        };
+        self.problem(span, kind);
+        Node::All
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Flag {
+    Has,
+    Type,
+}
+
+/// The test of a field of text
+fn text_test(op: Op, value: &str, field: Field) -> Result<Test, ProblemKind> {
+    match op {
+        Op::Contains => Ok(Test::Contains(fold(value))),
+        Op::Equals => Ok(Test::Equals(fold(value))),
+        _ => Err(ProblemKind::CantCompare(field)),
+    }
+}
+
+/// The test of `player:`: a SteamID, in any form, or else a name
+fn player_test(op: Op, value: &str, field: Field) -> Result<Test, ProblemKind> {
+    if matches!(
+        op,
+        Op::Less | Op::LessOrEqual | Op::Greater | Op::GreaterOrEqual
+    ) {
+        return Err(ProblemKind::CantCompare(field));
+    }
+    match steam_id::parse(value) {
+        Shape::Id(id) => Ok(Test::SteamId(id)),
+        Shape::Vanity => Err(ProblemKind::VanityUrl),
+        Shape::NotAnId => text_test(op, value, field),
+    }
+}
+
+/// The test of `class:`; a class still being typed at the end of the search is left out
+fn class_test(op: Op, value: &str, at_end: bool) -> Result<Test, ProblemKind> {
+    if matches!(
+        op,
+        Op::Less | Op::LessOrEqual | Op::Greater | Op::GreaterOrEqual
+    ) {
+        return Err(ProblemKind::CantCompare(Field::Class));
+    }
+    if let Some(class) = Class::from_name(value) {
+        return Ok(Test::Class(class));
+    }
+    let names = Class::ALL.iter().map(|class| class.name()).chain([
+        "demo",
+        "heavyweapons",
+        "hwg",
+        "engi",
+        "engie",
+    ]);
+    if at_end && being_typed(value, names) {
+        Err(ProblemKind::Incomplete)
+    } else {
+        Err(ProblemKind::NotAClass(value.to_owned()))
+    }
+}
+
+/// Whether `value` is the start of one of `names`, ignoring ASCII case
+fn being_typed<'a>(value: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
+    names.into_iter().any(|name| {
+        name.get(..value.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(value))
+    })
+}
+
+/// Whether a word starts with a name the syntax knows and its colon, so that a field before it
+/// doesn't take it as its value
+fn has_known_name(word: &Word) -> bool {
+    word.unquoted_start()
+        .split_once(':')
+        .is_some_and(|(name, _)| Name::parse(name).is_some())
+}
+
+/// The terms together, without the ones that match every demo
+pub(super) fn and(nodes: Vec<Node>) -> Node {
+    let mut flat = Vec::new();
+    for node in nodes {
+        match node {
+            Node::All => (),
+            Node::And(inner) => flat.extend(inner),
+            node => flat.push(node),
+        }
+    }
+    match flat.len() {
+        0 => Node::All,
+        1 => flat.pop().unwrap_or(Node::All),
+        _ => Node::And(flat),
+    }
+}
+
+/// Either of the terms. The ones that match every demo are empty or unfinished, as in
+/// `badwater OR map:` while it's typed, so they're left out rather than making the whole match
+/// every demo.
+pub(super) fn or(nodes: Vec<Node>) -> Node {
+    let mut flat = Vec::new();
+    for node in nodes {
+        match node {
+            Node::All => (),
+            Node::Or(inner) => flat.extend(inner),
+            node => flat.push(node),
+        }
+    }
+    match flat.len() {
+        0 => Node::All,
+        1 => flat.pop().unwrap_or(Node::All),
+        _ => Node::Or(flat),
+    }
+}
+
+pub(super) fn not(node: Node) -> Node {
+    match node {
+        Node::Not(inner) => *inner,
+        node => Node::Not(Box::new(node)),
+    }
+}
+
+/// The name of a field close to what was typed, as "player" is to "playr", for a hint
+fn near_name(typed: &str) -> Option<&'static str> {
+    let typed = typed.to_ascii_lowercase();
+    let len = typed.chars().count();
+    if len < 4 {
+        return None;
+    }
+    let most = if len >= 7 { 2 } else { 1 };
+    Name::all()
+        .map(|name| (distance(&typed, name), name))
+        .filter(|(distance, _)| *distance <= most)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, name)| name)
+}
+
+/// The edits from one text to another, a swap of two letters next to each other counting as one
+fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    // Three rows of the table: two back, one back, and this one
+    let mut two_back = vec![0_usize; b.len() + 1];
+    let mut one_back: Vec<usize> = (0..=b.len()).collect();
+    let mut row = vec![0_usize; b.len() + 1];
+    for (i, &a_char) in a.iter().enumerate() {
+        if let Some(first) = row.first_mut() {
+            *first = i + 1;
+        }
+        for (j, &b_char) in b.iter().enumerate() {
+            let cost = usize::from(a_char != b_char);
+            let deleted = one_back.get(j + 1).map_or(usize::MAX, |d| d + 1);
+            let inserted = row.get(j).map_or(usize::MAX, |d| d + 1);
+            let replaced = one_back.get(j).map_or(usize::MAX, |d| d + cost);
+            let mut best = deleted.min(inserted).min(replaced);
+            let swapped =
+                i > 0 && j > 0 && a.get(i - 1) == Some(&b_char) && b.get(j - 1) == Some(&a_char);
+            if swapped && let Some(d) = two_back.get(j - 1) {
+                best = best.min(d + 1);
+            }
+            if let Some(cell) = row.get_mut(j + 1) {
+                *cell = best;
+            }
+        }
+        std::mem::swap(&mut two_back, &mut one_back);
+        std::mem::swap(&mut one_back, &mut row);
+    }
+    one_back.last().copied().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{distance, near_name};
+
+    #[test]
+    fn test_distance() {
+        assert_eq!(distance("player", "player"), 0);
+        assert_eq!(distance("playr", "player"), 1);
+        assert_eq!(distance("palyer", "player"), 1);
+        assert_eq!(distance("", "map"), 3);
+        assert_eq!(distance("map", ""), 3);
+        assert_eq!(distance("recroded", "recorded"), 1);
+        assert_eq!(distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn test_near_names() {
+        assert_eq!(near_name("playr"), Some("player"));
+        assert_eq!(near_name("Sever"), Some("server"));
+        assert_eq!(near_name("recroded"), Some("recorded"));
+        // Too short to guess
+        assert_eq!(near_name("mpa"), None);
+        assert_eq!(near_name("steam"), None);
+    }
+}

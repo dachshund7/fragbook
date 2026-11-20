@@ -1,0 +1,293 @@
+//! Binds the terms about players to the players they describe
+//!
+//! Terms about players are of two kinds. Identities name a player: `player:` (a name or a
+//! SteamID), a bare SteamID, `player:( … )`, and `client:`, the player who recorded the demo.
+//! Attributes describe one: `class:`. The rules:
+//!
+//! - In terms joined by AND, the attributes describe each player that the identities beside them
+//!   name. So `player:x class:scout` is x playing Scout, and `player:x -class:medic` is x, not
+//!   playing Medic. This takes in attributes inside OR, NOT and parentheses that name no player
+//!   themselves: `player:x class:(scout OR soldier)`.
+//! - Where `player:` and `client:` are side by side, the attributes describe the `player:`
+//!   players, and `client:` only says who recorded the demo: `client:me player:x class:medic` is
+//!   x playing Medic in a demo I recorded.
+//! - Identities joined by OR are one identity: `(player:a OR player:b) class:spy`. So is a group
+//!   of `player:`, whose terms are all about one player: `player:(mad max)` is a player with both
+//!   words in a name.
+//! - Attributes with no identity beside them describe the players of the group around them, and
+//!   at the top, each attribute is about any player on its own: `class:spy` is a demo with a Spy,
+//!   `-class:medic` one without a Medic, and `class:spy class:medic` one with both, played by
+//!   anyone.
+//! - A negated identity, `-player:x`, names no one: the demo doesn't have x.
+//! - `client:` with a name and no attribute stays a test of the demo's header, which needs no
+//!   analysis.
+//!
+//! The result is a tree in which every term about a player is inside a [`Node::AnyPlayer`], where
+//! it's tested on each player in turn, and without groups.
+
+use super::{
+    Field, Node, Term, Test,
+    parser::{and, or},
+};
+
+/// The query's tree with its terms about players bound to players
+pub(super) fn bind(root: Node) -> Node {
+    let bound = bind_node(root);
+    let node = settle(bound);
+    any_player_for_each_attribute(node)
+}
+
+/// A node after binding what it can, and what's left for the nodes around it
+struct Bound {
+    node: Node,
+    /// The node is an identity: an identity term, or identities joined by OR
+    identity: bool,
+    /// The node holds attributes that no identity has taken yet
+    loose: bool,
+}
+
+impl Bound {
+    fn other(node: Node) -> Self {
+        Self {
+            node,
+            identity: false,
+            loose: false,
+        }
+    }
+}
+
+fn bind_node(node: Node) -> Bound {
+    match node {
+        Node::Term(Term {
+            field: Field::Player | Field::Client,
+            ..
+        })
+        | Node::SteamId(_)
+        | Node::PlayerGroup(_) => Bound {
+            node,
+            identity: true,
+            loose: false,
+        },
+        Node::Term(Term {
+            field: Field::Class,
+            ..
+        }) => Bound {
+            node,
+            identity: false,
+            loose: true,
+        },
+        Node::Not(inner) => {
+            // A negated identity names no one, so it's settled here: the demo doesn't have that
+            // player. Its loose attributes stay loose, so that `player:x -class:medic` is about x.
+            let inner = bind_node(*inner);
+            let loose = inner.loose;
+            Bound {
+                node: Node::Not(Box::new(settle(inner))),
+                identity: false,
+                loose,
+            }
+        }
+        Node::Or(nodes) => {
+            let bound: Vec<Bound> = nodes.into_iter().map(bind_node).collect();
+            let identity = bound.iter().all(|node| node.identity);
+            let loose = bound.iter().any(|node| node.loose);
+            let nodes = if identity {
+                bound.into_iter().map(|node| node.node).collect()
+            } else {
+                // Not one identity, so its identities name players of their own
+                bound.into_iter().map(settle).collect()
+            };
+            Bound {
+                node: or(nodes),
+                identity,
+                loose,
+            }
+        }
+        Node::And(nodes) => bind_and(nodes),
+        // Bound on its own, rather than with the terms around it
+        Node::Group(inner) => bind_node(*inner),
+        Node::All
+        | Node::Word(_)
+        | Node::Term(_)
+        | Node::Has(_)
+        | Node::Type(_)
+        | Node::AnyPlayer(_)
+        | Node::IsRecorder => Bound::other(node),
+    }
+}
+
+/// Terms joined by AND: each identity among them takes the loose attributes of the others, but
+/// `client:` only where no `player:` is beside it
+fn bind_and(nodes: Vec<Node>) -> Bound {
+    let mut identities = Vec::new();
+    let mut attributes = Vec::new();
+    let mut rest = Vec::new();
+    for node in nodes {
+        let bound = bind_node(node);
+        if bound.identity {
+            identities.push(bound.node);
+        } else if bound.loose {
+            attributes.push(bound.node);
+        } else {
+            rest.push(bound.node);
+        }
+    }
+
+    if identities.is_empty() {
+        // Left for the group around, or for any player at the top
+        let loose = !attributes.is_empty();
+        rest.extend(attributes);
+        return Bound {
+            node: and(rest),
+            identity: false,
+            loose,
+        };
+    }
+
+    let attributes = and(attributes);
+    let players_named = identities.iter().any(names_other_players);
+    for identity in identities {
+        let attributes = if players_named && !names_other_players(&identity) {
+            Node::All
+        } else {
+            attributes.clone()
+        };
+        rest.push(any_player(identity, attributes));
+    }
+    Bound::other(and(rest))
+}
+
+/// Whether an identity names players with `player:`, a SteamID or a group of `player:`, rather
+/// than only being `client:`
+fn names_other_players(identity: &Node) -> bool {
+    match identity {
+        Node::Term(Term {
+            field: Field::Client,
+            ..
+        }) => false,
+        Node::Or(nodes) => nodes.iter().any(names_other_players),
+        _ => true,
+    }
+}
+
+/// A node as it is once nothing around it can take it: an identity becomes a test of whether
+/// the demo has that player
+fn settle(bound: Bound) -> Node {
+    if bound.identity {
+        any_player(bound.node, Node::All)
+    } else {
+        bound.node
+    }
+}
+
+/// Whether some player is the one `identity` names, and has the `attributes`
+fn any_player(identity: Node, attributes: Node) -> Node {
+    // `client:` alone is a test of the header, which a demo that isn't analysed has too
+    if attributes == Node::All && is_header_only(&identity) {
+        return identity;
+    }
+    match identity {
+        // Each of the players it names, with the attributes
+        Node::Or(alternatives) => or(alternatives
+            .into_iter()
+            .map(|alternative| any_player(alternative, attributes.clone()))
+            .collect()),
+        identity => Node::AnyPlayer(Box::new(and(vec![player_test(identity), attributes]))),
+    }
+}
+
+/// Whether an identity only reads the demo's header: `client:` with a name, or several joined by
+/// OR
+fn is_header_only(identity: &Node) -> bool {
+    match identity {
+        Node::Term(Term {
+            field: Field::Client,
+            test,
+        }) => !matches!(test, Test::SteamId(_)),
+        Node::Or(nodes) => nodes.iter().all(is_header_only),
+        _ => false,
+    }
+}
+
+/// The test an identity makes of a player: `client:` is the player who recorded the demo, if the
+/// header names them; a group of `player:` is its terms
+fn player_test(identity: Node) -> Node {
+    match identity {
+        Node::Term(Term {
+            field: Field::Client,
+            ..
+        }) => and(vec![Node::IsRecorder, identity]),
+        // Whatever is inside is about this player: its own groups too
+        Node::PlayerGroup(inner) => ungroup(*inner),
+        identity => identity,
+    }
+}
+
+/// A tree without its groups, which inside a group of `player:` are all about the one player
+fn ungroup(node: Node) -> Node {
+    match node {
+        Node::Group(inner) | Node::PlayerGroup(inner) => ungroup(*inner),
+        Node::Not(inner) => Node::Not(Box::new(ungroup(*inner))),
+        Node::And(nodes) => and(nodes.into_iter().map(ungroup).collect()),
+        Node::Or(nodes) => or(nodes.into_iter().map(ungroup).collect()),
+        node => node,
+    }
+}
+
+/// At the top, each attribute that no identity took is about any player, alone: the nodes around
+/// it, NOT included, stay about the demo
+fn any_player_for_each_attribute(node: Node) -> Node {
+    match node {
+        Node::Term(Term {
+            field: Field::Class,
+            ..
+        }) => Node::AnyPlayer(Box::new(node)),
+        Node::Not(inner) => Node::Not(Box::new(any_player_for_each_attribute(*inner))),
+        Node::And(nodes) => Node::And(
+            nodes
+                .into_iter()
+                .map(any_player_for_each_attribute)
+                .collect(),
+        ),
+        Node::Or(nodes) => Node::Or(
+            nodes
+                .into_iter()
+                .map(any_player_for_each_attribute)
+                .collect(),
+        ),
+        // Already bound, or gone in binding
+        Node::AnyPlayer(_)
+        | Node::All
+        | Node::Word(_)
+        | Node::SteamId(_)
+        | Node::Term(_)
+        | Node::Has(_)
+        | Node::Type(_)
+        | Node::IsRecorder
+        | Node::Group(_)
+        | Node::PlayerGroup(_) => node,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Query;
+
+    /// The bound tree of a query, as the tests compare it
+    fn tree(query: &str) -> String {
+        format!("{:?}", Query::parse(query).root)
+    }
+
+    #[test]
+    fn test_no_groups_are_left() {
+        for query in [
+            "(player:a class:medic) (player:b class:scout)",
+            "player:(a (b c)) class:x",
+            "((map:x map:y)) (class:spy)",
+            "-(player:(a -b))",
+        ] {
+            let tree = tree(query);
+            assert!(!tree.contains("Group"), "{query}: {tree}");
+        }
+    }
+}

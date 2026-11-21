@@ -5,7 +5,8 @@
 //! folded as the search reads it (see [`typed_term`] and [`fold`]), as `name:value ` with the
 //! operator typed kept and the value quoted if it must be (see [`query::quote_value`]). In a
 //! field's parentheses, as in `class:(scout OR s`, every word is a value of that field (see
-//! [`group_at`]), and completes without the field's name.
+//! [`group_at`]), and completes without the field's name. A player whose SteamID starts with the
+//! digits typed is offered by it, and not again by their name.
 //!
 //! A completion replaces the whole word the caret is in, the part after the caret too. After a
 //! value it adds a space, and swallows one space that already followed the word, so that
@@ -263,10 +264,23 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
     } else {
         Vec::new()
     };
-    // What's inserted: a player's name, not the SteamID3 that every label has
+    // Then by name, but not those offered by ID, whose labels would be the same
+    let by_id: Vec<u64> = values
+        .iter()
+        .filter_map(|(_inserted, player)| player.map(|player| player.steam_id))
+        .collect();
     let left = MAX_SUGGESTIONS.saturating_sub(values.len());
-    values.extend(known.matching(name, &wanted, left));
+    values.extend(
+        known
+            .matching(name, &wanted, left + by_id.len())
+            .into_iter()
+            .filter(|(_inserted, player)| {
+                player.is_none_or(|player| !by_id.contains(&player.steam_id))
+            })
+            .take(left),
+    );
 
+    // What's inserted: a player's name, not the SteamID3 that every label has
     values
         .into_iter()
         .map(|(inserted, player)| {
@@ -405,6 +419,24 @@ mod tests {
         assert_eq!(suggestion.caret, 13);
         // Once they're closed, a name again
         assert_eq!(labels("map:(x) pla", None), ["player:"]);
+    }
+
+    #[test]
+    fn test_a_player_is_offered_once() {
+        let known = KnownValues::new(
+            library::KnownValues {
+                players: vec![KnownPlayer {
+                    name: "7656".into(),
+                    steam_id: 76_561_198_000_000_000,
+                }],
+                ..library::KnownValues::default()
+            },
+            Vec::new(),
+        );
+        // By their SteamID, which their name starts like
+        let suggestions = suggest("player:7656", None, &known);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].query, "player:76561198000000000 ");
     }
 
     #[test]

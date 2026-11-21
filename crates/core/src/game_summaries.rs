@@ -277,7 +277,12 @@ impl Drop for Owner {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, sync::Arc, thread, time::Duration};
+    use std::{
+        path::Path,
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use super::{Claim, Owner};
     use crate::{
@@ -401,6 +406,13 @@ mod tests {
         let runtime = runtime();
         let summaries = Arc::clone(&fixture.summaries);
         let get = runtime.spawn(async move { summaries.get(path).await });
+        // Waiting, which it does once it holds a receiver beside the claim's own: if it claimed
+        // only after the load, it would read the cache itself
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while owner.sender.receiver_count() < 2 {
+            assert!(Instant::now() < deadline, "the request never waited");
+            thread::sleep(Duration::from_millis(1));
+        }
 
         owner.load_or_parse(&|| false).unwrap();
 

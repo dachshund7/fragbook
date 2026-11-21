@@ -1,19 +1,19 @@
 //! Completion of the search field's word at the caret
 //!
 //! A word without a field's name completes to the names that contain it, ignoring case, as
-//! `name:`. A word with one completes to the values of the field that contain its value, folded
-//! as the search folds it (see [`fold`]), as `name:value ` with the operator typed kept and the
-//! value quoted if it must be (see [`query::quote_value`]). A completion replaces the whole word
-//! the caret is in, the part after the caret too. After a value it adds a space, and swallows one
-//! space that already followed the word, so that completing in the middle of a search doesn't
-//! double it. A `-` or `NOT` before a word stays, and the keywords `AND`, `OR` and `NOT` complete
-//! to nothing.
+//! `name:`. A word with one completes to the values of the field that contain its value, read and
+//! folded as the search reads it (see [`typed_term`] and [`fold`]), as `name:value ` with the
+//! operator typed kept and the value quoted if it must be (see [`query::quote_value`]). A
+//! completion replaces the whole word the caret is in, the part after the caret too. After a
+//! value it adds a space, and swallows one space that already followed the word, so that
+//! completing in the middle of a search doesn't double it. A `-` or `NOT` before a word stays, and
+//! the keywords `AND`, `OR` and `NOT` complete to nothing.
 
 use std::borrow::Cow;
 
 use fragbook_core::{
     library::KnownPlayer,
-    search::{Class, DemoType, Field, Has, fold, names, steam3_text, words},
+    search::{Class, DemoType, Field, Has, TypedTerm, fold, names, steam3_text, typed_term, words},
 };
 
 use crate::{query, text};
@@ -220,7 +220,12 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
         (new_query, caret)
     };
 
-    let Some((name, value)) = typed.split_once(':') else {
+    let Some(TypedTerm {
+        name,
+        operator,
+        value,
+    }) = typed_term(typed)
+    else {
         // A name being typed, which is letters only
         if !typed.bytes().all(|b| b.is_ascii_alphabetic()) {
             return Vec::new();
@@ -243,12 +248,6 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
         return Vec::new();
     }
 
-    let operator_len = ["==", "!=", "<>", "<=", ">=", "=", "<", ">"]
-        .into_iter()
-        .find(|operator| value.starts_with(operator))
-        .map_or(0, str::len);
-    let operator = text::slice(value, 0..operator_len);
-    let value = unquote(text::slice(value, operator_len..value.len()));
     let wanted = fold(&value);
     // One space follows the completion. Another one would make an empty word.
     let after = after.strip_prefix(' ').unwrap_or(after);
@@ -278,37 +277,12 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
         .collect()
 }
 
-/// A value as typed, without its quotes and the backslashes before what they escape, as a phrase
-/// still being typed reads
-fn unquote(value: &str) -> String {
-    let Some(quoted) = value.strip_prefix('"') else {
-        return value.to_owned();
-    };
-    let mut unquoted = String::with_capacity(quoted.len());
-    let mut chars = quoted.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => break,
-            '\\' => match chars.next() {
-                Some(escaped @ ('"' | '\\')) => unquoted.push(escaped),
-                Some(other) => {
-                    unquoted.push('\\');
-                    unquoted.push(other);
-                }
-                None => unquoted.push('\\'),
-            },
-            c => unquoted.push(c),
-        }
-    }
-    unquoted
-}
-
 #[cfg(test)]
 #[expect(clippy::indexing_slicing, reason = "a test that indexes wrongly fails")]
 mod tests {
     use fragbook_core::library::{self, KnownPlayer};
 
-    use super::{KnownValues, MAX_SUGGESTIONS, Suggestion, suggest, unquote};
+    use super::{KnownValues, MAX_SUGGESTIONS, Suggestion, suggest};
     use crate::{tests::random_text, text};
 
     fn known() -> KnownValues {
@@ -369,6 +343,8 @@ mod tests {
         assert_eq!(labels("type:", None), ["pov", "stv"]);
         assert_eq!(labels("has:ta", None), ["tags"]);
         assert_eq!(labels("has:t", None), ["tags", "events", "killstreaks"]);
+        // A flag has no operators, so "=t" is no flag's name
+        assert_eq!(labels("has:=t", None), Vec::<String>::new());
         assert_eq!(labels("class:med", None), ["medic"]);
         assert_eq!(labels("folder:", None), ["Demos"]);
         assert_eq!(labels("tag:\"good", None), ["good game"]);
@@ -453,14 +429,6 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(suggest("player:", None, &known).len(), MAX_SUGGESTIONS);
-    }
-
-    #[test]
-    fn test_unquote() {
-        assert_eq!(unquote("x"), "x");
-        assert_eq!(unquote("\"a b"), "a b");
-        assert_eq!(unquote("\"a\\\"b\""), "a\"b");
-        assert_eq!(unquote("\"a\\"), "a\\");
     }
 
     #[test]

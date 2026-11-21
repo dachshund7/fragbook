@@ -57,6 +57,71 @@ pub fn names() -> impl Iterator<Item = &'static str> {
     Name::all()
 }
 
+/// What a field's value can start with, and the comparison each makes: the two-character ones
+/// first, so that `<=` isn't read as `<`. `!=` and `<>` are `=`, negated.
+const OPERATORS: [(&str, Op); 8] = [
+    ("==", Op::Equals),
+    ("!=", Op::Equals),
+    ("<>", Op::Equals),
+    ("<=", Op::LessOrEqual),
+    (">=", Op::GreaterOrEqual),
+    ("=", Op::Equals),
+    ("<", Op::Less),
+    (">", Op::Greater),
+];
+
+/// The operator that a value whose unquoted start is `start` begins with, if any
+fn operator(start: &str) -> Option<(&'static str, Op)> {
+    OPERATORS
+        .into_iter()
+        .find(|(prefix, _op)| start.starts_with(prefix))
+}
+
+/// A field's term as it's typed, as the search reads it, for completions
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedTerm<'a> {
+    /// The name before the colon, as typed, which may not be one the syntax knows
+    pub name: &'a str,
+    /// The operator after the colon, as typed, or `""`. `has:` and `type:` have none: they take
+    /// what follows the colon whole.
+    pub operator: &'static str,
+    /// The value after it, without its quotes and the backslashes of its escapes. A phrase still
+    /// being typed has no closing quote.
+    pub value: String,
+}
+
+/// The first word of `text` as a term of a field, `name:` with an operator and a value: `None` if
+/// it doesn't start with a name of letters and a colon
+#[must_use]
+pub fn typed_term(text: &str) -> Option<TypedTerm<'_>> {
+    let Spanned {
+        token: Token::Word(word),
+        span,
+    } = tokens(text).into_iter().next()?
+    else {
+        return None;
+    };
+    let (name, _rest) = word.unquoted_start().split_once(':')?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let value = word.after(name.len() + 1);
+    let operator = match Name::parse(name) {
+        // As `flag_term` reads them
+        Some(Name::Has | Name::Type) => "",
+        Some(Name::Field(_)) | None => {
+            operator(value.unquoted_start()).map_or("", |(prefix, _op)| prefix)
+        }
+    };
+
+    Some(TypedTerm {
+        // ASCII letters, as the word has them
+        name: text.get(span.start..span.start + name.len())?,
+        operator,
+        value: value.after(operator.len()).text(),
+    })
+}
+
 pub(super) fn parse(text: &str) -> Query {
     let tokens = tokens(text);
     let mut highlights: Vec<Highlight> = tokens
@@ -318,19 +383,8 @@ impl Parser {
     /// A field's term, from its value with the operator before it
     fn value_term(&mut self, field: Field, value: &Word, span: Range<usize>) -> Node {
         let start = value.unquoted_start();
-        let (op, op_len) = [
-            ("==", Op::Equals),
-            ("!=", Op::Equals),
-            ("<>", Op::Equals),
-            ("<=", Op::LessOrEqual),
-            (">=", Op::GreaterOrEqual),
-            ("=", Op::Equals),
-            ("<", Op::Less),
-            (">", Op::Greater),
-        ]
-        .into_iter()
-        .find(|(prefix, _)| start.starts_with(prefix))
-        .map_or((Op::Contains, 0), |(prefix, op)| (op, prefix.len()));
+        let (op, op_len) =
+            operator(start).map_or((Op::Contains, 0), |(prefix, op)| (op, prefix.len()));
         let negated = start.starts_with("!=") || start.starts_with("<>");
         let value = value.after(op_len);
         let raw = value.text();
@@ -562,7 +616,38 @@ fn distance(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{distance, near_name};
+    use super::{TypedTerm, distance, near_name, typed_term};
+
+    #[test]
+    fn test_typed_term() {
+        let term = |name, operator, value: &str| {
+            Some(TypedTerm {
+                name,
+                operator,
+                value: value.to_owned(),
+            })
+        };
+        assert_eq!(typed_term("map:pl"), term("map", "", "pl"));
+        assert_eq!(typed_term("MAP:"), term("MAP", "", ""));
+        assert_eq!(typed_term("map:<=up"), term("map", "<=", "up"));
+        assert_eq!(typed_term("map:!="), term("map", "!=", ""));
+        // Flags take what follows the colon whole
+        assert_eq!(typed_term("has:=t"), term("has", "", "=t"));
+        assert_eq!(typed_term("TYPE:<s"), term("TYPE", "", "<s"));
+        // Quotes, closed or still being typed, and escapes in them
+        assert_eq!(typed_term(r#"tag:"good ga"#), term("tag", "", "good ga"));
+        assert_eq!(typed_term(r#"map:="a\"b" x"#), term("map", "=", r#"a"b"#));
+        // An operator in quotes is text
+        assert_eq!(typed_term(r#"map:"=x"#), term("map", "", "=x"));
+        // A quote inside a value is text
+        assert_eq!(typed_term(r#"player:5"9"#), term("player", "", r#"5"9"#));
+        // Not a name of letters before a colon
+        assert_eq!(typed_term("map"), None);
+        assert_eq!(typed_term("STEAM_0:1:5"), None);
+        assert_eq!(typed_term(":x"), None);
+        assert_eq!(typed_term(r#""a:b"#), None);
+        assert_eq!(typed_term("(map:x"), None);
+    }
 
     #[test]
     fn test_distance() {

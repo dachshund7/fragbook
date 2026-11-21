@@ -30,7 +30,7 @@ use std::ops::Range;
 
 pub use eval::{Candidate, Player};
 pub use fold::fold;
-pub use parser::names;
+pub use parser::{TypedTerm, names, typed_term};
 pub use steam_id::steam3_text;
 use values::{DateRange, NumberRange};
 

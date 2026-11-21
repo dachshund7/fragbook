@@ -136,7 +136,7 @@ The two apps search differently, and nothing is shared between them.
 - **Leniency:** an error matches nothing (`Problem::is_error`), a hint changes nothing, an unknown `name:` is text (with "did you mean"), and a value still being typed at the end is left out.
 - **Adding a field** touches `Field` (its name, kind and description), the parser if its values are new (`values.rs`), `eval.rs` and `Candidate`, the library's columns if the data is new (`library/db.rs`, bumping `SCHEMA_VERSION`), and the values `autocomplete.rs` offers.
 
-`fragbook-app`'s `query.rs` gives the UIs the highlights, the problem to show and `quote_value`; `autocomplete.rs` completes names and values from `Library::known_values`.
+`fragbook-app`'s `query.rs` gives the UIs the highlights, the problem to show and `quote_value`; `autocomplete.rs` completes names and values from `Library::known_values`, reading the word at the caret with the core's `typed_term`, which shares the parser's operators and quoting.
 
 ### The library
 

@@ -76,17 +76,49 @@ pub enum Msg {
     Retry,
 }
 
+/// What the page shows where the list goes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown<'a> {
+    /// That it's loading: no search has answered yet, or the folders have no demos while a scan,
+    /// which may find some, runs
+    Loading,
+    /// Why the search failed
+    Error(&'a str),
+    /// Why the list is empty
+    Empty(Empty),
+    List,
+}
+
 /// Why the list is empty
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(clippy::enum_variant_names, reason = "each says what there's none of")]
 pub enum Empty {
-    /// The user added no folders yet
+    /// The user added no folders yet, so the page offers to add one
     NoFolders,
-    /// The first scan hasn't found the folders' demos yet
-    Scanning,
     /// The folders have no demos
     NoDemos,
     /// The search found nothing
     NoMatches,
+}
+
+impl Empty {
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::NoFolders => "No Demo Folders",
+            Self::NoDemos => "No Demos",
+            Self::NoMatches => "No Demos Found",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::NoFolders => "Add the folders where you keep demos",
+            Self::NoDemos => "The demo folders have no demos yet",
+            Self::NoMatches => "No demos match the search",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -113,8 +145,6 @@ pub struct Library {
     known_stale: bool,
     known_generation: u64,
     listed: Listed,
-    /// The demos of `listed`, which the selection and the dialogs go by
-    demos: Arc<[Arc<Demo>]>,
     /// Bumped with each list that arrives and isn't the one shown
     revision: u64,
     /// Of the last search
@@ -150,7 +180,6 @@ impl Library {
             known_stale: true,
             known_generation: 0,
             listed: Listed::default(),
-            demos: Arc::new([]),
             revision: 0,
             generation: 0,
             answered: false,
@@ -208,46 +237,34 @@ impl Library {
         &self.listed.demos
     }
 
-    /// The demos shown
-    #[must_use]
-    pub const fn demos(&self) -> &Arc<[Arc<Demo>]> {
-        &self.demos
-    }
-
-    /// Changes whenever [`Self::demos`] does
+    /// Changes whenever [`Self::listed`] does
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Whether a search has answered, so that there's a list to show, even an empty one
+    /// What shows where the list goes: an error over the list, and before the first answer,
+    /// nothing yet
     #[must_use]
-    pub const fn is_answered(&self) -> bool {
-        self.answered
-    }
-
-    /// Why the search failed
-    #[must_use]
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    /// Why the list is empty, if it is
-    #[must_use]
-    pub fn empty(&self, context: &Context) -> Option<Empty> {
-        // Before the first answer, there's nothing to say yet
-        if !self.demos.is_empty() || self.error.is_some() || !self.answered {
-            return None;
+    pub fn shown(&self, context: &Context) -> Shown<'_> {
+        if let Some(error) = &self.error {
+            return Shown::Error(error);
         }
-        Some(if context.settings.demo_dirs.is_empty() {
-            Empty::NoFolders
+        if !self.answered {
+            return Shown::Loading;
+        }
+        if !self.listed.demos.is_empty() {
+            return Shown::List;
+        }
+        if context.settings.demo_dirs.is_empty() {
+            Shown::Empty(Empty::NoFolders)
         } else if !self.query.matches_all() {
-            Empty::NoMatches
+            Shown::Empty(Empty::NoMatches)
         } else if context.scanning {
-            Empty::Scanning
+            Shown::Loading
         } else {
-            Empty::NoDemos
-        })
+            Shown::Empty(Empty::NoDemos)
+        }
     }
 
     /// Whether rows say which folder their demo is in, which they do with more than one
@@ -264,7 +281,7 @@ impl Library {
     /// The bottom bar's counts and sizes
     #[must_use]
     pub fn totals(&self) -> Totals {
-        Totals::of(&self.demos, &self.selection)
+        Totals::of(&self.listed.demos, &self.selection)
     }
 
     /// What the bottom bar says about background analysis, if anything
@@ -374,7 +391,7 @@ impl Library {
                 Vec::new()
             }
             Msg::TagSelected => {
-                let demos = self.selection.demos(&self.demos);
+                let demos = self.selection.demos(&self.listed.demos);
                 if demos.is_empty() || self.dialog.is_some() {
                     return Vec::new();
                 }
@@ -383,7 +400,7 @@ impl Library {
                 vec![Command::Request(request)]
             }
             Msg::DeleteSelected => {
-                let demos = self.selection.demos(&self.demos);
+                let demos = self.selection.demos(&self.listed.demos);
                 if !demos.is_empty() && self.dialog.is_none() {
                     self.dialog = Some(Dialog::delete_each(demos));
                 }
@@ -447,13 +464,7 @@ impl Library {
     /// can tell by pointer that nothing changed
     fn show(&mut self, listed: Listed) {
         if listed.demos != self.listed.demos {
-            let demos: Arc<[Arc<Demo>]> = listed
-                .demos
-                .iter()
-                .map(|listed| Arc::clone(&listed.demo))
-                .collect();
-            self.selection = self.selection.carried(&self.demos, &demos);
-            self.demos = demos;
+            self.selection = self.selection.carried(&self.listed.demos, &listed.demos);
             self.revision += 1;
             self.listed.demos = listed.demos;
         }
@@ -550,9 +561,13 @@ impl Library {
 
     fn open_dialog(&mut self, path: &str, dialog: impl FnOnce(&Demo) -> Dialog) {
         if self.dialog.is_none()
-            && let Some(demo) = self.demos.iter().find(|demo| demo.path == path)
+            && let Some(listed) = self
+                .listed
+                .demos
+                .iter()
+                .find(|listed| listed.demo.path == path)
         {
-            self.dialog = Some(dialog(demo));
+            self.dialog = Some(dialog(&listed.demo));
         }
     }
 
@@ -573,11 +588,11 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Instant};
+    use std::time::Instant;
 
-    use fragbook_core::demo::{Demo, SortKey};
+    use fragbook_core::demo::SortKey;
 
-    use super::{Empty, Library, Msg, REFRESH_INTERVAL, SEARCH_DELAY};
+    use super::{Empty, Library, Msg, REFRESH_INTERVAL, SEARCH_DELAY, Shown};
     use crate::{
         list::{Listed, ListedDemo, Sort},
         query::Query,
@@ -591,13 +606,8 @@ mod tests {
 
     fn listed(names: &[&str]) -> Listed {
         Listed {
-            demos: names
-                .iter()
-                .map(|name| ListedDemo {
-                    demo: demo(name, 1000, &[]),
-                    folder: "Demos".into(),
-                })
-                .collect(),
+            demos: crate::selection::tests::listed(names.iter().map(|name| demo(name, 1000, &[])))
+                .into(),
             unanalysed: 0,
         }
     }
@@ -620,8 +630,11 @@ mod tests {
         library
     }
 
-    fn names(demos: &[Arc<Demo>]) -> Vec<&str> {
-        demos.iter().map(|demo| demo.name.as_str()).collect()
+    fn names(listed: &[ListedDemo]) -> Vec<&str> {
+        listed
+            .iter()
+            .map(|listed| listed.demo.name.as_str())
+            .collect()
     }
 
     #[test]
@@ -647,7 +660,7 @@ mod tests {
             commands,
             [Command::Request(Request::KnownValues { generation: 1 })]
         );
-        assert_eq!(names(library.demos()), ["a", "b"]);
+        assert_eq!(names(library.listed()), ["a", "b"]);
         assert_eq!(library.revision(), 1);
     }
 
@@ -677,7 +690,7 @@ mod tests {
             now,
         );
 
-        assert_eq!(names(library.demos()), ["new"]);
+        assert_eq!(names(library.listed()), ["new"]);
     }
 
     #[test]
@@ -849,15 +862,41 @@ mod tests {
     }
 
     #[test]
+    fn test_what_shows() {
+        let now = Instant::now();
+        let context = context();
+        let (mut library, commands) = Library::new(&context, now);
+        assert_eq!(library.shown(&context), Shown::Loading);
+        library.reply(
+            Reply::Search {
+                generation: generation(&commands),
+                result: Err("no".into()),
+            },
+            now,
+        );
+        assert_eq!(library.shown(&context), Shown::Error("no"));
+        let commands = library.update(Msg::Retry, &context, now);
+        library.reply(
+            Reply::Search {
+                generation: generation(&commands),
+                result: Ok(listed(&["a"])),
+            },
+            now,
+        );
+        assert_eq!(library.shown(&context), Shown::List);
+    }
+
+    #[test]
     fn test_why_it_is_empty() {
         let now = Instant::now();
         let mut library = loaded(&[], now);
         let mut context = context();
-        assert_eq!(library.empty(&context), Some(Empty::NoFolders));
+        assert_eq!(library.shown(&context), Shown::Empty(Empty::NoFolders));
         context.settings.demo_dirs = vec![dir()];
-        assert_eq!(library.empty(&context), Some(Empty::NoDemos));
+        assert_eq!(library.shown(&context), Shown::Empty(Empty::NoDemos));
+        // A scan may find some
         context.scanning = true;
-        assert_eq!(library.empty(&context), Some(Empty::Scanning));
+        assert_eq!(library.shown(&context), Shown::Loading);
 
         library.update(
             Msg::Edited {
@@ -875,7 +914,7 @@ mod tests {
             },
             now,
         );
-        assert_eq!(library.empty(&context), Some(Empty::NoMatches));
+        assert_eq!(library.shown(&context), Shown::Empty(Empty::NoMatches));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use fragbook_core::demo::Demo;
 
-use crate::format;
+use crate::{format, list::ListedDemo};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
@@ -58,11 +58,12 @@ impl Selection {
             .map(|(index, _selected)| index)
     }
 
-    /// The selected demos of `demos`, the list the selection is for
+    /// The selected demos of `listed`, the list the selection is for
     #[must_use]
-    pub fn demos(&self, demos: &[Arc<Demo>]) -> Vec<Arc<Demo>> {
+    pub fn demos(&self, listed: &[ListedDemo]) -> Vec<Arc<Demo>> {
         self.indices()
-            .filter_map(|index| demos.get(index).cloned())
+            .filter_map(|index| listed.get(index))
+            .map(|listed| Arc::clone(&listed.demo))
             .collect()
     }
 
@@ -91,23 +92,26 @@ impl Selection {
         self.anchor = self.is_active().then_some(index);
     }
 
-    /// The selection of `old`, a list of `old_demos`, in the list `new_demos`: the same demos, by
-    /// path, with the anchor on the same one if it's still listed
+    /// The selection, of the list `old`, in the list `new`: the same demos, by path, with the
+    /// anchor on the same one if it's still listed
     #[must_use]
-    pub fn carried(&self, old_demos: &[Arc<Demo>], new_demos: &[Arc<Demo>]) -> Self {
+    pub fn carried(&self, old: &[ListedDemo], new: &[ListedDemo]) -> Self {
+        fn path(listed: &ListedDemo) -> &str {
+            &listed.demo.path
+        }
         let selected: std::collections::HashSet<&str> = self
             .indices()
-            .filter_map(|index| old_demos.get(index))
-            .map(|demo| demo.path.as_str())
+            .filter_map(|index| old.get(index))
+            .map(path)
             .collect();
         let anchor = self
             .anchor
-            .and_then(|anchor| old_demos.get(anchor))
-            .and_then(|demo| new_demos.iter().position(|new| new.path == demo.path));
+            .and_then(|anchor| old.get(anchor))
+            .and_then(|demo| new.iter().position(|listed| path(listed) == path(demo)));
         Self {
-            selected: new_demos
+            selected: new
                 .iter()
-                .map(|demo| selected.contains(demo.path.as_str()))
+                .map(|listed| selected.contains(path(listed)))
                 .collect(),
             anchor,
         }
@@ -134,17 +138,17 @@ pub struct Totals {
 
 impl Totals {
     #[must_use]
-    pub fn of(demos: &[Arc<Demo>], selection: &Selection) -> Self {
-        let size = |demos: &mut dyn Iterator<Item = &Arc<Demo>>| {
+    pub fn of(listed: &[ListedDemo], selection: &Selection) -> Self {
+        let size = |demos: &mut dyn Iterator<Item = &Demo>| {
             demos.map(|demo| demo.filesize).fold(0, u64::saturating_add)
         };
-        let selected = selection.demos(demos);
+        let selected = selection.demos(listed);
 
         Self {
-            count: demos.len(),
-            size: size(&mut demos.iter()),
+            count: listed.len(),
+            size: size(&mut listed.iter().map(|listed| &*listed.demo)),
             selected_count: selected.len(),
-            selected_size: size(&mut selected.iter()),
+            selected_size: size(&mut selected.iter().map(|demo| &**demo)),
         }
     }
 
@@ -176,6 +180,7 @@ pub(crate) mod tests {
     use fragbook_core::demo::Demo;
 
     use super::{Selection, Totals};
+    use crate::list::ListedDemo;
 
     pub fn demo(name: &str, filesize: u64, tags: &[&str]) -> Arc<Demo> {
         Arc::new(Demo {
@@ -192,6 +197,17 @@ pub(crate) mod tests {
             num_ticks: 0,
             is_stv: false,
         })
+    }
+
+    /// The demos, as a list of one folder shows them
+    pub fn listed(demos: impl IntoIterator<Item = Arc<Demo>>) -> Vec<ListedDemo> {
+        demos
+            .into_iter()
+            .map(|demo| ListedDemo {
+                demo,
+                folder: "Demos".into(),
+            })
+            .collect()
     }
 
     fn selected(selection: &Selection) -> Vec<usize> {
@@ -259,11 +275,11 @@ pub(crate) mod tests {
 
     #[test]
     fn test_totals() {
-        let demos = [
+        let demos = listed([
             demo("a", 1500, &[]),
             demo("b", 2500, &[]),
             demo("c", 1_000_000, &[]),
-        ];
+        ]);
         let mut selection = Selection::new(3);
         selection.click(0, false);
         selection.click(1, false);
@@ -273,7 +289,7 @@ pub(crate) mod tests {
         assert_eq!(totals.label(), "3 Demos (1.0 MB)");
         assert_eq!(totals.selected_label(), "2 Selected (4.0 kB)");
         assert_eq!(
-            Totals::of(&demos[..1], &Selection::new(1)).label(),
+            Totals::of(&listed([demo("a", 1500, &[])]), &Selection::new(1)).label(),
             "1 Demo (1.5 kB)"
         );
     }

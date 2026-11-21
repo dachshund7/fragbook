@@ -22,7 +22,7 @@ use fragbook_app::{
     list::{self, ListedDemo, SORT_KEYS, Sort},
     screens::{
         Context, Msg, PageId, PageMsg, dialogs as dialog_model,
-        library::{self, Empty, Library},
+        library::{self, Empty, Library, Shown},
     },
     selection::Selection,
 };
@@ -508,31 +508,20 @@ impl LibraryView {
             None => imp.banner.set_revealed(false),
         }
 
-        let visible = if let Some(error) = list.error() {
-            imp.error_page
-                .set_description(Some(&glib::markup_escape_text(error)));
-            "error"
-        } else {
-            match list.empty(context) {
-                None if !list.is_answered() => "loading",
-                None => "list",
-                Some(Empty::Scanning) => "loading",
-                Some(empty) => {
-                    let (title, description) = match empty {
-                        Empty::NoFolders => {
-                            ("No Demo Folders", "Add the folders where you keep demos")
-                        }
-                        Empty::NoDemos => ("No Demos", "The demo folders have no demos yet"),
-                        Empty::NoMatches | Empty::Scanning => {
-                            ("No Demos Found", "No demos match the search")
-                        }
-                    };
-                    imp.empty_page.set_title(title);
-                    imp.empty_page.set_description(Some(description));
-                    imp.add_folder.set_visible(empty == Empty::NoFolders);
-                    "empty"
-                }
+        let visible = match list.shown(context) {
+            Shown::Loading => "loading",
+            Shown::Error(error) => {
+                imp.error_page
+                    .set_description(Some(&glib::markup_escape_text(error)));
+                "error"
             }
+            Shown::Empty(empty) => {
+                imp.empty_page.set_title(empty.title());
+                imp.empty_page.set_description(Some(empty.description()));
+                imp.add_folder.set_visible(empty == Empty::NoFolders);
+                "empty"
+            }
+            Shown::List => "list",
         };
         imp.stack.set_visible_child_name(visible);
 
@@ -623,7 +612,7 @@ impl LibraryView {
             imp.select_all.set_label("Select _All");
             imp.select_all.set_action_name(Some("list.select-all"));
         }
-        imp.select_all.set_sensitive(!list.demos().is_empty());
+        imp.select_all.set_sensitive(!list.listed().is_empty());
         for button in [&imp.tag_selected, &imp.delete_selected, &imp.cancel] {
             button.set_visible(selecting);
         }

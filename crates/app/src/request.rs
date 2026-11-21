@@ -128,6 +128,29 @@ pub enum Reply {
     Settings(Result<(), String>),
 }
 
+impl Reply {
+    /// Whether the request changed demos on disk, which every page showing them reads again. A
+    /// batch may have changed some even if others failed.
+    #[must_use]
+    pub(crate) const fn changed_demos(&self) -> bool {
+        match self {
+            Self::TagsSet { result, .. }
+            | Self::EventsSet { result, .. }
+            | Self::Renamed { result, .. }
+            | Self::Deleted { result, .. } => result.is_ok(),
+            Self::Batch(_) => true,
+            Self::Search { .. }
+            | Self::Scanned(_)
+            | Self::KnownValues { .. }
+            | Self::Demo { .. }
+            | Self::Details { .. }
+            | Self::KnownTags(_)
+            | Self::Rcon { .. }
+            | Self::Settings(_) => false,
+        }
+    }
+}
+
 impl Request {
     /// The reply for this request when it couldn't run, for `error`, so that nothing waits for
     /// a reply that never comes

@@ -11,6 +11,9 @@
 //! [`Msg::Popped`]. Messages for a page carry its ID, and those for a page that's gone are
 //! dropped, as are replies to its loads.
 //!
+//! A reply that says demos changed on disk (`Reply::changed_demos`) has every other page read
+//! them again, whichever page asked, and whether or not it's still open.
+//!
 //! Time is passed in, and [`App::next_deadline`] says when the debounces want a [`Msg::Tick`].
 //!
 //! [`Services::run`]: crate::services::Services::run
@@ -92,8 +95,6 @@ pub enum Command {
     Push(Route),
     /// Pops this page, as after deleting the demo it shows
     Close,
-    /// Demos changed on disk, so the other pages showing them refresh
-    DemosChanged,
 }
 
 /// An effect only a toolkit can have. Those with a result say how it comes back.
@@ -320,7 +321,11 @@ impl App {
         match msg {
             Msg::Page(id, msg) => self.update_page(id, msg, now, &mut effects),
             Msg::Reply(Target::Page(id), reply) => {
+                let changed = reply.changed_demos();
                 self.update_page(id, PageMsg::Reply(reply), now, &mut effects);
+                if changed {
+                    self.demos_changed(id, now, &mut effects);
+                }
             }
             Msg::Reply(Target::App, reply) => match reply {
                 Reply::Settings(Err(error)) => {
@@ -530,12 +535,11 @@ impl App {
                     }
                 }
                 Command::Close => self.close(id),
-                Command::DemosChanged => self.demos_changed(id, now, effects),
             }
         }
     }
 
-    /// Tells every page but `source` that demos changed
+    /// Tells every page but `source`, which read them again itself, that demos changed
     fn demos_changed(&mut self, source: PageId, now: Instant, effects: &mut Vec<Effect>) {
         self.broadcast(now, effects, |id, page, _context| match page {
             _ if id == source => Vec::new(),
@@ -812,6 +816,45 @@ pub(crate) mod tests {
         assert_eq!(app.pages().len(), 2);
         app.update(Msg::Open(Route::RconConsole), now);
         assert_eq!(app.pages().len(), 3);
+    }
+
+    #[test]
+    fn test_a_change_on_one_page_refreshes_the_others() {
+        let now = Instant::now();
+        let (mut app, _effects) = App::new(context(), None, None, now);
+        let library = app.pages().first().map(|(id, _page)| *id).unwrap();
+        app.update(Msg::Open(Route::Details("/demos/a.dem".into())), now);
+        let details = app.pages().last().map(|(id, _page)| *id).unwrap();
+        let searches = |effects: &[Effect]| {
+            effects
+                .iter()
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Request {
+                            target,
+                            request: Request::Search { .. },
+                        } if *target == Target::Page(library)
+                    )
+                })
+                .count()
+        };
+        let renamed = |result| {
+            Msg::Reply(
+                Target::Page(details),
+                Reply::Renamed {
+                    path: "/demos/a.dem".into(),
+                    new_path: "/demos/b.dem".into(),
+                    result,
+                },
+            )
+        };
+
+        assert_eq!(searches(&app.update(renamed(Err("no".into())), now)), 0);
+        assert_eq!(searches(&app.update(renamed(Ok(())), now)), 1);
+        // From a page that has gone since it asked
+        app.update(Msg::Popped(details), now);
+        assert_eq!(searches(&app.update(renamed(Ok(())), now)), 1);
     }
 
     #[test]

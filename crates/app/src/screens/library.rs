@@ -579,7 +579,6 @@ impl Library {
         }
         if outcome.done.is_some() {
             commands.extend(self.load(now));
-            commands.push(Command::DemosChanged);
         }
 
         commands
@@ -978,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_rename_refreshes_every_list() {
+    fn test_a_rename_searches_again() {
         let now = Instant::now();
         let mut library = loaded(&["a"], now);
 
@@ -1004,10 +1003,7 @@ mod tests {
         assert!(library.dialog().is_none());
         assert!(matches!(
             &commands[..],
-            [
-                Command::Request(Request::Search { .. }),
-                Command::DemosChanged
-            ]
+            [Command::Request(Request::Search { .. })]
         ));
     }
 }

@@ -537,11 +537,9 @@ impl Details {
                     return match outcome.done {
                         Some(Done::Renamed { new_path }) => {
                             self.path = new_path;
-                            self.changed()
+                            self.load_demo()
                         }
-                        Some(Done::Deleted) => {
-                            vec![Command::Close, Command::DemosChanged]
-                        }
+                        Some(Done::Deleted) => vec![Command::Close],
                         Some(Done::Batch) | None => Vec::new(),
                     };
                 }
@@ -582,18 +580,10 @@ impl Details {
         })]
     }
 
-    /// The demo changed here: reload it, and tell the other pages
-    fn changed(&mut self) -> Vec<Command> {
-        let mut commands = self.load_demo();
-        commands.push(Command::DemosChanged);
-
-        commands
-    }
-
     /// A tag or bookmark change was saved: the next waits until the demo is read again
     fn written(&mut self) -> Vec<Command> {
         self.write = Write::Reloading;
-        self.changed()
+        self.load_demo()
     }
 
     /// The events to change, if a change can start: the demo is loaded and no other change runs
@@ -887,10 +877,7 @@ mod tests {
         );
         assert!(matches!(
             &commands[..],
-            [
-                Command::Request(Request::Demo { .. }),
-                Command::DemosChanged
-            ]
+            [Command::Request(Request::Demo { .. })]
         ));
     }
 
@@ -1131,7 +1118,10 @@ mod tests {
             now,
         );
         assert!(details.dialog().is_none());
-        assert!(matches!(commands[..], [_, Command::DemosChanged]));
+        assert!(matches!(
+            commands[..],
+            [Command::Request(Request::Demo { .. })]
+        ));
     }
 
     #[test]
@@ -1159,8 +1149,7 @@ mod tests {
         assert!(details.dialog().is_none());
         assert!(matches!(
             &commands[..],
-            [Command::Request(Request::Demo { path, .. }), Command::DemosChanged]
-                if path == "/demos/final.dem"
+            [Command::Request(Request::Demo { path, .. })] if path == "/demos/final.dem"
         ));
     }
 
@@ -1179,7 +1168,7 @@ mod tests {
             now,
         );
 
-        assert_eq!(commands, [Command::Close, Command::DemosChanged]);
+        assert_eq!(commands, [Command::Close]);
     }
 
     #[test]

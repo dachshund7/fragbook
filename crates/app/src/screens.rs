@@ -45,6 +45,9 @@ pub struct Context {
     pub progress: Progress,
     /// Whether a scan of the library's folders is running
     pub scanning: bool,
+    /// Whether a scan has ended since the folders last changed: until then, folders without
+    /// demos may only not have been scanned yet
+    pub scanned: bool,
 }
 
 /// How long a folder must stay unchanged before it's scanned, so that a demo being copied or a
@@ -343,6 +346,8 @@ impl App {
                     if std::mem::take(&mut self.scan_again) {
                         self.scan(&mut effects);
                     }
+                    // Unless another runs now, which may be of folders added during this one
+                    self.context.scanned |= !self.context.scanning;
                     self.context_changed(now, &mut effects);
                     // What the scan found, which another instance may have written before it
                     self.scanned(now, &mut effects);
@@ -365,6 +370,7 @@ impl App {
                 let folders_changed = settings.demo_dirs != self.context.settings.demo_dirs;
                 self.context.settings = settings;
                 if folders_changed {
+                    self.context.scanned = false;
                     self.scan(&mut effects);
                 }
                 self.context_changed(now, &mut effects);
@@ -632,6 +638,7 @@ pub(crate) mod tests {
             pause: None,
             progress: Progress::default(),
             scanning: false,
+            scanned: true,
         }
     }
 
@@ -715,6 +722,41 @@ pub(crate) mod tests {
         );
         let effects = app.update(Msg::Reply(Target::App, Reply::Scanned(Ok(()))), now);
         assert_eq!(app_effects(&effects), [&SCAN]);
+    }
+
+    #[test]
+    fn test_scanned_since_the_folders_changed() {
+        let now = Instant::now();
+        let start = Context {
+            scanned: false,
+            ..context()
+        };
+        let scanned = Msg::Reply(Target::App, Reply::Scanned(Ok(())));
+        let (mut app, _effects) = App::new(start, None, None, now);
+        assert!(!app.context().scanned);
+        app.update(scanned.clone(), now);
+        assert!(app.context().scanned);
+
+        // A scan at the window's focus doesn't undo it
+        app.update(Msg::Refresh, now);
+        assert!(app.context().scanned);
+        app.update(scanned.clone(), now);
+
+        // New folders do, until the scan after the change ends
+        let mut settings = app.context().settings.clone();
+        settings.demo_dirs.push(dir());
+        app.update(Msg::Settings(settings.clone()), now);
+        assert!(!app.context().scanned);
+        settings.demo_dirs.push(DemoDir {
+            path: "/more".into(),
+            label: "More".into(),
+        });
+        app.update(Msg::Settings(settings), now);
+        // The first scan's end, with another one to run
+        app.update(scanned.clone(), now);
+        assert!(!app.context().scanned);
+        app.update(scanned, now);
+        assert!(app.context().scanned);
     }
 
     #[test]

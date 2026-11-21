@@ -156,6 +156,7 @@ fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<Strin
         pause: *pause.borrow_and_update(),
         progress: *progress.borrow_and_update(),
         scanning: false,
+        scanned: false,
     };
     let first_launch = services.is_first_launch().then(find_first_launch);
     let (app, effects) = screens::App::new(context, file, first_launch, Instant::now());

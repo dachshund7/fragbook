@@ -79,8 +79,8 @@ pub enum Msg {
 /// What the page shows where the list goes
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown<'a> {
-    /// That it's loading: no search has answered yet, or the folders have no demos while a scan,
-    /// which may find some, runs
+    /// That it's loading: no search has answered yet, or the folders have no demos, but no scan
+    /// has ended since they changed
     Loading,
     /// Why the search failed
     Error(&'a str),
@@ -260,7 +260,7 @@ impl Library {
             Shown::Empty(Empty::NoFolders)
         } else if !self.query.matches_all() {
             Shown::Empty(Empty::NoMatches)
-        } else if context.scanning {
+        } else if !context.scanned {
             Shown::Loading
         } else {
             Shown::Empty(Empty::NoDemos)
@@ -893,8 +893,8 @@ mod tests {
         assert_eq!(library.shown(&context), Shown::Empty(Empty::NoFolders));
         context.settings.demo_dirs = vec![dir()];
         assert_eq!(library.shown(&context), Shown::Empty(Empty::NoDemos));
-        // A scan may find some
-        context.scanning = true;
+        // Until a scan of them ends, which may find some
+        context.scanned = false;
         assert_eq!(library.shown(&context), Shown::Loading);
 
         library.update(

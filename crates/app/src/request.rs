@@ -7,7 +7,7 @@
 //!
 //! [`Services::run`]: crate::services::Services::run
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use fragbook_core::{
     demo::{Demo, DemoEvent, analyser::GameSummary},
@@ -81,7 +81,10 @@ pub enum Request {
 }
 
 /// What a [`Request`] returned. Errors are their messages, which the screens show.
-#[derive(Clone, Debug)]
+///
+/// Its `Debug` is short, as the trace of every message shows it: the large values (a search's
+/// list, a parse, what the library knows) are shown by their sizes.
+#[derive(Clone)]
 pub enum Reply {
     Search {
         generation: u64,
@@ -126,6 +129,101 @@ pub enum Reply {
     },
     /// The settings after the change, or why it couldn't be saved
     Settings(Result<(), String>),
+}
+
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// The error in full, or the value as `ok` sums it up
+        fn short<T>(result: &Result<T, String>, ok: impl FnOnce(&T) -> String) -> String {
+            match result {
+                Ok(value) => format!("Ok({})", ok(value)),
+                Err(error) => format!("Err({error:?})"),
+            }
+        }
+        match self {
+            Self::Search { generation, result } => f
+                .debug_struct("Search")
+                .field("generation", generation)
+                .field(
+                    "result",
+                    &format_args!(
+                        "{}",
+                        short(result, |listed| format!(
+                            "{} demos, {} unanalysed",
+                            listed.demos.len(),
+                            listed.unanalysed
+                        ))
+                    ),
+                )
+                .finish(),
+            Self::Scanned(result) => f.debug_tuple("Scanned").field(result).finish(),
+            Self::KnownValues { generation, .. } => f
+                .debug_struct("KnownValues")
+                .field("generation", generation)
+                .finish_non_exhaustive(),
+            Self::Demo { generation, result } => f
+                .debug_struct("Demo")
+                .field("generation", generation)
+                .field(
+                    "result",
+                    &format_args!("{}", short(result, |demo| format!("{:?}", demo.path))),
+                )
+                .finish(),
+            Self::Details { generation, result } => f
+                .debug_struct("Details")
+                .field("generation", generation)
+                .field(
+                    "result",
+                    &format_args!("{}", short(result, |_summary| "..".to_owned())),
+                )
+                .finish(),
+            Self::KnownTags(tags) => f
+                .debug_tuple("KnownTags")
+                .field(&format_args!("{} tags", tags.len()))
+                .finish(),
+            Self::TagsSet { path, result } => f
+                .debug_struct("TagsSet")
+                .field("path", path)
+                .field("result", result)
+                .finish(),
+            Self::EventsSet { path, result } => f
+                .debug_struct("EventsSet")
+                .field("path", path)
+                .field("result", result)
+                .finish(),
+            Self::Renamed {
+                path,
+                new_path,
+                result,
+            } => f
+                .debug_struct("Renamed")
+                .field("path", path)
+                .field("new_path", new_path)
+                .field("result", result)
+                .finish(),
+            Self::Deleted { path, result } => f
+                .debug_struct("Deleted")
+                .field("path", path)
+                .field("result", result)
+                .finish(),
+            Self::Batch(failures) => f
+                .debug_tuple("Batch")
+                .field(&format_args!("{} failed", failures.len()))
+                .finish(),
+            Self::Rcon { command, result } => f
+                .debug_struct("Rcon")
+                .field("command", command)
+                .field(
+                    "result",
+                    &format_args!(
+                        "{}",
+                        short(result, |answer| format!("{} bytes", answer.len()))
+                    ),
+                )
+                .finish(),
+            Self::Settings(result) => f.debug_tuple("Settings").field(result).finish(),
+        }
+    }
 }
 
 impl Reply {
@@ -211,5 +309,50 @@ impl Request {
             },
             Self::Settings(_) => Reply::Settings(Err(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use fragbook_core::demo::analyser::GameSummary;
+
+    use super::Reply;
+    use crate::{
+        list::Listed,
+        selection::tests::{demo, listed},
+    };
+
+    #[test]
+    fn test_debug_is_short() {
+        let search = Reply::Search {
+            generation: 3,
+            result: Ok(Listed {
+                demos: listed([demo("a", 1, &[]), demo("b", 1, &[])]).into(),
+                unanalysed: 1,
+            }),
+        };
+        assert_eq!(
+            format!("{search:?}"),
+            "Search { generation: 3, result: Ok(2 demos, 1 unanalysed) }"
+        );
+        let details = Reply::Details {
+            generation: 1,
+            result: Ok(Arc::new(GameSummary::default())),
+        };
+        assert_eq!(
+            format!("{details:?}"),
+            "Details { generation: 1, result: Ok(..) }"
+        );
+        // Errors in full
+        let failed = Reply::Details {
+            generation: 2,
+            result: Err("no".into()),
+        };
+        assert_eq!(
+            format!("{failed:?}"),
+            r#"Details { generation: 2, result: Err("no") }"#
+        );
     }
 }

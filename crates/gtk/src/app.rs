@@ -216,7 +216,7 @@ fn forward<T: Clone + Send + Sync + 'static>(
 
 /// Updates the app with `msg`, logging it at trace level
 fn update(app: &mut screens::App, msg: Msg) -> Vec<screens::Effect> {
-    // The RCON password's `Debug` hides it
+    // The RCON password's `Debug` hides it, and a reply's shows its large values by their sizes
     log::trace!(target: "msg", "{msg:?}");
 
     app.update(msg, Instant::now())

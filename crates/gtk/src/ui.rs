@@ -69,8 +69,6 @@ pub struct Ui {
     settings: Option<SettingsView>,
     search_syntax: Option<adw::Dialog>,
     watch: FolderWatch,
-    /// The folders the watch watches
-    watched: Option<Vec<fragbook_app::settings::DemoDir>>,
     first_launch_asked: bool,
     /// The style last applied, since applying one restyles every widget
     color_scheme: Option<ColorScheme>,
@@ -124,7 +122,6 @@ impl Ui {
             add_folder: None,
             settings: None,
             search_syntax: None,
-            watched: None,
             first_launch_asked: false,
             color_scheme: None,
             timer: None,
@@ -159,10 +156,7 @@ impl Ui {
             self.color_scheme = Some(scheme);
         }
 
-        if self.watched.as_ref() != Some(&context.settings.demo_dirs) || self.watch.is_stale() {
-            self.watch.set_folders(&context.settings.demo_dirs);
-            self.watched = Some(context.settings.demo_dirs.clone());
-        }
+        self.watch.set_folders(&context.settings.demo_dirs);
 
         self.render_stack(app);
         for (id, view) in &mut self.pages {

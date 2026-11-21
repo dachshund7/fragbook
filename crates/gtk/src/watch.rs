@@ -15,6 +15,9 @@ use gtk::{gio, prelude::*};
 
 pub struct FolderWatch {
     sender: Sender<Msg>,
+    /// The folders last asked for, which a folder that can't be watched stays in, so that it's
+    /// tried again only once they change
+    folders: Vec<String>,
     monitors: HashMap<String, gio::FileMonitor>,
     /// Set when a drive was mounted or unmounted: a monitor of a folder that a drive is mounted
     /// over watches the folder under it, so they're all made again
@@ -40,19 +43,21 @@ impl FolderWatch {
 
         Self {
             sender,
+            folders: Vec::new(),
             monitors: HashMap::new(),
             stale,
             _volumes: volumes,
         }
     }
 
-    /// Whether a drive was mounted or unmounted since the monitors were made
-    pub fn is_stale(&self) -> bool {
-        self.stale.get()
-    }
-
-    /// Watches these folders, and no others
+    /// Watches these folders, and no others. The same folders as last time change nothing, unless
+    /// a drive was mounted or unmounted since.
     pub fn set_folders(&mut self, folders: &[DemoDir]) {
+        let same = folders.iter().map(|folder| &folder.path).eq(&self.folders);
+        if same && !self.stale.get() {
+            return;
+        }
+        self.folders = folders.iter().map(|folder| folder.path.clone()).collect();
         if self.stale.replace(false) {
             for monitor in self.monitors.values() {
                 monitor.cancel();

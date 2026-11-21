@@ -15,13 +15,15 @@ use std::{
     future::Future,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
     thread,
+    time::Duration,
 };
 
 use fragbook_core::{
     Backend, Progress,
     library::{Folder, normalize_folder},
+    plays::PlayMethod,
     rcon,
 };
 use tokio::{
@@ -34,6 +36,7 @@ use crate::{
     autocomplete::KnownValues,
     batch::Failure,
     list::{Listed, ListedDemo},
+    play,
     progress::AnalysisPause,
     rcon_monitor::{self, RconStatus},
     request::{Reply, Request},
@@ -49,6 +52,45 @@ pub enum StartError {
     Library(fragbook_core::demo::Error),
     #[error("could not read the settings in {}: {error}", path.display())]
     Settings { path: PathBuf, error: io::Error },
+}
+
+/// How long quitting waits for the plays on their way, as one whose RCON answer hasn't come: TF2
+/// answers a `playdemo` before it loads anything, so this is long
+const PLAYS_AT_QUIT: Duration = Duration::from_secs(5);
+
+/// The play history's writes still running, which quitting waits for
+#[derive(Clone, Default)]
+struct InFlight(Arc<(Mutex<usize>, Condvar)>);
+
+impl InFlight {
+    /// Counts a write until the guard returned is dropped
+    fn start(&self) -> InFlightGuard {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        InFlightGuard(self.clone())
+    }
+
+    /// Waits until none runs, for at most `timeout`
+    fn wait(&self, timeout: Duration) {
+        let (count, done) = &*self.0;
+        let count = count.lock().unwrap_or_else(PoisonError::into_inner);
+        let (count, waited) = done
+            .wait_timeout_while(count, timeout, |count| *count > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() {
+            log::warn!("Quitting with {} plays not recorded yet", *count);
+        }
+    }
+}
+
+struct InFlightGuard(InFlight);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let (count, done) = &*self.0.0;
+        let mut count = count.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        done.notify_all();
+    }
 }
 
 /// A change to the settings, and where its result goes
@@ -71,6 +113,8 @@ pub struct Services {
     settings_moved_aside: Option<PathBuf>,
     progress: watch::Receiver<Progress>,
     library: watch::Receiver<u64>,
+    plays: watch::Receiver<u64>,
+    plays_in_flight: InFlight,
     rcon: rcon_monitor::Receivers,
 }
 
@@ -127,6 +171,9 @@ impl Services {
         let library = backend
             .library_revision()
             .unwrap_or_else(|| watch::channel(0).1);
+        let plays = backend
+            .plays_revision()
+            .unwrap_or_else(|| watch::channel(0).1);
 
         let (settings_sender, settings_receiver) = watch::channel(settings.clone());
         // Paused before it's enabled, so that no parse starts in between
@@ -158,6 +205,8 @@ impl Services {
             settings_moved_aside,
             progress,
             library,
+            plays,
+            plays_in_flight: InFlight::default(),
             rcon,
         })
     }
@@ -238,6 +287,12 @@ impl Services {
         unchanged(&self.library)
     }
 
+    /// Goes up whenever the play history changes, by this instance or another
+    #[must_use]
+    pub fn plays_revision(&self) -> watch::Receiver<u64> {
+        unchanged(&self.plays)
+    }
+
     /// What the last RCON ping found
     #[must_use]
     pub fn rcon_status(&self) -> watch::Receiver<RconStatus> {
@@ -255,6 +310,45 @@ impl Services {
         let password = self.settings.borrow().rcon_password.clone();
 
         self.spawn(async move { rcon::send_command(&command, password.as_str()).await })
+    }
+
+    /// Plays the demo at `path` in TF2 over RCON, and records the play if TF2's answer says it
+    /// started
+    fn play_demo(&self, path: String) -> JoinHandle<Reply> {
+        let answer = play::playdemo_command(&path)
+            .map(|command| self.send_rcon_command(command))
+            .map_err(|error| error.to_string());
+        let backend = Arc::clone(&self.backend);
+        let in_flight = self.plays_in_flight.start();
+        self.spawn(async move {
+            let _in_flight = in_flight;
+            let played = match answer {
+                Ok(answer) => match answer.await {
+                    Ok(Ok(answer)) if play::started(&answer) => Ok(()),
+                    Ok(Ok(answer)) => Err(play::refusal(&answer)),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(error) => Err(error),
+            };
+            let recorded = match played {
+                Ok(()) => Some(
+                    backend
+                        .record_play(path.clone(), PlayMethod::Rcon)
+                        .await
+                        .map_err(|error| error.to_string()),
+                ),
+                Err(_) => None,
+            };
+            if let Some(Err(error)) = &recorded {
+                log::error!("Could not record the play of {path}: {error}");
+            }
+            Reply::PlayDemo {
+                path,
+                played,
+                recorded,
+            }
+        })
     }
 
     /// Runs `request` on the runtime. Requests run concurrently, in no particular order, except
@@ -336,6 +430,16 @@ impl Services {
                     Reply::Rcon { command, result }
                 })
             }
+            Request::PlayDemo { path } => self.play_demo(path),
+            // Writes of the play history, which quitting waits for
+            request @ (Request::RecordPlay { .. } | Request::MarkPlayed { .. }) => {
+                let in_flight = self.plays_in_flight.start();
+                let backend = Arc::clone(&self.backend);
+                self.spawn(async move {
+                    let _in_flight = in_flight;
+                    run(backend, request).await
+                })
+            }
             Request::KnownTags => {
                 let paths = folder_paths(&self.settings.borrow());
                 let backend = Arc::clone(&self.backend);
@@ -395,6 +499,33 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
             })
             .await,
         ),
+        Request::RecordPlay { path, method } => Reply::PlayRecorded {
+            result: backend
+                .record_play(path.clone(), method)
+                .await
+                .map_err(message),
+            path,
+        },
+        Request::MarkPlayed { paths, played } => Reply::Marked {
+            played,
+            result: backend
+                .mark_played(paths, played)
+                .await
+                .map(|unread| {
+                    unread
+                        .into_iter()
+                        .map(|(path, error)| {
+                            log::error!("Could not mark {path}: {error}");
+                            Failure::of(&path, error.to_string())
+                        })
+                        .collect()
+                })
+                .map_err(message),
+        },
+        Request::PlayStats { generation, path } => Reply::PlayStats {
+            generation,
+            result: backend.play_stats(path).await.map_err(message),
+        },
         Request::DeleteEach { paths, trash } => Reply::Batch(
             each(
                 &backend,
@@ -409,6 +540,7 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
         | Request::KnownValues { .. }
         | Request::KnownTags
         | Request::Rcon { .. }
+        | Request::PlayDemo { .. }
         | Request::Settings(_)) => request.failed("not a backend request"),
     }
 }
@@ -495,9 +627,11 @@ fn listed(result: fragbook_core::library::SearchResult, folders: &[Folder]) -> L
                 folder: folders
                     .get(hit.folder)
                     .map_or_else(String::new, |folder| folder.label.clone()),
+                plays: hit.plays,
             })
             .collect(),
         unanalysed: result.unanalysed,
+        plays_error: result.plays_error,
     }
 }
 
@@ -526,7 +660,8 @@ impl Drop for Services {
     /// runtime's tasks: a parse for the details view can't be cancelled
     fn drop(&mut self) {
         // A play is reported once it's written, but one whose report the app no longer waits
-        // for may still be on its way
+        // for may still be on its way, as one whose RCON answer hasn't come
+        self.plays_in_flight.wait(PLAYS_AT_QUIT);
         self.backend.sync_plays();
 
         // The writer ends once the changes queued before the queue closed are written
@@ -547,12 +682,13 @@ impl Drop for Services {
 mod tests {
     use std::{future::Future, time::Duration};
 
-    use fragbook_core::demo::SortKey;
+    use fragbook_core::{demo::SortKey, plays::PlayMethod};
 
-    use super::Services;
+    use super::{InFlight, Services};
     use crate::{
         progress::AnalysisPause,
         rcon_monitor::{RconStatus, Tf2},
+        request::{Reply, Request},
         settings::{Password, SettingsFile},
     };
 
@@ -694,6 +830,82 @@ mod tests {
         .unwrap();
 
         assert_eq!(demos, []);
+    }
+
+    #[test]
+    fn test_plays_through_the_services() {
+        use std::io::Read;
+
+        let (services, dir) = services();
+        // The fixture demo's header, which is all a play reads of it
+        let mut header = vec![0; 4096];
+        std::fs::File::open("../core/src/tests/data/demos/test_demo.dem")
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        let path = dir.path().join("a.dem").to_str().unwrap().to_owned();
+        std::fs::write(&path, header).unwrap();
+        let run = |request| block_on(services.run(request)).unwrap();
+        let count = |run: &dyn Fn(Request) -> Reply| match run(Request::PlayStats {
+            generation: 1,
+            path: path.clone(),
+        }) {
+            Reply::PlayStats {
+                result: Ok(stats), ..
+            } => stats.count,
+            reply => panic!("{reply:?}"),
+        };
+
+        let reply = run(Request::RecordPlay {
+            path: path.clone(),
+            method: PlayMethod::CopiedCommand,
+        });
+        assert!(
+            matches!(reply, Reply::PlayRecorded { result: Ok(()), .. }),
+            "{reply:?}"
+        );
+        assert_eq!(count(&run), 1);
+
+        let reply = run(Request::MarkPlayed {
+            paths: vec![path.clone(), "/nowhere/missing.dem".into()],
+            played: false,
+        });
+        let Reply::Marked {
+            played: false,
+            result: Ok(failures),
+        } = reply
+        else {
+            panic!("{reply:?}")
+        };
+        let names: Vec<_> = failures
+            .iter()
+            .map(|failure| failure.name.as_str())
+            .collect();
+        assert_eq!(names, ["missing"]);
+        assert_eq!(count(&run), 0);
+    }
+
+    #[test]
+    fn test_quitting_waits_for_plays_on_their_way() {
+        let in_flight = InFlight::default();
+        let guard = in_flight.start();
+        let start = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(guard);
+        });
+
+        in_flight.wait(Duration::from_secs(10));
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+
+        // With none, at once; and for at most the time given
+        in_flight.wait(Duration::from_secs(10));
+        let _stuck = in_flight.start();
+        let start = std::time::Instant::now();
+        in_flight.wait(Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

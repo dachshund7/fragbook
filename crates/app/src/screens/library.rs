@@ -66,6 +66,13 @@ pub enum Msg {
     Open(String),
     /// Plays the demo at this path in TF2 over RCON
     Play(String),
+    /// Marks the demo at this path as played or unplayed
+    MarkPlayed {
+        path: String,
+        played: bool,
+    },
+    /// Marks the selected demos as played or unplayed
+    MarkSelected(bool),
     ShowInFolder(String),
     Rename(String),
     Delete(String),
@@ -290,6 +297,15 @@ impl Library {
         self.progress.text(context.pause, context.progress.left)
     }
 
+    /// Why the search found nothing, when it needs the play history and that couldn't be read
+    #[must_use]
+    pub fn plays_problem(&self) -> Option<String> {
+        let error = self.listed.plays_error.as_ref()?;
+        self.query.needs().plays.then(|| {
+            format!("Could not read the play history, so the search found nothing: {error}")
+        })
+    }
+
     /// What the bottom bar says about the demos the search couldn't look at, as it's about what
     /// only their analysis knows, and why they aren't analysed if nothing will change it soon
     #[must_use]
@@ -376,11 +392,16 @@ impl Library {
             }
             Msg::Open(path) => vec![Command::Push(Route::Details(path))],
             Msg::Play(path) => vec![match play::playdemo_command(&path) {
-                Ok(command) => Command::Request(Request::Rcon { command }),
+                Ok(_command) => Command::Request(Request::PlayDemo { path }),
                 Err(error) => Command::Ui(UiEffect::Notify(format!(
                     "Could not play the demo: {error}"
                 ))),
             }],
+            Msg::MarkPlayed { path, played } => vec![Command::Request(Request::MarkPlayed {
+                paths: vec![path],
+                played,
+            })],
+            Msg::MarkSelected(played) => self.mark_selected(played),
             Msg::ShowInFolder(path) => vec![Command::Ui(UiEffect::ShowInFolder(path))],
             Msg::Rename(path) => {
                 self.open_dialog(&path, Dialog::rename);
@@ -417,6 +438,19 @@ impl Library {
         }
     }
 
+    fn mark_selected(&self, played: bool) -> Vec<Command> {
+        let paths: Vec<String> = self
+            .selection
+            .demos(&self.listed.demos)
+            .iter()
+            .map(|demo| demo.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        vec![Command::Request(Request::MarkPlayed { paths, played })]
+    }
+
     /// A reply to one of the page's requests
     pub fn reply(&mut self, reply: Reply, now: Instant) -> Vec<Command> {
         match reply {
@@ -445,11 +479,26 @@ impl Library {
                 self.suggest();
                 Vec::new()
             }
-            Reply::Rcon {
-                result: Err(error), ..
-            } => vec![Command::Ui(UiEffect::Notify(format!(
-                "Could not play the demo: {error}"
-            )))],
+            Reply::PlayDemo {
+                played, recorded, ..
+            } => match (played, recorded) {
+                (Err(error), _) => vec![Command::Ui(UiEffect::Notify(format!(
+                    "Could not play the demo: {error}"
+                )))],
+                (Ok(()), Some(Err(error))) => vec![Command::Ui(UiEffect::Notify(format!(
+                    "Played, but the play couldn't be recorded: {error}"
+                )))],
+                // At once, rather than when the play history's change searches again
+                (Ok(()), Some(Ok(()))) => self.load(now),
+                (Ok(()), None) => Vec::new(),
+            },
+            Reply::Marked { played, result } => {
+                let mut commands = self.load(now);
+                if let Some(failure) = play::mark_failure(played, &result) {
+                    commands.push(Command::Ui(UiEffect::Notify(failure)));
+                }
+                commands
+            }
             reply => match &mut self.dialog {
                 Some(dialog) => {
                     let outcome = dialog.reply(&reply);
@@ -469,6 +518,7 @@ impl Library {
             self.listed.demos = listed.demos;
         }
         self.listed.unanalysed = listed.unanalysed;
+        self.listed.plays_error = listed.plays_error;
     }
 
     /// Another page changed demos
@@ -480,6 +530,17 @@ impl Library {
     /// last one
     pub fn library_changed(&mut self, now: Instant) {
         self.known_stale = true;
+        if self.refresh_due.is_none() {
+            let earliest = self
+                .last_search
+                .map_or(now, |last| (last + REFRESH_INTERVAL).max(now));
+            self.refresh_due = Some(earliest);
+        }
+    }
+
+    /// The play history changed: the search runs again, as for the library's changes, to show
+    /// the plays
+    pub fn plays_changed(&mut self, now: Instant) {
         if self.refresh_due.is_none() {
             let earliest = self
                 .last_search
@@ -608,6 +669,7 @@ mod tests {
             demos: crate::selection::tests::listed(names.iter().map(|name| demo(name, 1000, &[])))
                 .into(),
             unanalysed: 0,
+            plays_error: None,
         }
     }
 
@@ -970,9 +1032,128 @@ mod tests {
         );
         assert_eq!(
             library.update(Msg::Play("/demos/a.dem".into()), &context(), now),
-            [Command::Request(Request::Rcon {
-                command: "playdemo \"/demos/a.dem\"".into()
+            [Command::Request(Request::PlayDemo {
+                path: "/demos/a.dem".into()
             })]
+        );
+        assert_eq!(
+            library.update(
+                Msg::MarkPlayed {
+                    path: "/demos/a.dem".into(),
+                    played: true
+                },
+                &context(),
+                now
+            ),
+            [Command::Request(Request::MarkPlayed {
+                paths: vec!["/demos/a.dem".into()],
+                played: true
+            })]
+        );
+    }
+
+    #[test]
+    fn test_plays() {
+        let now = Instant::now();
+        let mut library = loaded(&["a", "b", "c"], now);
+
+        // A play TF2 started and the history recorded searches again at once
+        let played = |played, recorded| Reply::PlayDemo {
+            path: "/demos/a.dem".into(),
+            played,
+            recorded,
+        };
+        let commands = library.reply(played(Ok(()), Some(Ok(()))), now);
+        assert_eq!(generation(&commands), 2);
+        let notice = |reply, library: &mut Library| match library.reply(reply, now).as_slice() {
+            [Command::Ui(UiEffect::Notify(notice))] => notice.clone(),
+            commands => panic!("no notice: {commands:?}"),
+        };
+        assert_eq!(
+            notice(played(Err("TF2 answered “no”".into()), None), &mut library),
+            "Could not play the demo: TF2 answered “no”"
+        );
+        assert_eq!(
+            notice(played(Ok(()), Some(Err("locked".into()))), &mut library),
+            "Played, but the play couldn't be recorded: locked"
+        );
+
+        // The selection, all at once
+        assert_eq!(library.update(Msg::MarkSelected(true), &context(), now), []);
+        library.update(
+            Msg::Select {
+                revision: library.revision(),
+                index: 0,
+                shift: false,
+            },
+            &context(),
+            now,
+        );
+        library.update(
+            Msg::Select {
+                revision: library.revision(),
+                index: 2,
+                shift: false,
+            },
+            &context(),
+            now,
+        );
+        assert_eq!(
+            library.update(Msg::MarkSelected(false), &context(), now),
+            [Command::Request(Request::MarkPlayed {
+                paths: vec!["/demos/a.dem".into(), "/demos/c.dem".into()],
+                played: false
+            })]
+        );
+        let commands = library.reply(
+            Reply::Marked {
+                played: false,
+                result: Err("no history".into()),
+            },
+            now,
+        );
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::Request(Request::Search { .. }), Command::Ui(UiEffect::Notify(notice))]
+                if notice == "Could not mark as unplayed: no history"
+        ));
+    }
+
+    #[test]
+    fn test_a_search_that_needs_plays_it_couldnt_read() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+        let unread = |library: &mut Library| {
+            let commands = library.load(now);
+            library.reply(
+                Reply::Search {
+                    generation: generation(&commands),
+                    result: Ok(Listed {
+                        plays_error: Some("damaged".into()),
+                        ..listed(&[])
+                    }),
+                },
+                now,
+            );
+        };
+
+        // Not needed: the rows show no plays, and nothing says so
+        unread(&mut library);
+        assert_eq!(library.plays_problem(), None);
+
+        library.update(
+            Msg::Edited {
+                text: "-has:played".into(),
+                caret: 11,
+            },
+            &context(),
+            now,
+        );
+        library.tick(now + SEARCH_DELAY);
+        unread(&mut library);
+        assert_eq!(
+            library.plays_problem().as_deref(),
+            Some("Could not read the play history, so the search found nothing: damaged")
         );
     }
 

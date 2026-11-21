@@ -172,6 +172,8 @@ pub enum Msg {
     ShowSearchSyntax(bool),
     /// The library changed, here or in another instance of the app
     LibraryChanged,
+    /// The play history changed, here or in another instance of the app
+    PlaysChanged,
     /// Something changed in one of the library's folders: a scan follows once they've settled
     FolderChanged,
     /// Scans the library's folders now, as when the window comes back into focus
@@ -390,6 +392,7 @@ impl App {
             Msg::ShowSettings(open) => self.settings_open = open,
             Msg::ShowSearchSyntax(open) => self.search_syntax_open = open,
             Msg::LibraryChanged => self.library_changed(now, &mut effects),
+            Msg::PlaysChanged => self.plays_changed(now, &mut effects),
             Msg::FolderChanged => {
                 let first = *self.first_change.get_or_insert(now);
                 self.scan_due = Some((now + FOLDER_SETTLE).min(first + FOLDER_MAX_WAIT));
@@ -436,6 +439,17 @@ impl App {
                 library.library_changed(now);
             }
             Vec::new()
+        });
+    }
+
+    fn plays_changed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.broadcast(now, effects, |_id, page, _context| match page {
+            Page::Library(library) => {
+                library.plays_changed(now);
+                Vec::new()
+            }
+            Page::Details(details) => details.plays_changed(),
+            Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
         });
     }
 
@@ -687,8 +701,8 @@ pub(crate) mod tests {
             app.pages(),
             [(_, Page::Library(_)), (_, Page::Details(_))]
         ));
-        // The scan, the library's search, and the details' two loads
-        assert_eq!(effects.len(), 4);
+        // The scan, the library's search, and the details' three loads
+        assert_eq!(effects.len(), 5);
     }
 
     #[test]

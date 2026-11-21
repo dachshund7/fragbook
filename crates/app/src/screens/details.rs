@@ -11,9 +11,12 @@
 
 use std::{sync::Arc, time::Instant};
 
-use fragbook_core::demo::{
-    Demo, DemoEvent,
-    analyser::{GameSummary, PlayerSummary, UserId},
+use fragbook_core::{
+    demo::{
+        Demo, DemoEvent,
+        analyser::{GameSummary, PlayerSummary, UserId},
+    },
+    plays::{PlayMethod, PlayStats},
 };
 
 use super::{
@@ -60,6 +63,8 @@ pub enum Msg {
     ChatSearch(String),
     /// A click on a play option: the main button's or the menu's
     Play(PlayOption),
+    /// Marks the demo as played or unplayed
+    MarkPlayed(bool),
     /// The tag picker opened, which loads the known tags the first time
     TagsOpened,
     TagSearch(String),
@@ -199,6 +204,9 @@ pub struct Details {
     summary_generation: u64,
     demo: Option<Result<Arc<Demo>, String>>,
     summary: Option<Result<Arc<GameSummary>, String>>,
+    /// Of the last load of the play stats
+    plays_generation: u64,
+    plays: Option<Result<PlayStats, String>>,
     tab: Tab,
     player: Option<UserId>,
     scoreboard: ScoreboardTab,
@@ -224,6 +232,8 @@ impl Details {
             summary_generation: 0,
             demo: None,
             summary: None,
+            plays_generation: 0,
+            plays: None,
             tab: Tab::default(),
             player: None,
             scoreboard: ScoreboardTab::default(),
@@ -256,6 +266,12 @@ impl Details {
     #[must_use]
     pub const fn summary(&self) -> Option<&Result<Arc<GameSummary>, String>> {
         self.summary.as_ref()
+    }
+
+    /// What the play history knows of the demo, once it arrived or failed
+    #[must_use]
+    pub const fn plays(&self) -> Option<&Result<PlayStats, String>> {
+        self.plays.as_ref()
     }
 
     #[must_use]
@@ -399,6 +415,12 @@ impl Details {
             Msg::ShowInFolder => {
                 return vec![Command::Ui(UiEffect::ShowInFolder(self.path.clone()))];
             }
+            Msg::MarkPlayed(played) => {
+                return vec![Command::Request(Request::MarkPlayed {
+                    paths: vec![self.path.clone()],
+                    played,
+                })];
+            }
             Msg::Rename => self.open_demo_dialog(Dialog::rename),
             Msg::Delete => self.open_demo_dialog(Dialog::delete),
             Msg::SteamProfile(user_id) => {
@@ -529,11 +551,45 @@ impl Details {
             Reply::EventsSet { path, result } if path == self.path => {
                 return self.events_set(result);
             }
-            Reply::Rcon { result, .. } => {
+            Reply::PlayStats { generation, result } if generation == self.plays_generation => {
                 if let Err(error) = &result {
-                    log::error!("Could not play {}: {error}", self.path);
+                    log::error!("Could not read the plays of {}: {error}", self.path);
                 }
-                self.play.finished(result.is_ok(), now);
+                self.plays = Some(result);
+            }
+            Reply::PlayDemo {
+                played, recorded, ..
+            } => {
+                self.play.finished(played.is_ok(), now);
+                return match (played, recorded) {
+                    (Err(error), _) => {
+                        log::error!("Could not play {}: {error}", self.path);
+                        vec![Command::Ui(UiEffect::Notify(format!(
+                            "Could not play the demo: {error}"
+                        )))]
+                    }
+                    (Ok(()), Some(Err(error))) => vec![Command::Ui(UiEffect::Notify(format!(
+                        "Played, but the play couldn't be recorded: {error}"
+                    )))],
+                    // At once, rather than when the play history's change reads them again
+                    (Ok(()), Some(Ok(()))) => self.load_plays(),
+                    (Ok(()), None) => Vec::new(),
+                };
+            }
+            Reply::PlayRecorded { result, .. } => {
+                return match result {
+                    Ok(()) => self.load_plays(),
+                    Err(error) => vec![Command::Ui(UiEffect::Notify(format!(
+                        "Copied, but the play couldn't be recorded: {error}"
+                    )))],
+                };
+            }
+            Reply::Marked { played, result } => {
+                let mut commands = self.load_plays();
+                if let Some(failure) = play::mark_failure(played, &result) {
+                    commands.push(Command::Ui(UiEffect::Notify(failure)));
+                }
+                return commands;
             }
             reply => {
                 if let Some(DetailsDialog::Demo(dialog)) = &mut self.dialog {
@@ -561,6 +617,11 @@ impl Details {
         self.load_demo()
     }
 
+    /// The play history changed, maybe for this demo
+    pub fn plays_changed(&mut self) -> Vec<Command> {
+        self.load_plays()
+    }
+
     pub fn tick(&mut self, now: Instant) {
         self.play.tick(now);
     }
@@ -573,6 +634,7 @@ impl Details {
             generation: self.summary_generation,
             path: self.path.clone(),
         }));
+        commands.extend(self.load_plays());
 
         commands
     }
@@ -583,6 +645,17 @@ impl Details {
 
         vec![Command::Request(Request::Demo {
             generation: self.generation,
+            path: self.path.clone(),
+        })]
+    }
+
+    /// Reloads the play stats, keeping what shows meanwhile. They go by the demo's content, so a
+    /// rename doesn't change them.
+    fn load_plays(&mut self) -> Vec<Command> {
+        self.plays_generation += 1;
+
+        vec![Command::Request(Request::PlayStats {
+            generation: self.plays_generation,
             path: self.path.clone(),
         })]
     }
@@ -635,9 +708,15 @@ impl Details {
             }
         };
         match option {
-            PlayOption::Rcon => commands.push(Command::Request(Request::Rcon { command })),
+            PlayOption::Rcon => commands.push(Command::Request(Request::PlayDemo {
+                path: self.path.clone(),
+            })),
             PlayOption::CopyCommand => {
                 commands.push(Command::Ui(UiEffect::Copy(command)));
+                commands.push(Command::Request(Request::RecordPlay {
+                    path: self.path.clone(),
+                    method: PlayMethod::CopiedCommand,
+                }));
                 self.play.finished(true, now);
             }
         }
@@ -774,14 +853,17 @@ impl Details {
 mod tests {
     use std::{sync::Arc, time::Instant};
 
-    use fragbook_core::demo::{
-        Demo, DemoEvent, DemoEventType,
-        analyser::{GameSummary, PlayerSummary},
+    use fragbook_core::{
+        demo::{
+            Demo, DemoEvent, DemoEventType,
+            analyser::{GameSummary, PlayerSummary},
+        },
+        plays::{PlayMethod, PlayStats},
     };
 
     use super::{Details, DetailsDialog, Msg};
     use crate::{
-        play::PlayOption,
+        play::{PlayOption, PlayState},
         rcon_monitor::RconStatus,
         request::{Reply, Request},
         screens::{Command, UiEffect, dialogs, tests::context},
@@ -851,10 +933,104 @@ mod tests {
                     generation: 1,
                     path: PATH.into()
                 }),
+                Command::Request(Request::PlayStats {
+                    generation: 1,
+                    path: PATH.into()
+                }),
             ]
         );
         assert!(details.demo().is_none());
         assert!(details.summary().is_none());
+        assert!(details.plays().is_none());
+    }
+
+    #[test]
+    fn test_plays() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+        let stats = PlayStats {
+            count: 2,
+            last: Some(100),
+            marked: false,
+        };
+        details.reply(
+            Reply::PlayStats {
+                generation: 1,
+                result: Ok(stats),
+            },
+            now,
+        );
+        assert_eq!(details.plays(), Some(&Ok(stats)));
+
+        // A play TF2 started and the history recorded reads them again, and a reply to the older
+        // read is dropped
+        let commands = details.reply(
+            Reply::PlayDemo {
+                path: PATH.into(),
+                played: Ok(()),
+                recorded: Some(Ok(())),
+            },
+            now,
+        );
+        assert_eq!(
+            commands,
+            [Command::Request(Request::PlayStats {
+                generation: 2,
+                path: PATH.into()
+            })]
+        );
+        details.reply(
+            Reply::PlayStats {
+                generation: 1,
+                result: Err("old".into()),
+            },
+            now,
+        );
+        assert_eq!(details.plays(), Some(&Ok(stats)));
+        assert!(matches!(
+            details.play_button().state(),
+            PlayState::Done {
+                succeeded: true,
+                ..
+            }
+        ));
+
+        let commands = details.reply(
+            Reply::PlayDemo {
+                path: PATH.into(),
+                played: Err("TF2 answered “no”".into()),
+                recorded: None,
+            },
+            now,
+        );
+        assert_eq!(
+            commands,
+            [Command::Ui(UiEffect::Notify(
+                "Could not play the demo: TF2 answered “no”".into()
+            ))]
+        );
+        assert!(matches!(
+            details.play_button().state(),
+            PlayState::Done {
+                succeeded: false,
+                ..
+            }
+        ));
+
+        assert_eq!(
+            details.update(Msg::MarkPlayed(false), &context(), now),
+            [Command::Request(Request::MarkPlayed {
+                paths: vec![PATH.into()],
+                played: false
+            })]
+        );
+        assert_eq!(
+            details.plays_changed(),
+            [Command::Request(Request::PlayStats {
+                generation: 3,
+                path: PATH.into()
+            })]
+        );
     }
 
     #[test]
@@ -1071,6 +1247,10 @@ mod tests {
                     PlayOption::CopyCommand
                 ))),
                 Command::Ui(UiEffect::Copy("playdemo \"/demos/match.dem\"".into())),
+                Command::Request(Request::RecordPlay {
+                    path: PATH.into(),
+                    method: PlayMethod::CopiedCommand
+                }),
             ]
         );
         assert!(details.next_deadline().is_some());
@@ -1080,9 +1260,7 @@ mod tests {
         let mut details = loaded(Vec::new());
         assert_eq!(
             details.update(Msg::Play(PlayOption::Rcon), &connected, now),
-            [Command::Request(Request::Rcon {
-                command: "playdemo \"/demos/match.dem\"".into()
-            })]
+            [Command::Request(Request::PlayDemo { path: PATH.into() })]
         );
     }
 

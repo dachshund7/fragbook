@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use fragbook_core::demo::{Demo, SortKey};
+use fragbook_core::{
+    demo::{Demo, SortKey},
+    plays::PlayStats,
+};
 
 use crate::format;
 
@@ -11,6 +14,8 @@ use crate::format;
 pub struct ListedDemo {
     pub demo: Arc<Demo>,
     pub folder: String,
+    /// What the play history knows of it
+    pub plays: PlayStats,
 }
 
 /// What a search of the library found
@@ -19,6 +24,9 @@ pub struct Listed {
     pub demos: Arc<[ListedDemo]>,
     /// The demos the search may find once they're analysed
     pub unanalysed: usize,
+    /// Why the play history couldn't be read, if it couldn't: the rows then show no plays, and a
+    /// search that needs them finds nothing
+    pub plays_error: Option<String>,
 }
 
 /// Every sort key with its label, in the order of the sort menu

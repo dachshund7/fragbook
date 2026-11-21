@@ -11,6 +11,7 @@ use std::{fmt, sync::Arc};
 
 use fragbook_core::{
     demo::{Demo, DemoEvent, analyser::GameSummary},
+    plays::{PlayMethod, PlayStats},
     search::Query,
 };
 
@@ -76,6 +77,25 @@ pub enum Request {
     Rcon {
         command: String,
     },
+    /// Plays the demo at `path` in TF2 over RCON, and records the play if TF2 started it
+    PlayDemo {
+        path: String,
+    },
+    /// Records that the demo at `path` was played, as by copying its command
+    RecordPlay {
+        path: String,
+        method: PlayMethod,
+    },
+    /// Marks the demos as played or unplayed, all at once
+    MarkPlayed {
+        paths: Vec<String>,
+        played: bool,
+    },
+    /// What the play history knows of the demo at `path`
+    PlayStats {
+        generation: u64,
+        path: String,
+    },
     /// Changes the settings
     Settings(SettingsChange),
 }
@@ -127,11 +147,34 @@ pub enum Reply {
         command: String,
         result: Result<String, String>,
     },
+    /// Whether TF2 started the demo, and once it did, whether the play was recorded
+    PlayDemo {
+        path: String,
+        played: Result<(), String>,
+        recorded: Option<Result<(), String>>,
+    },
+    PlayRecorded {
+        path: String,
+        result: Result<(), String>,
+    },
+    /// The demos a [`Request::MarkPlayed`] couldn't read, or why it failed for all of them
+    Marked {
+        played: bool,
+        result: Result<Vec<Failure>, String>,
+    },
+    PlayStats {
+        generation: u64,
+        result: Result<PlayStats, String>,
+    },
     /// The settings after the change, or why it couldn't be saved
     Settings(Result<(), String>),
 }
 
 impl fmt::Debug for Reply {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per reply, which a split would only scatter"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         /// The error in full, or the value as `ok` sums it up
         fn short<T>(result: &Result<T, String>, ok: impl FnOnce(&T) -> String) -> String {
@@ -149,9 +192,15 @@ impl fmt::Debug for Reply {
                     &format_args!(
                         "{}",
                         short(result, |listed| format!(
-                            "{} demos, {} unanalysed",
+                            "{} demos, {} unanalysed{}",
                             listed.demos.len(),
-                            listed.unanalysed
+                            listed.unanalysed,
+                            listed
+                                .plays_error
+                                .as_ref()
+                                .map_or_else(String::new, |error| format!(
+                                    ", plays unread: {error}"
+                                ))
                         ))
                     ),
                 )
@@ -221,6 +270,37 @@ impl fmt::Debug for Reply {
                     ),
                 )
                 .finish(),
+            Self::PlayDemo {
+                path,
+                played,
+                recorded,
+            } => f
+                .debug_struct("PlayDemo")
+                .field("path", path)
+                .field("played", played)
+                .field("recorded", recorded)
+                .finish(),
+            Self::PlayRecorded { path, result } => f
+                .debug_struct("PlayRecorded")
+                .field("path", path)
+                .field("result", result)
+                .finish(),
+            Self::Marked { played, result } => f
+                .debug_struct("Marked")
+                .field("played", played)
+                .field(
+                    "result",
+                    &format_args!(
+                        "{}",
+                        short(result, |failures| format!("{} failed", failures.len()))
+                    ),
+                )
+                .finish(),
+            Self::PlayStats { generation, result } => f
+                .debug_struct("PlayStats")
+                .field("generation", generation)
+                .field("result", result)
+                .finish(),
             Self::Settings(result) => f.debug_tuple("Settings").field(result).finish(),
         }
     }
@@ -228,7 +308,8 @@ impl fmt::Debug for Reply {
 
 impl Reply {
     /// Whether the request changed demos on disk, which every page showing them reads again. A
-    /// batch may have changed some even if others failed.
+    /// batch may have changed some even if others failed. Plays change no demo: the play
+    /// history's revision tells the pages.
     #[must_use]
     pub(crate) const fn changed_demos(&self) -> bool {
         match self {
@@ -244,6 +325,10 @@ impl Reply {
             | Self::Details { .. }
             | Self::KnownTags(_)
             | Self::Rcon { .. }
+            | Self::PlayDemo { .. }
+            | Self::PlayRecorded { .. }
+            | Self::Marked { .. }
+            | Self::PlayStats { .. }
             | Self::Settings(_) => false,
         }
     }
@@ -307,6 +392,23 @@ impl Request {
                 command,
                 result: Err(error),
             },
+            Self::PlayDemo { path } => Reply::PlayDemo {
+                path,
+                played: Err(error),
+                recorded: None,
+            },
+            Self::RecordPlay { path, .. } => Reply::PlayRecorded {
+                path,
+                result: Err(error),
+            },
+            Self::MarkPlayed { played, .. } => Reply::Marked {
+                played,
+                result: Err(error),
+            },
+            Self::PlayStats { generation, .. } => Reply::PlayStats {
+                generation,
+                result: Err(error),
+            },
             Self::Settings(_) => Reply::Settings(Err(error)),
         }
     }
@@ -331,6 +433,7 @@ mod tests {
             result: Ok(Listed {
                 demos: listed([demo("a", 1, &[]), demo("b", 1, &[])]).into(),
                 unanalysed: 1,
+                plays_error: None,
             }),
         };
         assert_eq!(

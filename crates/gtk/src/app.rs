@@ -156,6 +156,8 @@ fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<Strin
     let mut progress = services.progress();
     let mut library = services.library_revision();
     library.borrow_and_update();
+    let mut plays = services.plays_revision();
+    plays.borrow_and_update();
     let context = Context {
         settings: settings.borrow_and_update().clone(),
         rcon: rcon.borrow_and_update().clone(),
@@ -172,6 +174,7 @@ fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<Strin
     forward(services, pause, &sender, Msg::Pause);
     forward(services, progress, &sender, Msg::Progress);
     forward(services, library, &sender, |_revision| Msg::LibraryChanged);
+    forward(services, plays, &sender, |_revision| Msg::PlaysChanged);
 
     let mut ui = Ui::new(gtk_app, Rc::clone(services), sender);
     if let Some(aside) = services.settings_moved_aside() {

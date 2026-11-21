@@ -206,6 +206,7 @@ pub(crate) mod tests {
             .map(|demo| ListedDemo {
                 demo,
                 folder: "Demos".into(),
+                plays: fragbook_core::plays::PlayStats::default(),
             })
             .collect()
     }

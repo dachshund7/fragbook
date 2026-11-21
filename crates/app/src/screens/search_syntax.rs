@@ -83,10 +83,16 @@ fn fields() -> Section {
                 row(
                     Has::ALL
                         .iter()
+                        .filter(|has| **has != Has::Played)
                         .map(|has| format!("has:{}", has.name()))
                         .collect::<Vec<_>>()
                         .join(", "),
                     "Demos with any; -has:tags, without",
+                ),
+                row(
+                    format!("-has:{}", Has::Played.name()),
+                    "Demos you haven't played from Fragbook or marked as played; has:played, \
+                        those you have",
                 ),
             ])
             .collect(),

@@ -1,13 +1,27 @@
-//! Playing a demo in TF2: over RCON, or by copying the console command to paste
+//! Playing a demo in TF2: over RCON, or by copying the console command to paste, and what the
+//! play history says of it
 //!
 //! The details view's play button runs the option the user last chose, and offers the other in
 //! its menu. Choosing an option that can't run, RCON without a connection, still makes it the
 //! preferred one, without running it.
+//!
+//! A play over RCON is recorded when TF2's answer says the demo started ([`started`]). TF2 runs
+//! `playdemo` before it loads anything, so the answer comes at once: `Playing demo from <path>.`
+//! once it has opened the file and read its header, or the error instead, such as
+//! `CDemoFile::Open: couldn't open file <path> for reading.` or `<path> has invalid demo header
+//! ID.` A copied command is recorded when it's copied.
 
 use std::{
     fmt,
     time::{Duration, Instant},
 };
+
+use fragbook_core::plays::PlayStats;
+
+use crate::format;
+
+/// How the line TF2 prints for a demo it starts begins
+const STARTED: &str = "Playing demo from ";
 
 /// A way of playing a demo
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,6 +131,85 @@ pub fn playdemo_command(path: &str) -> Result<String, CommandError> {
     }
 }
 
+/// Whether TF2's `answer` to a `playdemo` says the demo started. Only the line that says so
+/// counts: an error TF2 might print that isn't known here then counts as not played, which a mark
+/// puts right, rather than as played, which would hide the demo from `-has:played`. The path after
+/// it isn't compared: each command has a connection of its own, so the answer is this one's, and
+/// TF2 on Windows may print the path with other slashes.
+#[must_use]
+pub fn started(answer: &str) -> bool {
+    answer.lines().any(|line| line.starts_with(STARTED))
+}
+
+/// Why TF2 didn't start a demo, from its `answer`, for "Could not play the demo: …"
+#[must_use]
+pub fn refusal(answer: &str) -> String {
+    let answer = answer.trim();
+    if answer.is_empty() {
+        "TF2 didn't start it, and didn't say why".to_owned()
+    } else {
+        format!(
+            "TF2 answered “{}”",
+            answer.lines().collect::<Vec<_>>().join(" ")
+        )
+    }
+}
+
+/// What a library row's tooltip says of a demo's plays, at `now` (in seconds since the epoch):
+/// "Played 3 days ago", "Played 4 times, last 3 days ago", "Marked as played", or `None` for a
+/// demo not played
+#[must_use]
+pub fn played_text(stats: &PlayStats, now: i64) -> Option<String> {
+    match (stats.count, stats.last) {
+        (0, _) | (_, None) if stats.marked => Some("Marked as played".to_owned()),
+        (0, _) | (_, None) => None,
+        (1, Some(last)) => Some(format!("Played {}", ago(last, now))),
+        (count, Some(last)) => Some(format!("Played {count} times, last {}", ago(last, now))),
+    }
+}
+
+/// What the details view's "Played" row says, at `now`: "3 days ago", "3 days ago (4 times)",
+/// "Marked as played", or "Never"
+#[must_use]
+pub fn played_value(stats: &PlayStats, now: i64) -> String {
+    match (stats.count, stats.last) {
+        (0, _) | (_, None) if stats.marked => "Marked as played".to_owned(),
+        (0, _) | (_, None) => "Never".to_owned(),
+        (1, Some(last)) => ago(last, now),
+        (count, Some(last)) => format!("{} ({count} times)", ago(last, now)),
+    }
+}
+
+/// What to say of a [`crate::request::Reply::Marked`] that didn't mark every demo, if it didn't
+#[must_use]
+pub fn mark_failure(
+    played: bool,
+    result: &Result<Vec<crate::batch::Failure>, String>,
+) -> Option<String> {
+    let state = if played { "played" } else { "unplayed" };
+    match result {
+        Err(error) => Some(format!("Could not mark as {state}: {error}")),
+        Ok(failures) => match failures.as_slice() {
+            [] => None,
+            [failure] => Some(format!(
+                "Could not mark {} as {state}: {}",
+                failure.name, failure.error
+            )),
+            [first, ..] => Some(format!(
+                "Could not mark {} demos as {state}; {}: {}",
+                failures.len(),
+                first.name,
+                first.error
+            )),
+        },
+    }
+}
+
+fn ago(then: i64, now: i64) -> String {
+    let seconds = |time: i64| u64::try_from(time).unwrap_or_default();
+    format::time_ago(seconds(then), seconds(now))
+}
+
 /// What the play button shows
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlayState {
@@ -198,7 +291,103 @@ impl PlayButton {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{CommandError, PlayButton, PlayOption, PlayState, playdemo_command};
+    use fragbook_core::plays::PlayStats;
+
+    use super::{
+        CommandError, PlayButton, PlayOption, PlayState, mark_failure, playdemo_command,
+        played_text, played_value, refusal, started,
+    };
+    use crate::batch::Failure;
+
+    #[test]
+    fn test_mark_failure() {
+        assert_eq!(mark_failure(true, &Ok(Vec::new())), None);
+        assert_eq!(
+            mark_failure(false, &Err("no history".into())).as_deref(),
+            Some("Could not mark as unplayed: no history")
+        );
+        let failure = |name: &str| Failure::of(&format!("/demos/{name}.dem"), "gone".into());
+        assert_eq!(
+            mark_failure(true, &Ok(vec![failure("a")])).as_deref(),
+            Some("Could not mark a as played: gone")
+        );
+        assert_eq!(
+            mark_failure(true, &Ok(vec![failure("a"), failure("b")])).as_deref(),
+            Some("Could not mark 2 demos as played; a: gone")
+        );
+    }
+
+    /// TF2's answers, as it gave them
+    #[test]
+    fn test_started() {
+        assert!(started(
+            "Playing demo from /home/x/.local/share/Steam/steamapps/common/Team Fortress 2/tf/\
+            demos/2026-07-09_13-19-26.dem.\n"
+        ));
+        // Not a file
+        assert!(!started(
+            "CDemoFile::Open: couldn't open file /nonexistent.dem for reading.\n"
+        ));
+        // Not a demo
+        assert!(!started(
+            "/home/x/random.dem has invalid demo header ID.\nFailed to read demo header.\n"
+        ));
+        assert!(!started(""));
+        // Beside what else it printed
+        assert!(started("Disconnect\nPlaying demo from C:\\tf\\a.dem.\r\n"));
+    }
+
+    #[test]
+    fn test_refusal() {
+        assert_eq!(
+            refusal("x.dem has invalid demo header ID.\nFailed to read demo header.\n"),
+            "TF2 answered “x.dem has invalid demo header ID. Failed to read demo header.”"
+        );
+        assert_eq!(refusal(" \n"), "TF2 didn't start it, and didn't say why");
+    }
+
+    #[test]
+    fn test_played_texts() {
+        const NOW: i64 = 1_800_000_000;
+        const DAY: i64 = 24 * 60 * 60;
+        let played = |count, last| PlayStats {
+            count,
+            last: Some(last),
+            marked: false,
+        };
+        let marked = PlayStats {
+            marked: true,
+            ..PlayStats::default()
+        };
+
+        assert_eq!(
+            played_text(&played(1, NOW - 3 * DAY), NOW).as_deref(),
+            Some("Played 3 days ago")
+        );
+        assert_eq!(
+            played_text(&played(4, NOW - 3 * DAY), NOW).as_deref(),
+            Some("Played 4 times, last 3 days ago")
+        );
+        assert_eq!(
+            played_text(&marked, NOW).as_deref(),
+            Some("Marked as played")
+        );
+        assert_eq!(played_text(&PlayStats::default(), NOW), None);
+
+        assert_eq!(played_value(&played(1, NOW - 3 * DAY), NOW), "3 days ago");
+        assert_eq!(
+            played_value(&played(4, NOW - 3 * DAY), NOW),
+            "3 days ago (4 times)"
+        );
+        assert_eq!(played_value(&marked, NOW), "Marked as played");
+        assert_eq!(played_value(&PlayStats::default(), NOW), "Never");
+        // Played, and marked since: the plays say more
+        let both = PlayStats {
+            marked: true,
+            ..played(2, NOW)
+        };
+        assert_eq!(played_value(&both, NOW), "just now (2 times)");
+    }
 
     #[test]
     fn test_playdemo_command() {

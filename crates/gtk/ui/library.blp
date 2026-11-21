@@ -4,183 +4,209 @@ using Adw 1;
 template $FragbookLibraryPage: Adw.NavigationPage {
   title: "Demos";
 
-  child: Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {
-      title-widget: Adw.Clamp {
-        maximum-size: 600;
-        tightening-threshold: 400;
+  // Its minimum is its own rather than its content's: below a width, a breakpoint gives the bottom
+  // bar a narrow layout (`library.rs`), within which the content fits. Less than the window's
+  // 360×480, which adds its border to it.
+  child: Adw.BreakpointBin breakpoint_bin {
+    width-request: 340;
+    height-request: 300;
 
-        child: Gtk.Entry search {
-          hexpand: true;
-          placeholder-text: "Search…";
-          primary-icon-name: "system-search-symbolic";
+    child: Adw.ToolbarView {
+      [top]
+      Adw.HeaderBar {
+        title-widget: Adw.Clamp {
+          maximum-size: 600;
+          tightening-threshold: 400;
+
+          child: Gtk.Entry search {
+            hexpand: true;
+            placeholder-text: "Search…";
+            primary-icon-name: "system-search-symbolic";
+          };
         };
+
+        [end]
+        $FragbookHeaderEnd header_end {}
+
+        [end]
+        Gtk.MenuButton sort_button {
+          icon-name: "view-sort-descending-symbolic";
+          tooltip-text: "Sort";
+        }
+      }
+
+      // What the search's error or hint is, half a second after the last edit, as the search
+      [top]
+      Adw.Banner banner {
+        // The messages quote the syntax, which has < and >
+        use-markup: false;
+        button-label: "Search _Syntax";
+        action-name: "win.search-syntax";
+      }
+
+      content: Gtk.Stack stack {
+        Gtk.StackPage {
+          name: "loading";
+
+          child: Gtk.Spinner {
+            spinning: true;
+            halign: center;
+            valign: center;
+            width-request: 32;
+            height-request: 32;
+          };
+        }
+
+        Gtk.StackPage {
+          name: "error";
+
+          child: Adw.StatusPage error_page {
+            icon-name: "dialog-error-symbolic";
+            title: "Could Not Search the Demos";
+
+            child: Gtk.Button {
+              label: "_Try Again";
+              use-underline: true;
+              halign: center;
+              action-name: "list.retry";
+
+              styles [
+                "pill",
+              ]
+            };
+          };
+        }
+
+        Gtk.StackPage {
+          name: "empty";
+
+          child: Adw.StatusPage empty_page {
+            icon-name: "folder-symbolic";
+            title: "No Demos";
+
+            child: Gtk.Button add_folder {
+              label: "_Add Demo Folder";
+              use-underline: true;
+              halign: center;
+              action-name: "win.add-folder";
+
+              styles [
+                "pill",
+                "suggested-action",
+              ]
+            };
+          };
+        }
+
+        Gtk.StackPage {
+          name: "list";
+
+          child: Gtk.ScrolledWindow {
+            hscrollbar-policy: never;
+
+            child: Gtk.ListView list_view {
+              single-click-activate: true;
+
+              styles [
+                "demo-list",
+              ]
+            };
+          };
+        }
       };
 
-      [end]
-      $FragbookHeaderEnd header_end {}
+      [bottom]
+      Gtk.ActionBar bottom_bar {
+        [start]
+        Gtk.Label totals {
+          ellipsize: end;
+        }
 
-      [end]
-      Gtk.MenuButton sort_button {
-        icon-name: "view-sort-descending-symbolic";
-        tooltip-text: "Sort";
-      }
-    }
+        [start]
+        Gtk.Label selected {
+          ellipsize: end;
 
-    // What the search's error or hint is, half a second after the last edit, as the search
-    [top]
-    Adw.Banner banner {
-      // The messages quote the syntax, which has < and >
-      use-markup: false;
-      button-label: "Search _Syntax";
-      action-name: "win.search-syntax";
-    }
+          styles [
+            "heading",
+          ]
+        }
 
-    content: Gtk.Stack stack {
-      Gtk.StackPage {
-        name: "loading";
+        [start]
+        Gtk.Label progress {
+          ellipsize: end;
 
-        child: Gtk.Spinner {
-          spinning: true;
-          halign: center;
-          valign: center;
-          width-request: 32;
-          height-request: 32;
-        };
-      }
+          styles [
+            "dim-label",
+          ]
+        }
 
-      Gtk.StackPage {
-        name: "error";
+        // Long, so ellipsized, with the whole of it as its tooltip
+        [start]
+        Gtk.Label unanalysed {
+          ellipsize: end;
+          max-width-chars: 60;
 
-        child: Adw.StatusPage error_page {
-          icon-name: "dialog-error-symbolic";
-          title: "Could Not Search the Demos";
+          styles [
+            "dim-label",
+          ]
+        }
 
-          child: Gtk.Button {
-            label: "_Try Again";
-            use-underline: true;
-            halign: center;
-            action-name: "list.retry";
+        [end]
+        Gtk.Button cancel {
+          label: "Cancel";
+          action-name: "list.deselect-all";
+        }
 
-            styles [
-              "pill",
-            ]
-          };
-        };
-      }
+        // Instead of Select All and the buttons on the selection, in a narrow window
+        [end]
+        Gtk.MenuButton selection_menu {
+          label: "_Actions";
+          use-underline: true;
+          menu-model: selection_actions;
 
-      Gtk.StackPage {
-        name: "empty";
+          styles [
+            "raised",
+          ]
+        }
 
-        child: Adw.StatusPage empty_page {
-          icon-name: "folder-symbolic";
-          title: "No Demos";
+        [end]
+        Gtk.Button delete_selected {
+          label: "_Delete…";
+          use-underline: true;
+          action-name: "list.delete-selected";
 
-          child: Gtk.Button add_folder {
-            label: "_Add Demo Folder";
-            use-underline: true;
-            halign: center;
-            action-name: "win.add-folder";
+          styles [
+            "destructive-action",
+          ]
+        }
 
-            styles [
-              "pill",
-              "suggested-action",
-            ]
-          };
-        };
-      }
+        // One button for both, so that the bar fits a narrow window while selecting
+        [end]
+        Gtk.MenuButton mark_selected {
+          label: "_Mark";
+          use-underline: true;
+          tooltip-text: "Mark as Played or Unplayed";
+          menu-model: mark_menu;
 
-      Gtk.StackPage {
-        name: "list";
+          // Raised as the buttons beside it are: libadwaita draws a menu button in a bar flat
+          styles [
+            "raised",
+          ]
+        }
 
-        child: Gtk.ScrolledWindow {
-          hscrollbar-policy: never;
+        [end]
+        Gtk.Button tag_selected {
+          label: "_Tags…";
+          use-underline: true;
+          action-name: "list.tag-selected";
+        }
 
-          child: Gtk.ListView list_view {
-            single-click-activate: true;
-
-            styles [
-              "demo-list",
-            ]
-          };
-        };
+        [end]
+        Gtk.Button select_all {
+          use-underline: true;
+        }
       }
     };
-
-    [bottom]
-    Gtk.ActionBar bottom_bar {
-      [start]
-      Gtk.Label totals {}
-
-      [start]
-      Gtk.Label selected {
-        styles [
-          "heading",
-        ]
-      }
-
-      [start]
-      Gtk.Label progress {
-        styles [
-          "dim-label",
-        ]
-      }
-
-      // Long, so ellipsized, with the whole of it as its tooltip
-      [start]
-      Gtk.Label unanalysed {
-        ellipsize: end;
-        max-width-chars: 60;
-
-        styles [
-          "dim-label",
-        ]
-      }
-
-      [end]
-      Gtk.Button cancel {
-        label: "Cancel";
-        action-name: "list.deselect-all";
-      }
-
-      [end]
-      Gtk.Button delete_selected {
-        label: "_Delete…";
-        use-underline: true;
-        action-name: "list.delete-selected";
-
-        styles [
-          "destructive-action",
-        ]
-      }
-
-      // One button for both, so that the bar fits a narrow window while selecting
-      [end]
-      Gtk.MenuButton mark_selected {
-        label: "_Mark";
-        use-underline: true;
-        tooltip-text: "Mark as Played or Unplayed";
-        menu-model: mark_menu;
-
-        // Raised as the buttons beside it are: libadwaita draws a menu button in a bar flat
-        styles [
-          "raised",
-        ]
-      }
-
-      [end]
-      Gtk.Button tag_selected {
-        label: "_Tags…";
-        use-underline: true;
-        action-name: "list.tag-selected";
-      }
-
-      [end]
-      Gtk.Button select_all {
-        use-underline: true;
-      }
-    }
   };
 }
 
@@ -194,6 +220,39 @@ menu mark_menu {
     item {
       label: "Mark as _Unplayed";
       action: "list.mark-selected-unplayed";
+    }
+  }
+}
+
+menu selection_actions {
+  section {
+    item {
+      label: "Select _All";
+      action: "list.select-all";
+    }
+  }
+
+  section {
+    item {
+      label: "_Tags…";
+      action: "list.tag-selected";
+    }
+
+    item {
+      label: "Mark as _Played";
+      action: "list.mark-selected-played";
+    }
+
+    item {
+      label: "Mark as _Unplayed";
+      action: "list.mark-selected-unplayed";
+    }
+  }
+
+  section {
+    item {
+      label: "_Delete…";
+      action: "list.delete-selected";
     }
   }
 }

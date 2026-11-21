@@ -67,6 +67,8 @@ mod imp {
         #[template_child]
         pub list_view: gtk::TemplateChild<gtk::ListView>,
         #[template_child]
+        pub breakpoint_bin: gtk::TemplateChild<adw::BreakpointBin>,
+        #[template_child]
         pub bottom_bar: gtk::TemplateChild<gtk::ActionBar>,
         #[template_child]
         pub totals: gtk::TemplateChild<gtk::Label>,
@@ -84,6 +86,8 @@ mod imp {
         pub delete_selected: gtk::TemplateChild<gtk::Button>,
         #[template_child]
         pub mark_selected: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub selection_menu: gtk::TemplateChild<gtk::MenuButton>,
         #[template_child]
         pub cancel: gtk::TemplateChild<gtk::Button>,
     }
@@ -409,7 +413,21 @@ pub struct LibraryView {
     send_dialog: Rc<dyn Fn(dialog_model::Msg)>,
     /// The timer that updates the rows' times, removed with the view
     time_updates: Option<glib::SourceId>,
+    /// Whether the bottom bar is laid out for a selection, as the last render had it, and for a
+    /// narrow window, as the breakpoint has it
+    bar: Rc<Cell<BarLayout>>,
 }
+
+/// What the bottom bar shows, which renders and the breakpoint both change
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BarLayout {
+    selecting: bool,
+    narrow: bool,
+}
+
+/// Below this width the bottom bar shows the selection's actions as one menu. The bar with them
+/// as buttons needs about 520 pixels at the default text size; `sp` grows with it.
+const NARROW_BAR: &str = "max-width: 600sp";
 
 impl Drop for LibraryView {
     fn drop(&mut self) {
@@ -483,6 +501,34 @@ impl LibraryView {
             move |msg| emit.send(library::Msg::Dialog(msg))
         });
 
+        let bar = Rc::new(Cell::new(BarLayout::default()));
+        match adw::BreakpointCondition::parse(NARROW_BAR) {
+            Ok(condition) => {
+                let breakpoint = adw::Breakpoint::new(condition);
+                for narrow in [true, false] {
+                    let page = page.downgrade();
+                    let bar = Rc::clone(&bar);
+                    let set = move |_breakpoint: &adw::Breakpoint| {
+                        bar.set(BarLayout {
+                            narrow,
+                            ..bar.get()
+                        });
+                        if let Some(page) = page.upgrade() {
+                            lay_out_bar(&page, bar.get());
+                        }
+                    };
+                    if narrow {
+                        breakpoint.connect_apply(set);
+                    } else {
+                        breakpoint.connect_unapply(set);
+                    }
+                }
+                imp.breakpoint_bin.add_breakpoint(breakpoint);
+            }
+            Err(error) => log::error!("Bad breakpoint condition {NARROW_BAR:?}: {error}"),
+        }
+        lay_out_bar(&page, bar.get());
+
         Self {
             page,
             search,
@@ -496,6 +542,7 @@ impl LibraryView {
             dialog: None,
             send_dialog,
             time_updates: Some(time_updates),
+            bar,
         }
     }
 
@@ -647,16 +694,37 @@ impl LibraryView {
             imp.select_all.set_action_name(Some("list.select-all"));
         }
         imp.select_all.set_sensitive(!list.listed().is_empty());
-        for button in [&imp.tag_selected, &imp.delete_selected, &imp.cancel] {
-            button.set_visible(selecting);
+        let bar = BarLayout {
+            selecting,
+            ..self.bar.get()
+        };
+        if bar != self.bar.get() {
+            self.bar.set(bar);
+            lay_out_bar(&self.page, bar);
         }
-        imp.mark_selected.set_visible(selecting);
         if selecting {
             imp.bottom_bar.add_css_class("selection-mode");
         } else {
             imp.bottom_bar.remove_css_class("selection-mode");
         }
     }
+}
+
+/// Shows the bottom bar's buttons for `bar`: while selecting, the actions on the selection as
+/// buttons beside Select All, or in a narrow window as one menu that has Select All, so that the
+/// bar fits the window
+fn lay_out_bar(page: &LibraryPage, bar: BarLayout) {
+    let imp = page.imp();
+    let buttons = bar.selecting && !bar.narrow;
+    let menu = bar.selecting && bar.narrow;
+    imp.tag_selected.set_visible(buttons);
+    imp.mark_selected.set_visible(buttons);
+    imp.delete_selected.set_visible(buttons);
+    imp.selection_menu.set_visible(menu);
+    imp.cancel.set_visible(bar.selecting);
+    imp.select_all.set_visible(!menu);
+    // "N Selected" says enough
+    imp.totals.set_visible(!menu);
 }
 
 /// Replaces the items of `store`, which shows `old`, between the ends that `new` shares with it

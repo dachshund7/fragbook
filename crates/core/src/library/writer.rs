@@ -439,10 +439,12 @@ fn parsed(
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Only for the file the row was read from: a demo that changed since is analysed again, and
-    // one renamed or deleted has no row
+    // one renamed or deleted has no row. A row this version analysed already has these players,
+    // since they go when the stamp changes, so a demo opened again rewrites nothing.
     let updated = transaction.execute(
         "UPDATE demos SET analysis = ?1, analysis_version = ?2, hostname = ?3
-        WHERE path = ?4 AND mtime_ns = ?5 AND size = ?6",
+        WHERE path = ?4 AND mtime_ns = ?5 AND size = ?6
+        AND (analysis IS NOT ?1 OR analysis_version IS NOT ?2)",
         params![ANALYSED, version, hostname, path, mtime, size],
     )?;
     if updated == 0 {

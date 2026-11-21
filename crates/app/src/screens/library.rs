@@ -17,7 +17,7 @@ use fragbook_core::demo::Demo;
 
 use super::{
     Command, Context, Route, UiEffect,
-    dialogs::{self, Dialog, Done, Outcome},
+    dialogs::{self, Dialog, Outcome},
 };
 use crate::{
     autocomplete::{self, KnownValues, Suggestion},
@@ -119,7 +119,6 @@ pub struct Library {
     revision: u64,
     /// Of the last search
     generation: u64,
-    loading: bool,
     /// Whether a search has answered, which an empty list doesn't tell
     answered: bool,
     error: Option<String>,
@@ -154,7 +153,6 @@ impl Library {
             demos: Arc::new([]),
             revision: 0,
             generation: 0,
-            loading: false,
             answered: false,
             error: None,
             selection: Selection::new(0),
@@ -220,12 +218,6 @@ impl Library {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
-    }
-
-    /// Whether a search is running. The old list stays on screen meanwhile.
-    #[must_use]
-    pub const fn is_loading(&self) -> bool {
-        self.loading
     }
 
     /// Whether a search has answered, so that there's a list to show, even an empty one
@@ -409,31 +401,28 @@ impl Library {
     }
 
     /// A reply to one of the page's requests
-    pub fn reply(&mut self, reply: Reply, _context: &Context, now: Instant) -> Vec<Command> {
+    pub fn reply(&mut self, reply: Reply, now: Instant) -> Vec<Command> {
         match reply {
-            Reply::Search { generation, result } if generation == self.generation => {
-                self.loading = false;
-                match result {
-                    Ok(listed) => {
-                        self.show(listed);
-                        self.answered = true;
-                        self.error = None;
-                        if self.known_stale {
-                            self.known_stale = false;
-                            self.known_generation += 1;
-                            return vec![Command::Request(Request::KnownValues {
-                                generation: self.known_generation,
-                            })];
-                        }
-                        Vec::new()
+            Reply::Search { generation, result } if generation == self.generation => match result {
+                Ok(listed) => {
+                    self.show(listed);
+                    self.answered = true;
+                    self.error = None;
+                    if self.known_stale {
+                        self.known_stale = false;
+                        self.known_generation += 1;
+                        return vec![Command::Request(Request::KnownValues {
+                            generation: self.known_generation,
+                        })];
                     }
-                    Err(error) => {
-                        log::error!("Could not search the library: {error}");
-                        self.error = Some(error);
-                        Vec::new()
-                    }
+                    Vec::new()
                 }
-            }
+                Err(error) => {
+                    log::error!("Could not search the library: {error}");
+                    self.error = Some(error);
+                    Vec::new()
+                }
+            },
             Reply::KnownValues { generation, values } if generation == self.known_generation => {
                 self.known = values;
                 self.suggest();
@@ -454,7 +443,8 @@ impl Library {
         }
     }
 
-    /// Shows a new list, unless it's the one shown
+    /// Shows a new list, unless it's the one shown, whose `Arc` then stays, so that a view
+    /// can tell by pointer that nothing changed
     fn show(&mut self, listed: Listed) {
         if listed.demos != self.listed.demos {
             let demos: Arc<[Arc<Demo>]> = listed
@@ -465,12 +455,13 @@ impl Library {
             self.selection = self.selection.carried(&self.demos, &demos);
             self.demos = demos;
             self.revision += 1;
+            self.listed.demos = listed.demos;
         }
-        self.listed = listed;
+        self.listed.unanalysed = listed.unanalysed;
     }
 
     /// Another page changed demos
-    pub fn demos_changed(&mut self, _context: &Context, now: Instant) -> Vec<Command> {
+    pub fn demos_changed(&mut self, now: Instant) -> Vec<Command> {
         self.load(now)
     }
 
@@ -507,7 +498,7 @@ impl Library {
         self.load(now)
     }
 
-    pub fn tick(&mut self, _context: &Context, now: Instant) -> Vec<Command> {
+    pub fn tick(&mut self, now: Instant) -> Vec<Command> {
         self.progress.tick(now);
         let mut commands = Vec::new();
 
@@ -547,7 +538,6 @@ impl Library {
 
     fn load(&mut self, now: Instant) -> Vec<Command> {
         self.generation += 1;
-        self.loading = true;
         self.last_search = Some(now);
         self.refresh_due = None;
 
@@ -572,7 +562,7 @@ impl Library {
         if outcome.close {
             self.dialog = None;
         }
-        if let Some(Done::Renamed { .. } | Done::Deleted { .. } | Done::Batch) = outcome.done {
+        if outcome.done.is_some() {
             commands.extend(self.load(now));
             commands.push(Command::DemosChanged);
         }
@@ -626,7 +616,7 @@ mod tests {
             generation: generation(&commands),
             result: Ok(listed(names)),
         };
-        library.reply(reply, &context(), now);
+        library.reply(reply, now);
         library
     }
 
@@ -647,18 +637,16 @@ mod tests {
                 sort: Sort::default(),
             })]
         );
-        assert!(library.is_loading());
         let reply = Reply::Search {
             generation: 1,
             result: Ok(listed(&["a", "b"])),
         };
-        let commands = library.reply(reply, &context(), now);
+        let commands = library.reply(reply, now);
 
         assert_eq!(
             commands,
             [Command::Request(Request::KnownValues { generation: 1 })]
         );
-        assert!(!library.is_loading());
         assert_eq!(names(library.demos()), ["a", "b"]);
         assert_eq!(library.revision(), 1);
     }
@@ -679,7 +667,6 @@ mod tests {
                 generation: second,
                 result: Ok(listed(&["new"])),
             },
-            &context(),
             now,
         );
         library.reply(
@@ -687,7 +674,6 @@ mod tests {
                 generation: first,
                 result: Ok(listed(&["old"])),
             },
-            &context(),
             now,
         );
 
@@ -720,9 +706,9 @@ mod tests {
             &context(),
             later,
         );
-        assert_eq!(library.tick(&context(), start + SEARCH_DELAY), []);
+        assert_eq!(library.tick(start + SEARCH_DELAY), []);
 
-        let commands = library.tick(&context(), later + SEARCH_DELAY);
+        let commands = library.tick(later + SEARCH_DELAY);
         let [Command::Request(Request::Search { query, .. })] = &commands[..] else {
             panic!("not a search: {commands:?}")
         };
@@ -743,7 +729,7 @@ mod tests {
             start,
         );
         assert!(library.problem().is_none());
-        library.tick(&context(), start + SEARCH_DELAY);
+        library.tick(start + SEARCH_DELAY);
         assert!(
             library
                 .problem()
@@ -789,12 +775,12 @@ mod tests {
         library.library_changed(start);
         // Not before the interval since the last search
         assert_eq!(library.next_deadline(), Some(start + REFRESH_INTERVAL));
-        assert_eq!(library.tick(&context(), start + REFRESH_INTERVAL / 2), []);
+        assert_eq!(library.tick(start + REFRESH_INTERVAL / 2), []);
         // Changes meanwhile make one search
         library.library_changed(start + REFRESH_INTERVAL / 2);
-        let commands = library.tick(&context(), start + REFRESH_INTERVAL);
+        let commands = library.tick(start + REFRESH_INTERVAL);
         let generation = generation(&commands);
-        assert_eq!(library.tick(&context(), start + REFRESH_INTERVAL * 2), []);
+        assert_eq!(library.tick(start + REFRESH_INTERVAL * 2), []);
 
         // And the known values once it answers
         let commands = library.reply(
@@ -802,7 +788,6 @@ mod tests {
                 generation,
                 result: Ok(listed(&["a"])),
             },
-            &context(),
             start + REFRESH_INTERVAL,
         );
         assert!(matches!(
@@ -826,26 +811,24 @@ mod tests {
             now,
         );
 
-        let commands = library.demos_changed(&context(), now);
+        let commands = library.demos_changed(now);
         library.reply(
             Reply::Search {
                 generation: generation(&commands),
                 result: Ok(listed(&["a", "b", "c"])),
             },
-            &context(),
             now,
         );
         assert_eq!(library.revision(), revision);
         assert!(library.selection().is_selected(1));
 
         // Another list carries it over by path
-        let commands = library.demos_changed(&context(), now);
+        let commands = library.demos_changed(now);
         library.reply(
             Reply::Search {
                 generation: generation(&commands),
                 result: Ok(listed(&["b", "c"])),
             },
-            &context(),
             now,
         );
         assert_eq!(library.revision(), revision + 1);
@@ -884,13 +867,12 @@ mod tests {
             &context,
             now,
         );
-        let commands = library.tick(&context, now + SEARCH_DELAY);
+        let commands = library.tick(now + SEARCH_DELAY);
         library.reply(
             Reply::Search {
                 generation: generation(&commands),
                 result: Ok(listed(&[])),
             },
-            &context,
             now,
         );
         assert_eq!(library.empty(&context), Some(Empty::NoMatches));
@@ -909,7 +891,7 @@ mod tests {
             &context,
             now,
         );
-        let commands = library.tick(&context, now + SEARCH_DELAY);
+        let commands = library.tick(now + SEARCH_DELAY);
         let mut found = listed(&[]);
         found.unanalysed = 3;
         library.reply(
@@ -917,7 +899,6 @@ mod tests {
                 generation: generation(&commands),
                 result: Ok(found),
             },
-            &context,
             now,
         );
         let text = library.unanalysed_text(&context).unwrap();
@@ -979,7 +960,6 @@ mod tests {
                 new_path: dialogs::tests::in_demos("b.dem"),
                 result: Ok(()),
             },
-            &context(),
             now,
         );
         assert!(library.dialog().is_none());

@@ -103,8 +103,6 @@ pub enum UiEffect {
     Copy(String),
     /// Opens a web or `steam://` link
     OpenUri(String),
-    /// Opens a folder in the file manager
-    OpenFolder(String),
     /// Opens the folder of a file in the file manager, with the file selected
     ShowInFolder(String),
     /// Asks for a folder, starting in TF2's demo folder if there is one, else the home folder.
@@ -346,11 +344,7 @@ impl App {
                 }
                 _ => {}
             },
-            Msg::Popped(id) => {
-                if let Some(index) = self.index(id) {
-                    self.pages.truncate(index);
-                }
-            }
+            Msg::Popped(id) => self.close(id),
             Msg::Open(route) => {
                 // The menu opens these over any page, but not over themselves
                 let open = matches!(
@@ -384,7 +378,7 @@ impl App {
             Msg::AddFolder(msg) => self.update_add_folder(msg, &mut effects),
             Msg::ShowSettings(open) => self.settings_open = open,
             Msg::ShowSearchSyntax(open) => self.search_syntax_open = open,
-            Msg::LibraryChanged => self.library_changed(now),
+            Msg::LibraryChanged => self.library_changed(now, &mut effects),
             Msg::FolderChanged => {
                 let first = *self.first_change.get_or_insert(now);
                 self.scan_due = Some((now + FOLDER_SETTLE).min(first + FOLDER_MAX_WAIT));
@@ -419,22 +413,36 @@ impl App {
     }
 
     fn scanned(&mut self, now: Instant, effects: &mut Vec<Effect>) {
-        let mut all_commands = Vec::new();
-        for (id, page) in &mut self.pages {
-            if let Page::Library(library) = page {
-                all_commands.push((*id, library.scanned(now)));
-            }
-        }
-        for (id, commands) in all_commands {
-            self.run(id, commands, now, effects);
-        }
+        self.broadcast(now, effects, |_id, page, _context| match page {
+            Page::Library(library) => library.scanned(now),
+            _ => Vec::new(),
+        });
     }
 
-    fn library_changed(&mut self, now: Instant) {
-        for (_id, page) in &mut self.pages {
+    fn library_changed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.broadcast(now, effects, |_id, page, _context| {
             if let Page::Library(library) = page {
                 library.library_changed(now);
             }
+            Vec::new()
+        });
+    }
+
+    /// Asks every page for its commands, then carries them out
+    fn broadcast(
+        &mut self,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+        mut commands: impl FnMut(PageId, &mut Page, &Context) -> Vec<Command>,
+    ) {
+        let context = &self.context;
+        let all_commands: Vec<_> = self
+            .pages
+            .iter_mut()
+            .map(|(id, page)| (*id, commands(*id, page, context)))
+            .collect();
+        for (id, commands) in all_commands {
+            self.run(id, commands, now, effects);
         }
     }
 
@@ -442,6 +450,13 @@ impl App {
         self.pages
             .iter()
             .position(|(page_id, _page)| *page_id == id)
+    }
+
+    /// Drops page `id` and the pages above it
+    fn close(&mut self, id: PageId) {
+        if let Some(index) = self.index(id) {
+            self.pages.truncate(index);
+        }
     }
 
     fn push(&mut self, route: Route, now: Instant, effects: &mut Vec<Effect>) {
@@ -482,7 +497,7 @@ impl App {
 
         let commands = match (page, msg) {
             (Page::Library(library), PageMsg::Library(msg)) => library.update(msg, context, now),
-            (Page::Library(library), PageMsg::Reply(reply)) => library.reply(reply, context, now),
+            (Page::Library(library), PageMsg::Reply(reply)) => library.reply(reply, now),
             (Page::Details(details), PageMsg::Details(msg)) => details.update(msg, context, now),
             (Page::Details(details), PageMsg::Reply(reply)) => details.reply(reply, now),
             (Page::RconSetup(setup), PageMsg::RconSetup(msg)) => setup.update(msg, context),
@@ -514,11 +529,7 @@ impl App {
                         self.push(route, now, effects);
                     }
                 }
-                Command::Close => {
-                    if let Some(index) = self.index(id) {
-                        self.pages.truncate(index);
-                    }
-                }
+                Command::Close => self.close(id),
                 Command::DemosChanged => self.demos_changed(id, now, effects),
             }
         }
@@ -526,38 +537,19 @@ impl App {
 
     /// Tells every page but `source` that demos changed
     fn demos_changed(&mut self, source: PageId, now: Instant, effects: &mut Vec<Effect>) {
-        let mut all_commands = Vec::new();
-        for (id, page) in &mut self.pages {
-            if *id == source {
-                continue;
-            }
-            let commands = match page {
-                Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
-                Page::Library(library) => library.demos_changed(&self.context, now),
-                Page::Details(details) => details.demos_changed(),
-            };
-            all_commands.push((*id, commands));
-        }
-
-        for (id, commands) in all_commands {
-            self.run(id, commands, now, effects);
-        }
+        self.broadcast(now, effects, |id, page, _context| match page {
+            _ if id == source => Vec::new(),
+            Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
+            Page::Library(library) => library.demos_changed(now),
+            Page::Details(details) => details.demos_changed(),
+        });
     }
 
     fn context_changed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
-        let mut all_commands = Vec::new();
-        for (id, page) in &mut self.pages {
-            match page {
-                Page::Details(_) | Page::RconSetup(_) | Page::RconConsole(_) => {}
-                Page::Library(library) => {
-                    all_commands.push((*id, library.context_changed(&self.context, now)));
-                }
-            }
-        }
-
-        for (id, commands) in all_commands {
-            self.run(id, commands, now, effects);
-        }
+        self.broadcast(now, effects, |_id, page, context| match page {
+            Page::Library(library) => library.context_changed(context, now),
+            Page::Details(_) | Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
+        });
     }
 
     fn tick(&mut self, now: Instant, effects: &mut Vec<Effect>) {
@@ -565,20 +557,14 @@ impl App {
             self.scan(effects);
         }
 
-        let mut all_commands = Vec::new();
-        for (id, page) in &mut self.pages {
-            match page {
-                Page::RconSetup(_) | Page::RconConsole(_) => {}
-                Page::Library(library) => {
-                    all_commands.push((*id, library.tick(&self.context, now)));
-                }
-                Page::Details(details) => details.tick(now),
+        self.broadcast(now, effects, |_id, page, _context| match page {
+            Page::Library(library) => library.tick(now),
+            Page::Details(details) => {
+                details.tick(now);
+                Vec::new()
             }
-        }
-
-        for (id, commands) in all_commands {
-            self.run(id, commands, now, effects);
-        }
+            Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
+        });
     }
 
     fn update_add_folder(&mut self, msg: add_folder::Msg, effects: &mut Vec<Effect>) {

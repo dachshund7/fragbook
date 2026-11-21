@@ -36,6 +36,8 @@ mod pointer;
 #[cfg(target_os = "linux")]
 mod rcon_pages;
 #[cfg(target_os = "linux")]
+mod rendering;
+#[cfg(target_os = "linux")]
 mod search;
 #[cfg(target_os = "linux")]
 mod segments;

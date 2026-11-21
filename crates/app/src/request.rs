@@ -190,19 +190,3 @@ impl Request {
         }
     }
 }
-
-impl Reply {
-    /// Whether this reply changed demos on disk, so that the lists showing them must refresh
-    #[must_use]
-    pub fn changed_demos(&self) -> bool {
-        match self {
-            Self::TagsSet { result, .. }
-            | Self::EventsSet { result, .. }
-            | Self::Renamed { result, .. }
-            | Self::Deleted { result, .. } => result.is_ok(),
-            // Even if some failed, the others changed
-            Self::Batch(_) => true,
-            _ => false,
-        }
-    }
-}

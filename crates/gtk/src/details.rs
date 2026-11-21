@@ -24,6 +24,7 @@ use crate::{
     dialogs::{self, DemoDialog},
     images::Images,
     players_tab::Players,
+    rendering::Rendering,
     timeline_tab::Timeline,
 };
 
@@ -218,7 +219,7 @@ pub struct DetailsView {
     menu_for: Cell<Option<PlayOption>>,
     dialog: Option<DialogView>,
     /// Set while rendering, so that the view stack's own signal doesn't come back as a click
-    rendering: Rc<Cell<bool>>,
+    rendering: Rendering,
 }
 
 impl DetailsView {
@@ -226,12 +227,7 @@ impl DetailsView {
         let page: DetailsPage = glib::Object::new();
         let imp = page.imp();
         // Until the demo is read, the file's name, which libadwaita needs for the back button
-        let name = std::path::Path::new(details.path())
-            .file_stem()
-            .map_or_else(
-                || details.path().to_owned(),
-                |stem| stem.to_string_lossy().into_owned(),
-            );
+        let name = fragbook_app::format::demo_name(details.path());
         page.set_title(&name);
         imp.title.set_title(&name);
         let send: Rc<dyn Fn(Msg)> = Rc::new(move |msg| {
@@ -243,7 +239,7 @@ impl DetailsView {
             move |msg| send(Msg::Dialog(msg))
         });
         let preferred = Rc::new(Cell::new(PlayOption::default()));
-        let rendering = Rc::new(Cell::new(false));
+        let rendering = Rendering::default();
 
         let players = Players::new(&send);
         let players_halves = Halves::add_to(&imp.players_stack, players.widget());
@@ -252,10 +248,10 @@ impl DetailsView {
 
         imp.tabs.connect_visible_child_name_notify({
             let send = Rc::clone(&send);
-            let rendering = Rc::clone(&rendering);
+            let rendering = rendering.clone();
             move |tabs| {
                 if let Some(tab) = tabs.visible_child_name().as_deref().and_then(tab_of)
-                    && !rendering.get()
+                    && !rendering.is_on()
                 {
                     send(Msg::Tab(tab));
                 }
@@ -339,11 +335,11 @@ impl DetailsView {
         imp.rename.set_sensitive(loaded);
         imp.tags_button.set_sensitive(loaded);
 
-        self.rendering.set(true);
-        if imp.tabs.visible_child_name().as_deref() != Some(tab_name(details.tab())) {
-            imp.tabs.set_visible_child_name(tab_name(details.tab()));
-        }
-        self.rendering.set(false);
+        self.rendering.during(|| {
+            if imp.tabs.visible_child_name().as_deref() != Some(tab_name(details.tab())) {
+                imp.tabs.set_visible_child_name(tab_name(details.tab()));
+            }
+        });
 
         self.players_halves
             .render(&imp.players_stack, details.summary());
@@ -366,14 +362,8 @@ impl DetailsView {
         imp.title.set_title(&demo.name);
         imp.title.set_subtitle(&demo.map_name);
 
-        let thumbnail = self.images.thumbnail(&demo.map_name);
-        imp.thumbnail.set_paintable(thumbnail.as_ref());
-        imp.thumbnail_stack
-            .set_visible_child_name(if thumbnail.is_some() {
-                "thumbnail"
-            } else {
-                "none"
-            });
+        self.images
+            .show_thumbnail(&demo.map_name, &imp.thumbnail_stack, &imp.thumbnail);
         imp.map.set_label(&demo.map_name);
 
         while let Some(child) = imp.info.first_child() {
@@ -642,7 +632,7 @@ impl DetailsView {
                 question, deleting, ..
             }) => {
                 if self.dialog.is_none() {
-                    let alert = alert(
+                    let alert = dialogs::alert(
                         "Delete Bookmark?",
                         question,
                         "_Delete",
@@ -661,7 +651,7 @@ impl DetailsView {
     }
 
     fn bookmark_view(&self, dialog: &BookmarkDialog, parent: &gtk::Widget) -> BookmarkView {
-        let alert = alert(
+        let alert = dialogs::alert(
             dialog.title(),
             "",
             "_Save",
@@ -728,25 +718,6 @@ fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32,
     dialogs::show_error(&view.error, dialog.error());
     view.alert
         .set_confirm_enabled(dialog.can_save(num_ticks) && !writing);
-}
-
-fn alert(
-    heading: &str,
-    body: &str,
-    confirm: &str,
-    appearance: Appearance,
-    send: &Rc<dyn Fn(dialog_model::Msg)>,
-) -> Alert {
-    let on_confirm = Rc::clone(send);
-    let on_close = Rc::clone(send);
-    Alert::new(
-        heading,
-        body,
-        confirm,
-        appearance,
-        move || on_confirm(dialog_model::Msg::Confirm),
-        move || on_close(dialog_model::Msg::Close),
-    )
 }
 
 /// Installs the page's `details.*` actions

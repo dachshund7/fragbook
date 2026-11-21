@@ -364,6 +364,28 @@ fn test_the_revision_goes_up_with_each_change() {
 }
 
 #[test]
+fn test_an_analysis_kept_again_changes_nothing() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+    let revision = fixture.library.revision();
+    fixture.set_parsed(&a, stamp(&a), &version());
+    // The revision goes up after a job tells it's done, and before the next job runs
+    fixture.library.sync();
+    let after = *revision.borrow();
+
+    // As opening the demo's details again does
+    fixture.set_parsed(&a, stamp(&a), &version());
+    fixture.library.sync();
+    assert_eq!(*revision.borrow(), after);
+    assert_eq!(fixture.find("player:watson"), ["a"]);
+    // By another version, it's written
+    fixture.set_parsed(&a, stamp(&a), "older");
+    fixture.library.sync();
+    assert!(*revision.borrow() > after);
+}
+
+#[test]
 fn test_known_values() {
     let fixture = Fixture::new();
     let a = fixture.demo("a.dem");

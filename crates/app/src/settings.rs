@@ -249,13 +249,19 @@ impl SettingsChange {
 /// with that path is listed already, as `/tf/demos/` is when `/tf/demos` is
 fn add_demo_dir(settings: &mut Settings, mut dir: DemoDir) {
     dir.path = fragbook_core::library::normalize_folder(&dir.path);
-    if !settings
-        .demo_dirs
-        .iter()
-        .any(|listed| fragbook_core::library::normalize_folder(&listed.path) == dir.path)
-    {
+    if !has_folder(&settings.demo_dirs, &dir.path) {
         settings.demo_dirs.push(dir);
     }
+}
+
+/// Whether one of `demo_dirs` is the folder `path`, once both are normalised
+/// (`normalize_folder`), as `/tf/demos/` is `/tf/demos`
+#[must_use]
+pub fn has_folder(demo_dirs: &[DemoDir], path: &str) -> bool {
+    let path = fragbook_core::library::normalize_folder(path);
+    demo_dirs
+        .iter()
+        .any(|dir| fragbook_core::library::normalize_folder(&dir.path) == path)
 }
 
 /// A new RCON password: 10 random letters and digits
@@ -499,7 +505,7 @@ fn remove_temporary_files(path: &Path) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return;
     };
-    let prefix = format!("{}.", name.to_string_lossy());
+    let name = name.to_string_lossy();
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -507,8 +513,7 @@ fn remove_temporary_files(path: &Path) {
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
-        if file_name.starts_with(&prefix)
-            && file_name.ends_with(".tmp")
+        if fragbook_core::is_temporary_of(&file_name, &name)
             && let Err(error) = fs::remove_file(entry.path())
         {
             log::warn!("Could not remove {file_name}: {error}");
@@ -590,33 +595,21 @@ fn read(path: &Path, fallback: &Settings) -> io::Result<Read> {
 fn parse(object: &Map<String, Value>, bytes: &[u8], fallback: &Settings) -> (Settings, Problems) {
     let mut problems = Problems::default();
 
-    let rcon_password =
-        field(object, "rconPassword", Value::is_string, &mut problems).and_then(Value::as_str);
-    let skip_trash =
-        field(object, "skipTrash", Value::is_boolean, &mut problems).and_then(Value::as_bool);
+    let rcon_password = field(object, "rconPassword", Value::as_str, &mut problems);
+    let skip_trash = field(object, "skipTrash", Value::as_bool, &mut problems);
     let preferred_play_option = field(
         object,
         "preferredPlayOption",
-        |value| value.as_str().and_then(PlayOption::from_key).is_some(),
+        |value| value.as_str().and_then(PlayOption::from_key),
         &mut problems,
-    )
-    .and_then(Value::as_str)
-    .and_then(PlayOption::from_key);
-    let background_analysis = field(
-        object,
-        "backgroundAnalysis",
-        Value::is_boolean,
-        &mut problems,
-    )
-    .and_then(Value::as_bool);
+    );
+    let background_analysis = field(object, "backgroundAnalysis", Value::as_bool, &mut problems);
     let color_scheme = field(
         object,
         "colorScheme",
-        |value| value.as_str().and_then(ColorScheme::from_key).is_some(),
+        |value| value.as_str().and_then(ColorScheme::from_key),
         &mut problems,
-    )
-    .and_then(Value::as_str)
-    .and_then(ColorScheme::from_key);
+    );
 
     // From the text rather than `object`, whose keys are sorted: DemoMan's form is an object
     let demo_dirs = if object.contains_key("demoDirs") {
@@ -657,24 +650,23 @@ fn parse(object: &Map<String, Value>, bytes: &[u8], fallback: &Settings) -> (Set
     (settings, problems)
 }
 
-/// The field `key` of `object`, if it's there and `valid`, else none, noting the problem
-fn field<'a>(
+/// The field `key` of `object` as `convert` reads it, if it's there and `convert` can, else
+/// none, noting the problem
+fn field<'a, T>(
     object: &'a Map<String, Value>,
     key: &'static str,
-    valid: fn(&Value) -> bool,
+    convert: impl FnOnce(&'a Value) -> Option<T>,
     problems: &mut Problems,
-) -> Option<&'a Value> {
-    match object.get(key) {
-        Some(value) if valid(value) => Some(value),
-        Some(_value) => {
-            problems.invalid.push(key);
-            None
-        }
-        None => {
-            problems.missing.push(key);
-            None
-        }
+) -> Option<T> {
+    let Some(value) = object.get(key) else {
+        problems.missing.push(key);
+        return None;
+    };
+    let converted = convert(value);
+    if converted.is_none() {
+        problems.invalid.push(key);
     }
+    converted
 }
 
 /// The `demoDirs` of a settings file, if it has them
@@ -855,7 +847,7 @@ mod tests {
     };
     use crate::play::PlayOption;
 
-    fn dir(path: &str, label: &str) -> DemoDir {
+    fn demo_dir(path: &str, label: &str) -> DemoDir {
         DemoDir {
             path: path.into(),
             label: label.into(),
@@ -866,14 +858,17 @@ mod tests {
     fn test_settings_changes() {
         let mut settings = Settings::new();
 
-        SettingsChange::AddDemoDir(dir("/a", "A")).apply(&mut settings);
-        SettingsChange::AddDemoDir(dir("/b", "B")).apply(&mut settings);
+        SettingsChange::AddDemoDir(demo_dir("/a", "A")).apply(&mut settings);
+        SettingsChange::AddDemoDir(demo_dir("/b", "B")).apply(&mut settings);
         // Listed already
-        SettingsChange::AddDemoDir(dir("/a", "Again")).apply(&mut settings);
-        assert_eq!(settings.demo_dirs, [dir("/a", "A"), dir("/b", "B")]);
+        SettingsChange::AddDemoDir(demo_dir("/a", "Again")).apply(&mut settings);
+        assert_eq!(
+            settings.demo_dirs,
+            [demo_dir("/a", "A"), demo_dir("/b", "B")]
+        );
 
         SettingsChange::RemoveDemoDir { path: "/a".into() }.apply(&mut settings);
-        assert_eq!(settings.demo_dirs, [dir("/b", "B")]);
+        assert_eq!(settings.demo_dirs, [demo_dir("/b", "B")]);
 
         SettingsChange::RconPassword("secret".into()).apply(&mut settings);
         SettingsChange::SkipTrash(true).apply(&mut settings);
@@ -897,7 +892,7 @@ mod tests {
 
     #[test]
     fn test_end_first_launch() {
-        let tf2 = || Some(dir("/tf2/tf/demos", "TF2 demos"));
+        let tf2 = || Some(demo_dir("/tf2/tf/demos", "TF2 demos"));
 
         // Without DemoMan's settings, TF2's folder is added
         let mut settings = Settings::new();
@@ -907,13 +902,13 @@ mod tests {
         }
         .apply(&mut settings);
         assert!(!settings.first_launch);
-        assert_eq!(settings.demo_dirs, [dir("/tf2/tf/demos", "TF2 demos")]);
+        assert_eq!(settings.demo_dirs, [demo_dir("/tf2/tf/demos", "TF2 demos")]);
 
         // With them, theirs replace it
         let mut settings = Settings::new();
         SettingsChange::EndFirstLaunch {
             import: Some(Imported {
-                demo_dirs: Some(vec![dir("/old", "Old")]),
+                demo_dirs: Some(vec![demo_dir("/old", "Old")]),
                 rcon_password: Some("demoman".into()),
                 ..Imported::default()
             }),
@@ -921,7 +916,7 @@ mod tests {
         }
         .apply(&mut settings);
         assert!(!settings.first_launch);
-        assert_eq!(settings.demo_dirs, [dir("/old", "Old")]);
+        assert_eq!(settings.demo_dirs, [demo_dir("/old", "Old")]);
         assert_eq!(settings.rcon_password, "demoman");
     }
 
@@ -942,13 +937,6 @@ mod tests {
             .collect();
         names.sort();
         names
-    }
-
-    fn demo_dir(path: &str, label: &str) -> DemoDir {
-        DemoDir {
-            path: path.into(),
-            label: label.into(),
-        }
     }
 
     #[test]

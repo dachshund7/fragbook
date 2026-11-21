@@ -37,7 +37,7 @@ use crate::{
     progress::AnalysisPause,
     rcon_monitor::{self, RconStatus},
     request::{Reply, Request},
-    settings::{Settings, SettingsChange, SettingsFile},
+    settings::{self, Settings, SettingsChange, SettingsFile},
 };
 
 /// Why [`Services::start`] failed
@@ -266,9 +266,7 @@ impl Services {
                     let result = update.await;
                     // Unless another entry is the same folder
                     if let (Ok(settings), Some(removed)) = (&result, removed)
-                        && !folders(settings)
-                            .iter()
-                            .any(|folder| folder.path == removed)
+                        && !settings::has_folder(&settings.demo_dirs, &removed)
                     {
                         backend.remove_folder(&removed).await;
                     }
@@ -360,7 +358,6 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
             generation,
             result: backend.get_demo_details(&path).await.map_err(message),
         },
-        Request::KnownTags => Reply::KnownTags(Vec::new()),
         Request::SetTags { path, tags } => Reply::TagsSet {
             result: backend
                 .set_demo_tags(path.clone(), tags)
@@ -384,55 +381,58 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
             result: backend.delete_demo(&path, trash).await.map_err(message),
             path,
         },
-        Request::SetTagsOfEach(changes) => {
-            let tasks = changes.into_iter().map(|(path, tags)| {
-                let backend = Arc::clone(&backend);
-                let task = tokio::spawn({
-                    let path = path.clone();
-                    async move { backend.set_demo_tags(path, tags).await.map_err(message) }
-                });
-                (path, task)
-            });
-            Reply::Batch(failures(tasks.collect()).await)
-        }
-        Request::DeleteEach { paths, trash } => {
-            let tasks = paths.into_iter().map(|path| {
-                let backend = Arc::clone(&backend);
-                let task = {
-                    let path = path.clone();
-                    tokio::spawn(
-                        async move { backend.delete_demo(&path, trash).await.map_err(message) },
-                    )
-                };
-                (path, task)
-            });
-            Reply::Batch(failures(tasks.collect()).await)
-        }
-        // `Services::run` runs these itself, since they need more than the backend
-        Request::Settings(_) => Reply::Settings(Err("not a backend request".into())),
-        Request::Search { generation, .. } => Reply::Search {
-            generation,
-            result: Err("not a backend request".into()),
-        },
-        Request::Scan => Reply::Scanned(Err("not a backend request".into())),
-        Request::KnownValues { generation } => Reply::KnownValues {
-            generation,
-            values: KnownValues::default(),
-        },
-        Request::Rcon { command } => Reply::Rcon {
-            command,
-            result: Err("not a backend request".into()),
-        },
+        Request::SetTagsOfEach(changes) => Reply::Batch(
+            each(&backend, changes, |backend, path, tags| async move {
+                backend.set_demo_tags(path, tags).await
+            })
+            .await,
+        ),
+        Request::DeleteEach { paths, trash } => Reply::Batch(
+            each(
+                &backend,
+                paths.into_iter().map(|path| (path, ())),
+                |backend, path, ()| async move { backend.delete_demo(&path, trash).await },
+            )
+            .await,
+        ),
+        // `Services::run` runs the others itself, since they need more than the backend
+        request => request.failed("not a backend request"),
     }
 }
 
+/// Runs `change` for each demo of `items` concurrently, and lists the demos it failed for
+async fn each<T, F, Fut>(
+    backend: &Arc<Backend>,
+    items: impl IntoIterator<Item = (String, T)>,
+    change: F,
+) -> Vec<Failure>
+where
+    F: Fn(Arc<Backend>, String, T) -> Fut,
+    Fut: Future<Output = Result<(), fragbook_core::demo::error::Error>> + Send + 'static,
+{
+    let tasks = items
+        .into_iter()
+        .map(|(path, item)| {
+            let task = tokio::spawn(change(Arc::clone(backend), path.clone(), item));
+            (path, task)
+        })
+        .collect();
+
+    failures(tasks).await
+}
+
 /// Waits for every task, and lists the demos they failed for, logging why
-async fn failures(tasks: Vec<(String, JoinHandle<Result<(), String>>)>) -> Vec<Failure> {
+async fn failures(
+    tasks: Vec<(
+        String,
+        JoinHandle<Result<(), fragbook_core::demo::error::Error>>,
+    )>,
+) -> Vec<Failure> {
     let mut failures = Vec::new();
     for (path, task) in tasks {
         let error = match task.await {
             Ok(Ok(())) => continue,
-            Ok(Err(error)) => error,
+            Ok(Err(error)) => error.to_string(),
             Err(error) => error.to_string(),
         };
         log::error!("{path}: {error}");
@@ -451,8 +451,6 @@ fn unchanged<T>(receiver: &watch::Receiver<T>) -> watch::Receiver<T> {
     receiver
 }
 
-/// Applies the settings changes from `changes` to `file`, one after another, until the queue
-/// closes, publishing the settings on `sender` and applying background analysis to `backend`
 /// The library's folders, as the settings have them
 fn folders(settings: &Settings) -> Vec<Folder> {
     settings
@@ -490,6 +488,8 @@ fn listed(result: fragbook_core::library::SearchResult, folders: &[Folder]) -> L
     }
 }
 
+/// Applies the settings changes from `changes` to `file`, one after another, until the queue
+/// closes, publishing the settings on `sender` and applying background analysis to `backend`
 fn write_settings(
     mut file: SettingsFile,
     changes: &mpsc::Receiver<Change>,

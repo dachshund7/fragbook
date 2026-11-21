@@ -42,12 +42,9 @@ pub enum Msg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Done {
     Renamed {
-        path: String,
         new_path: String,
     },
-    Deleted {
-        path: String,
-    },
+    Deleted,
     /// A batch ran, and changed some of its demos at least
     Batch,
 }
@@ -180,7 +177,6 @@ impl Dialog {
                         request: None,
                         close: true,
                         done: Some(Done::Renamed {
-                            path: path.clone(),
                             new_path: new_path.clone(),
                         }),
                     },
@@ -198,7 +194,7 @@ impl Dialog {
                     Ok(()) => Outcome {
                         request: None,
                         close: true,
-                        done: Some(Done::Deleted { path: path.clone() }),
+                        done: Some(Done::Deleted),
                     },
                     Err(error) => {
                         delete.error = Some(format!("Could not delete the demo: {error}"));
@@ -331,16 +327,6 @@ impl Delete {
             path: self.path.clone(),
             trash: !skip_trash,
         })
-    }
-}
-
-/// The label of a delete dialog's button
-#[must_use]
-pub const fn delete_label(skip_trash: bool) -> &'static str {
-    if skip_trash {
-        "Delete permanently"
-    } else {
-        "Move to trash"
     }
 }
 
@@ -549,7 +535,6 @@ pub(crate) mod tests {
                 request: None,
                 close: true,
                 done: Some(Done::Renamed {
-                    path: "/demos/match.dem".into(),
                     new_path: in_demos("final2.dem"),
                 }),
             }

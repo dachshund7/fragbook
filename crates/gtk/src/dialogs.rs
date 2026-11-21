@@ -23,7 +23,7 @@ const CANCEL: &str = "cancel";
 const CONFIRM: &str = "confirm";
 
 /// An alert that sends `Confirm` for its confirming button and `Close` otherwise
-fn alert(
+pub fn alert(
     heading: &str,
     body: &str,
     confirm: &str,

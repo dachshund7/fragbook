@@ -56,6 +56,17 @@ pub fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(file_name)
 }
 
+/// Whether `file_name` is that of a temporary file [`temporary_path`] makes for a file named
+/// `name`
+#[must_use]
+pub fn is_temporary_of(file_name: &str, name: &str) -> bool {
+    file_name
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(TEMPORARY_EXTENSION))
+        .is_some_and(|rest| rest.ends_with('.'))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("I/O error: {0}")]
@@ -218,7 +229,7 @@ mod tests {
         time::{Duration, SystemTime},
     };
 
-    use super::{DiskCache, RetainCounts, temporary_path};
+    use super::{DiskCache, RetainCounts, is_temporary_of, temporary_path};
 
     #[test]
     fn test_insert_replaces_the_entry_and_leaves_no_temporary_file() {
@@ -237,6 +248,16 @@ mod tests {
 
         let files: Vec<_> = fs::read_dir(dir.path().join("a")).unwrap().collect();
         assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn test_temporary_files_are_told_apart() {
+        let temporary = temporary_path(Path::new("/config/settings.json"));
+        let file_name = temporary.file_name().unwrap().to_str().unwrap();
+
+        assert!(is_temporary_of(file_name, "settings.json"));
+        assert!(!is_temporary_of("settings.json", "settings.json"));
+        assert!(!is_temporary_of("settings.json.lock", "settings.json"));
     }
 
     #[test]

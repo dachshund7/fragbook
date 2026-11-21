@@ -175,14 +175,7 @@ impl DemoRow {
             return;
         };
 
-        let thumbnail = images.thumbnail(&demo.map_name);
-        imp.thumbnail.set_paintable(thumbnail.as_ref());
-        imp.thumbnail_stack
-            .set_visible_child_name(if thumbnail.is_some() {
-                "thumbnail"
-            } else {
-                "none"
-            });
+        images.show_thumbnail(&demo.map_name, &imp.thumbnail_stack, &imp.thumbnail);
         imp.map.set_label(&demo.map_name);
         imp.name.set_label(&demo.name);
         imp.stv.set_visible(demo.is_stv);
@@ -550,7 +543,8 @@ impl LibraryView {
             self.store.remove_all();
             self.shown = Arc::new([]);
         }
-        if self.shown != *list.listed() {
+        // The model keeps the `Arc` of a list that didn't change
+        if !Arc::ptr_eq(&self.shown, list.listed()) && self.shown != *list.listed() {
             splice(&self.store, &self.shown, list.listed());
             self.shown = Arc::clone(list.listed());
             // New items start unselected

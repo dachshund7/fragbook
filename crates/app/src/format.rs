@@ -82,6 +82,15 @@ fn count_u64(count: u64, unit: &str) -> String {
     format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
+/// The name of the demo at `path`: its file name without `.dem`, or the path if it has none
+#[must_use]
+pub fn demo_name(path: &str) -> String {
+    std::path::Path::new(path).file_stem().map_or_else(
+        || path.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 /// A file size in SI units with one decimal, halves rounded up: "999.0 B", "1.5 kB", "56.3 MB"
 #[must_use]
 pub fn file_size(bytes: u64) -> String {

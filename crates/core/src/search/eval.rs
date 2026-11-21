@@ -74,42 +74,11 @@ fn eval(node: &Node, demo: &Candidate, player: Option<&Player>) -> Truth {
         }
         .into(),
         Node::Not(node) => !eval(node, demo, player),
-        Node::And(nodes) => {
-            let mut truth = Truth::True;
-            for node in nodes {
-                match eval(node, demo, player) {
-                    Truth::False => return Truth::False,
-                    Truth::Unknown => truth = Truth::Unknown,
-                    Truth::True => (),
-                }
-            }
-            truth
-        }
-        Node::Or(nodes) => {
-            let mut truth = Truth::False;
-            for node in nodes {
-                match eval(node, demo, player) {
-                    Truth::True => return Truth::True,
-                    Truth::Unknown => truth = Truth::Unknown,
-                    Truth::False => (),
-                }
-            }
-            truth
-        }
-        Node::AnyPlayer(node) => {
-            let Some(players) = demo.players else {
-                return Truth::Unknown;
-            };
-            let mut truth = Truth::False;
-            for player in players {
-                match eval(node, demo, Some(player)) {
-                    Truth::True => return Truth::True,
-                    Truth::Unknown => truth = Truth::Unknown,
-                    Truth::False => (),
-                }
-            }
-            truth
-        }
+        Node::And(nodes) => Truth::all(nodes.iter().map(|node| eval(node, demo, player))),
+        Node::Or(nodes) => Truth::any(nodes.iter().map(|node| eval(node, demo, player))),
+        Node::AnyPlayer(node) => demo.players.map_or(Truth::Unknown, |players| {
+            Truth::any(players.iter().map(|player| eval(node, demo, Some(player))))
+        }),
         Node::IsRecorder => player.is_some_and(|player| player.is_recorder).into(),
         // Gone once bound
         Node::Group(node) | Node::PlayerGroup(node) => eval(node, demo, player),

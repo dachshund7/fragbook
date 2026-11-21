@@ -24,6 +24,17 @@ impl Images {
         self.texture(fragbook_assets::map_thumbnail(map_name)?)
     }
 
+    /// Shows the thumbnail of `map_name` in `picture`, or the stack's `none` child without one
+    pub fn show_thumbnail(&self, map_name: &str, stack: &gtk::Stack, picture: &gtk::Picture) {
+        let thumbnail = self.thumbnail(map_name);
+        picture.set_paintable(thumbnail.as_ref());
+        stack.set_visible_child_name(if thumbnail.is_some() {
+            "thumbnail"
+        } else {
+            "none"
+        });
+    }
+
     /// A kill icon, 32 pixels high: a few are cut at other heights
     pub fn kill_icon(&self, name: &str) -> Option<ThemedTexture> {
         let icon = fragbook_assets::kill_icon(name);

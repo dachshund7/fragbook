@@ -17,10 +17,7 @@ impl Failure {
     #[must_use]
     pub fn of(path: &str, error: String) -> Self {
         Self {
-            name: std::path::Path::new(path).file_stem().map_or_else(
-                || path.to_owned(),
-                |name| name.to_string_lossy().into_owned(),
-            ),
+            name: crate::format::demo_name(path),
             error,
         }
     }

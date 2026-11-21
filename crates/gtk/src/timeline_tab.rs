@@ -1,11 +1,7 @@
 //! The details page's timeline: the category toggles, the chat search, the player filter, and
 //! the highlights that pass them
 
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use adw::{prelude::*, subclass::prelude::*};
 use fragbook_app::{
@@ -16,7 +12,7 @@ use fragbook_app::{
 use fragbook_core::demo::analyser::{GameSummary, UserId};
 use gtk::{gio, glib};
 
-use crate::{images::Images, segments};
+use crate::{images::Images, rendering::Rendering, segments};
 
 mod imp {
     use adw::subclass::prelude::*;
@@ -77,21 +73,21 @@ pub struct Timeline {
     players: Rc<RefCell<Vec<(UserId, gtk::CheckButton)>>>,
     shown_filter: Option<TimelineFilter>,
     /// Set while rendering, so that the check buttons' own signals don't come back as clicks
-    rendering: Rc<Cell<bool>>,
+    rendering: Rendering,
 }
 
 impl Timeline {
     pub fn new(send: &Rc<dyn Fn(Msg)>, images: &Rc<Images>) -> Self {
         let tab: TimelineTab = glib::Object::new();
         let imp = tab.imp();
-        let rendering = Rc::new(Cell::new(false));
+        let rendering = Rendering::default();
 
         let all = gtk::CheckButton::with_label("All");
         all.connect_toggled({
             let send = Rc::clone(send);
-            let rendering = Rc::clone(&rendering);
+            let rendering = rendering.clone();
             move |_check| {
-                if !rendering.get() {
+                if !rendering.is_on() {
                     send(Msg::AllCategories);
                 }
             }
@@ -103,9 +99,9 @@ impl Timeline {
                 let check = gtk::CheckButton::with_label(category.label());
                 check.connect_toggled({
                     let send = Rc::clone(send);
-                    let rendering = Rc::clone(&rendering);
+                    let rendering = rendering.clone();
                     move |check| {
-                        if !rendering.get() {
+                        if !rendering.is_on() {
                             send(Msg::Category(category, check.is_active()));
                         }
                     }
@@ -174,17 +170,17 @@ impl Timeline {
 
         let filter = details.filter();
         if self.shown_filter.as_ref() != Some(filter) {
-            self.rendering.set(true);
-            let all = filter.all();
-            self.all.set_active(all == TriState::On);
-            self.all.set_inconsistent(all == TriState::Mixed);
-            for (category, check) in &self.categories {
-                check.set_active(filter.is_visible(*category));
-            }
-            for (user_id, check) in self.players.borrow().iter() {
-                check.set_active(filter.players.contains(user_id));
-            }
-            self.rendering.set(false);
+            self.rendering.during(|| {
+                let all = filter.all();
+                self.all.set_active(all == TriState::On);
+                self.all.set_inconsistent(all == TriState::Mixed);
+                for (category, check) in &self.categories {
+                    check.set_active(filter.is_visible(*category));
+                }
+                for (user_id, check) in self.players.borrow().iter() {
+                    check.set_active(filter.players.contains(user_id));
+                }
+            });
 
             let imp = self.tab.imp();
             imp.players_button.set_label(&match filter.players.len() {
@@ -219,10 +215,10 @@ impl Timeline {
             row.add_prefix(&check);
             check.connect_toggled({
                 let send = Rc::clone(send);
-                let rendering = Rc::clone(&self.rendering);
+                let rendering = self.rendering.clone();
                 let players = Rc::downgrade(&self.players);
                 move |_check| {
-                    if rendering.get() {
+                    if rendering.is_on() {
                         return;
                     }
                     let Some(players) = players.upgrade() else {

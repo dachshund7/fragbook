@@ -1,16 +1,19 @@
 //! Completion of the search field's word at the caret
 //!
 //! A word without a field's name completes to the names that contain it, ignoring case, as
-//! `name:`. A word with one completes to the values of the field that contain its value, ignoring
-//! case, as `name:value ` with the operator typed kept and the value quoted if it must be (see
-//! [`query::quote_value`]). A completion replaces the whole word the caret is in, the part after
-//! the caret too. After a value it adds a space, and swallows one space that already followed the
-//! word, so that completing in the middle of a search doesn't double it. A `-` or `NOT` before a
-//! word stays, and the keywords `AND`, `OR` and `NOT` complete to nothing.
+//! `name:`. A word with one completes to the values of the field that contain its value, folded
+//! as the search folds it (see [`fold`]), as `name:value ` with the operator typed kept and the
+//! value quoted if it must be (see [`query::quote_value`]). A completion replaces the whole word
+//! the caret is in, the part after the caret too. After a value it adds a space, and swallows one
+//! space that already followed the word, so that completing in the middle of a search doesn't
+//! double it. A `-` or `NOT` before a word stays, and the keywords `AND`, `OR` and `NOT` complete
+//! to nothing.
+
+use std::borrow::Cow;
 
 use fragbook_core::{
     library::KnownPlayer,
-    search::{Class, DemoType, Field, Has, names, words},
+    search::{Class, DemoType, Field, Has, fold, names, steam3_text, words},
 };
 
 use crate::{query, text};
@@ -21,18 +24,38 @@ pub const MAX_SUGGESTIONS: usize = 50;
 
 /// The values that autocompletion offers for each field. Those of `type:`, `has:` and `class:`
 /// are fixed; the others come from the library, and the folders from the settings.
+///
+/// Each value is kept with its folded form, which completions look in, so that a keystroke folds
+/// only what was typed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KnownValues {
-    names: Vec<String>,
-    maps: Vec<String>,
-    servers: Vec<String>,
-    clients: Vec<String>,
-    tags: Vec<String>,
-    events: Vec<String>,
-    folders: Vec<String>,
-    /// The players seen in the most demos first
-    players: Vec<KnownPlayer>,
+    names: Vec<Folded<String>>,
+    maps: Vec<Folded<String>>,
+    servers: Vec<Folded<String>>,
+    clients: Vec<Folded<String>>,
+    tags: Vec<Folded<String>>,
+    events: Vec<Folded<String>>,
+    folders: Vec<Folded<String>>,
+    /// The players seen in the most demos first, with their names folded
+    players: Vec<Folded<KnownPlayer>>,
 }
+
+/// A known value, and the folded text completions look in
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Folded<T> {
+    value: T,
+    folded: String,
+}
+
+impl<T> Folded<T> {
+    fn new(value: T, text: impl FnOnce(&T) -> &str) -> Self {
+        let folded = fold(text(&value));
+        Self { value, folded }
+    }
+}
+
+/// A value a completion inserts, and the player it names, whose label has their SteamID3
+type Offer<'a> = (Cow<'a, str>, Option<&'a KnownPlayer>);
 
 impl KnownValues {
     /// What the library knows, with the labels of the folders. Each list but the players' is
@@ -61,30 +84,43 @@ impl KnownValues {
             values.dedup();
         }
 
+        let folded = |values: Vec<String>| {
+            values
+                .into_iter()
+                .map(|value| Folded::new(value, String::as_str))
+                .collect()
+        };
         Self {
-            names,
-            maps,
-            servers,
-            clients,
-            tags,
-            events,
-            folders,
-            players,
+            names: folded(names),
+            maps: folded(maps),
+            servers: folded(servers),
+            clients: folded(clients),
+            tags: folded(tags),
+            events: folded(events),
+            folders: folded(folders),
+            players: players
+                .into_iter()
+                .map(|player| Folded::new(player, |player| player.name.as_str()))
+                .collect(),
         }
     }
 
-    /// The values of a field with text values: the label each completion shows, and what it
-    /// inserts
-    fn values(&self, name: &str) -> Vec<(String, String)> {
-        let plain = |values: &[String]| {
+    /// The values of a field with text values whose folded form contains `wanted`, at most
+    /// `limit` of them
+    fn matching<'a>(&'a self, name: &str, wanted: &str, limit: usize) -> Vec<Offer<'a>> {
+        let plain = |values: &'a [Folded<String>]| {
             values
                 .iter()
-                .map(|value| (value.clone(), value.clone()))
+                .filter(|value| value.folded.contains(wanted))
+                .take(limit)
+                .map(|value| (Cow::Borrowed(value.value.as_str()), None))
                 .collect()
         };
         let fixed = |values: &mut dyn Iterator<Item = &'static str>| {
             values
-                .map(|value| (value.to_owned(), value.to_owned()))
+                .filter(|value| fold(value).contains(wanted))
+                .take(limit)
+                .map(|value| (Cow::Borrowed(value), None))
                 .collect()
         };
         if name.eq_ignore_ascii_case("type") {
@@ -108,18 +144,30 @@ impl KnownValues {
             Field::Player => self
                 .players
                 .iter()
-                .map(|player| (player_label(player), player.name.clone()))
+                .filter(|player| player.folded.contains(wanted))
+                .take(limit)
+                .map(|player| {
+                    (
+                        Cow::Borrowed(player.value.name.as_str()),
+                        Some(&player.value),
+                    )
+                })
                 .collect(),
             Field::Recorded | Field::Length | Field::Size => Vec::new(),
         }
     }
 
-    /// The players whose SteamIDs start with `digits`, as the IDs to insert
-    fn players_by_id(&self, digits: &str) -> Vec<(String, String)> {
+    /// The players whose SteamIDs start with `digits`, as the IDs to insert, at most `limit` of
+    /// them
+    fn players_by_id(&self, digits: &str, limit: usize) -> Vec<Offer<'_>> {
         self.players
             .iter()
-            .filter(|player| player.steam_id.to_string().starts_with(digits))
-            .map(|player| (player_label(player), player.steam_id.to_string()))
+            .filter_map(|player| {
+                let id = player.value.steam_id.to_string();
+                id.starts_with(digits)
+                    .then_some((Cow::Owned(id), Some(&player.value)))
+            })
+            .take(limit)
             .collect()
     }
 }
@@ -127,8 +175,7 @@ impl KnownValues {
 /// A player as a completion shows them: their name and their SteamID3, which their profile and
 /// the scoreboard show
 fn player_label(player: &KnownPlayer) -> String {
-    let account = player.steam_id.saturating_sub(76_561_197_960_265_728);
-    format!("{} · [U:1:{account}]", player.name)
+    format!("{} · {}", player.name, steam3_text(player.steam_id))
 }
 
 /// Sorts `values` by their lowercase form, then as they are
@@ -202,33 +249,28 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
         .map_or(0, str::len);
     let operator = text::slice(value, 0..operator_len);
     let value = unquote(text::slice(value, operator_len..value.len()));
-    let wanted = value.to_lowercase();
+    let wanted = fold(&value);
     // One space follows the completion. Another one would make an empty word.
     let after = after.strip_prefix(' ').unwrap_or(after);
 
     // Digits may be the start of a SteamID, whose players go first, by their ID
     let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
     let mut values = if digits && Field::from_name(name) == Some(Field::Player) {
-        known.players_by_id(&value)
+        known.players_by_id(&value, MAX_SUGGESTIONS)
     } else {
         Vec::new()
     };
     // What's inserted: a player's name, not the SteamID3 that every label has
-    values.extend(
-        known
-            .values(name)
-            .into_iter()
-            .filter(|(_label, inserted)| inserted.to_lowercase().contains(&wanted)),
-    );
+    let left = MAX_SUGGESTIONS.saturating_sub(values.len());
+    values.extend(known.matching(name, &wanted, left));
 
     values
         .into_iter()
-        .take(MAX_SUGGESTIONS)
-        .map(|(label, inserted)| {
+        .map(|(inserted, player)| {
             let completion = format!("{name}:{operator}{} ", query::quote_value(&inserted));
             let (query, caret) = complete(&completion, after);
             Suggestion {
-                label,
+                label: player.map_or_else(|| inserted.into_owned(), player_label),
                 query,
                 caret,
             }
@@ -347,6 +389,25 @@ mod tests {
         // A name that needs quotes
         let suggestions = suggest("player:5", None, &known());
         assert_eq!(suggestions[0].query, "player:\"5\\\"9\" ");
+    }
+
+    #[test]
+    fn test_values_fold_as_the_search_does() {
+        let known = KnownValues::new(
+            library::KnownValues {
+                maps: vec!["Bädwater".into()],
+                ..library::KnownValues::default()
+            },
+            Vec::new(),
+        );
+        let labels = |query| -> Vec<String> {
+            suggest(query, None, &known)
+                .into_iter()
+                .map(|suggestion| suggestion.label)
+                .collect()
+        };
+        assert_eq!(labels("map:badw"), ["Bädwater"]);
+        assert_eq!(labels("map:BÄD"), ["Bädwater"]);
     }
 
     #[test]

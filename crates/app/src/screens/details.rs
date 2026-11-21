@@ -92,10 +92,9 @@ pub enum Msg {
 /// The add or edit bookmark dialog
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BookmarkDialog {
-    /// The event edited, `None` for a new one
-    index: Option<usize>,
-    /// The event as it was when the dialog opened, to check it's still there
-    original: Option<DemoEvent>,
+    /// The index of the event edited, and the event as it was when the dialog opened, to check
+    /// it's still there; `None` for a new one
+    editing: Option<(usize, DemoEvent)>,
     tick: String,
     text: String,
     /// The backend's, if saving failed
@@ -106,8 +105,7 @@ pub struct BookmarkDialog {
 impl BookmarkDialog {
     fn new(index: Option<usize>, event: &DemoEvent) -> Self {
         Self {
-            index,
-            original: index.map(|_index| event.clone()),
+            editing: index.map(|index| (index, event.clone())),
             tick: event.tick.to_string(),
             text: event.value.clone(),
             error: None,
@@ -117,7 +115,7 @@ impl BookmarkDialog {
 
     #[must_use]
     pub const fn title(&self) -> &'static str {
-        if self.index.is_some() {
+        if self.editing.is_some() {
             "Edit Bookmark"
         } else {
             "Add Bookmark"
@@ -537,11 +535,11 @@ impl Details {
                         self.dialog = None;
                     }
                     return match outcome.done {
-                        Some(Done::Renamed { new_path, .. }) => {
+                        Some(Done::Renamed { new_path }) => {
                             self.path = new_path;
                             self.changed()
                         }
-                        Some(Done::Deleted { .. }) => {
+                        Some(Done::Deleted) => {
                             vec![Command::Close, Command::DemosChanged]
                         }
                         Some(Done::Batch) | None => Vec::new(),
@@ -691,8 +689,8 @@ impl Details {
                     let (Some(events), Ok(tick)) = (events, dialog.parsed_tick(num_ticks)) else {
                         return Vec::new();
                     };
-                    if let Some(index) = dialog.index
-                        && events.get(index) != dialog.original.as_ref()
+                    if let Some((index, original)) = &dialog.editing
+                        && events.get(*index) != Some(original)
                     {
                         dialog.error = Some(CHANGED_MEANWHILE.into());
                         return Vec::new();
@@ -706,7 +704,11 @@ impl Details {
                     self.write = Write::Saving;
                     vec![Command::Request(Request::SetEvents {
                         path: self.path.clone(),
-                        events: bookmarks::saved(&events, dialog.index, event),
+                        events: bookmarks::saved(
+                            &events,
+                            dialog.editing.as_ref().map(|(index, _event)| *index),
+                            event,
+                        ),
                     })]
                 }
                 _ => Vec::new(),

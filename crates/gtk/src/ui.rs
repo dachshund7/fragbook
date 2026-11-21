@@ -48,6 +48,15 @@ impl PageView {
             Self::RconConsole(console) => console.page(),
         }
     }
+
+    fn header_end(&self) -> crate::header::HeaderEnd {
+        match self {
+            Self::Library(library) => library.header_end(),
+            Self::Details(details) => details.header_end(),
+            Self::RconSetup(setup) => setup.header_end(),
+            Self::RconConsole(console) => console.header_end(),
+        }
+    }
 }
 
 pub struct Ui {
@@ -157,25 +166,22 @@ impl Ui {
 
         self.render_stack(app);
         for (id, view) in &mut self.pages {
-            match (view, app.page(*id)) {
+            match (&mut *view, app.page(*id)) {
                 (PageView::Library(view), Some(Page::Library(library))) => {
                     view.render(library, context);
-                    view.header_end().render(&context.rcon);
                 }
                 (PageView::Details(view), Some(Page::Details(details))) => {
                     view.render(details, context);
-                    view.header_end().render(&context.rcon);
                 }
                 (PageView::RconSetup(view), Some(Page::RconSetup(setup))) => {
                     view.render(setup, context);
-                    view.header_end().render(&context.rcon);
                 }
                 (PageView::RconConsole(view), Some(Page::RconConsole(console))) => {
                     view.render(console);
-                    view.header_end().render(&context.rcon);
                 }
-                _ => {}
+                _ => continue,
             }
+            view.header_end().render(&context.rcon);
         }
 
         match (&self.add_folder, app.add_folder()) {
@@ -336,13 +342,6 @@ impl Ui {
                 gio::Cancellable::NONE,
                 log_error("open a link"),
             ),
-            UiEffect::OpenFolder(path) => {
-                gtk::FileLauncher::new(Some(&gio::File::for_path(path))).launch(
-                    Some(window),
-                    gio::Cancellable::NONE,
-                    log_error("open the folder"),
-                );
-            }
             UiEffect::ShowInFolder(path) => {
                 gtk::FileLauncher::new(Some(&gio::File::for_path(path))).open_containing_folder(
                     Some(window),
@@ -431,15 +430,6 @@ type MakeMsg = fn() -> Msg;
 
 /// The `win.*` actions of the main menu, the library page and the settings
 fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
-    let add_folder = gio::SimpleAction::new("add-folder", None);
-    add_folder.connect_activate({
-        let sender = sender.clone();
-        move |_action, _parameter| {
-            let _closed = sender.try_send(Msg::AddFolder(add_folder::Msg::Open));
-        }
-    });
-    window.add_action(&add_folder);
-
     let about = gio::SimpleAction::new("about", None);
     about.connect_activate({
         let window = window.downgrade();
@@ -451,12 +441,17 @@ fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
     });
     window.add_action(&about);
 
-    let messages: [(&str, MakeMsg); 4] = [
+    let mut messages: Vec<(&str, MakeMsg)> = vec![
+        ("add-folder", || Msg::AddFolder(add_folder::Msg::Open)),
         ("settings", || Msg::ShowSettings(true)),
         ("rcon-setup", || Msg::Open(Route::RconSetup)),
         ("search-syntax", || Msg::ShowSearchSyntax(true)),
         ("refresh", || Msg::Refresh),
     ];
+    // A tool for development: the menu hides its item when the action is missing
+    if cfg!(debug_assertions) {
+        messages.push(("rcon-console", || Msg::Open(Route::RconConsole)));
+    }
     for (name, msg) in messages {
         let action = gio::SimpleAction::new(name, None);
         let sender = sender.clone();
@@ -464,15 +459,5 @@ fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
             let _closed = sender.try_send(msg());
         });
         window.add_action(&action);
-    }
-
-    // A tool for development: the menu hides its item when the action is missing
-    if cfg!(debug_assertions) {
-        let console = gio::SimpleAction::new("rcon-console", None);
-        let sender = sender.clone();
-        console.connect_activate(move |_action, _parameter| {
-            let _closed = sender.try_send(Msg::Open(Route::RconConsole));
-        });
-        window.add_action(&console);
     }
 }

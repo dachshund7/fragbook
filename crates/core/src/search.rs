@@ -31,6 +31,7 @@ use std::ops::Range;
 pub use eval::{Candidate, Player};
 pub use fold::fold;
 pub use parser::names;
+pub use steam_id::steam3_text;
 use values::{DateRange, NumberRange};
 
 /// How deep parentheses can go
@@ -157,6 +158,24 @@ impl Truth {
     #[must_use]
     pub fn is_true(self) -> bool {
         self == Self::True
+    }
+
+    /// Kleene's OR of `truths`: True if one is, else Unknown if one is. Stops at the first True.
+    pub(crate) fn any(truths: impl IntoIterator<Item = Self>) -> Self {
+        let mut any = Self::False;
+        for truth in truths {
+            match truth {
+                Self::True => return Self::True,
+                Self::Unknown => any = Self::Unknown,
+                Self::False => (),
+            }
+        }
+        any
+    }
+
+    /// Kleene's AND of `truths`, which is NOT (ANY (NOT …)). Stops at the first False.
+    pub(crate) fn all(truths: impl IntoIterator<Item = Self>) -> Self {
+        !Self::any(truths.into_iter().map(|truth| !truth))
     }
 }
 
@@ -495,7 +514,8 @@ pub enum Class {
 }
 
 impl Class {
-    /// In the order of `PlayerSummary::time_on_class`
+    /// In the order completions and the syntax help list them, which isn't the order of
+    /// `PlayerSummary::time_on_class` (see [`Self::index`])
     pub const ALL: [Self; 9] = [
         Self::Scout,
         Self::Soldier,

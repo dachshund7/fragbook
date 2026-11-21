@@ -1,7 +1,7 @@
 //! The details page's players: the teams' tables, the spectators, and the chosen player's
 //! classes and scoreboard
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
 use adw::subclass::prelude::*;
 use fragbook_app::{
@@ -11,7 +11,7 @@ use fragbook_app::{
 use fragbook_core::demo::analyser::{GameSummary, PlayerSummary, UserId};
 use gtk::{glib, prelude::*};
 
-use crate::{class_bar::ClassBar, images::Images, segments::team_class};
+use crate::{class_bar::ClassBar, images::Images, rendering::Rendering, segments::team_class};
 
 mod imp {
     use adw::subclass::prelude::*;
@@ -84,7 +84,7 @@ pub struct Players {
     /// The teams' rows, by player
     rows: Vec<(UserId, gtk::ListBoxRow)>,
     /// Set while rendering, so that the toggle buttons' own signals don't come back as clicks
-    rendering: Rc<Cell<bool>>,
+    rendering: Rendering,
 }
 
 impl Players {
@@ -115,7 +115,7 @@ impl Players {
             stack,
             shown: None,
             rows: Vec::new(),
-            rendering: Rc::new(Cell::new(false)),
+            rendering: Rendering::default(),
         }
     }
 
@@ -243,42 +243,42 @@ impl Players {
         );
 
         let (scoreboard, shown_tab) = players::scoreboard(player, tab);
-        self.rendering.set(true);
-        while let Some(child) = imp.scoreboard_tabs.first_child() {
-            imp.scoreboard_tabs.remove(&child);
-        }
-        let tabs = std::iter::once((ScoreboardTab::Match, "Match".to_owned(), true)).chain(
-            players::round_tabs(summary, player)
-                .into_iter()
-                .map(|round| {
-                    (
-                        ScoreboardTab::Round(round.round),
-                        round.label,
-                        round.enabled,
-                    )
-                }),
-        );
-        let mut group: Option<gtk::ToggleButton> = None;
-        for (scoreboard_tab, label, enabled) in tabs {
-            let button = gtk::ToggleButton::builder()
-                .label(label.as_str())
-                .sensitive(enabled)
-                .active(scoreboard_tab == shown_tab)
-                .build();
-            button.set_group(group.as_ref());
-            group.get_or_insert_with(|| button.clone());
-            button.connect_toggled({
-                let send = Rc::clone(send);
-                let rendering = Rc::clone(&self.rendering);
-                move |button| {
-                    if button.is_active() && !rendering.get() {
-                        send(Msg::Scoreboard(scoreboard_tab));
+        self.rendering.during(|| {
+            while let Some(child) = imp.scoreboard_tabs.first_child() {
+                imp.scoreboard_tabs.remove(&child);
+            }
+            let tabs = std::iter::once((ScoreboardTab::Match, "Match".to_owned(), true)).chain(
+                players::round_tabs(summary, player)
+                    .into_iter()
+                    .map(|round| {
+                        (
+                            ScoreboardTab::Round(round.round),
+                            round.label,
+                            round.enabled,
+                        )
+                    }),
+            );
+            let mut group: Option<gtk::ToggleButton> = None;
+            for (scoreboard_tab, label, enabled) in tabs {
+                let button = gtk::ToggleButton::builder()
+                    .label(label.as_str())
+                    .sensitive(enabled)
+                    .active(scoreboard_tab == shown_tab)
+                    .build();
+                button.set_group(group.as_ref());
+                group.get_or_insert_with(|| button.clone());
+                button.connect_toggled({
+                    let send = Rc::clone(send);
+                    let rendering = self.rendering.clone();
+                    move |button| {
+                        if button.is_active() && !rendering.is_on() {
+                            send(Msg::Scoreboard(scoreboard_tab));
+                        }
                     }
-                }
-            });
-            imp.scoreboard_tabs.append(&button);
-        }
-        self.rendering.set(false);
+                });
+                imp.scoreboard_tabs.append(&button);
+            }
+        });
 
         while let Some(child) = imp.scoreboard.first_child() {
             imp.scoreboard.remove(&child);

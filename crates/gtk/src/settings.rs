@@ -3,8 +3,6 @@
 //! The password applies with the row's apply button or Return, so that the RCON monitor isn't
 //! given each keystroke.
 
-use std::{cell::Cell, rc::Rc};
-
 use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
@@ -12,6 +10,8 @@ use fragbook_app::{
     settings::{self, ColorScheme, DemoDir, Settings, SettingsChange},
 };
 use gtk::glib;
+
+use crate::rendering::Rendering;
 
 mod imp {
     use adw::subclass::prelude::*;
@@ -68,7 +68,7 @@ pub struct SettingsView {
     folder_rows: Vec<adw::ActionRow>,
     shown: Option<Settings>,
     /// Set while rendering, so that the switches' own signals don't come back as changes
-    rendering: Rc<Cell<bool>>,
+    rendering: Rendering,
 }
 
 impl SettingsView {
@@ -76,7 +76,7 @@ impl SettingsView {
     pub fn open(parent: &gtk::Widget, sender: &Sender<Msg>) -> Self {
         let dialog: SettingsDialog = glib::Object::new();
         let imp = dialog.imp();
-        let rendering = Rc::new(Cell::new(false));
+        let rendering = Rendering::default();
         let change = {
             let sender = sender.clone();
             move |change: SettingsChange| {
@@ -90,13 +90,13 @@ impl SettingsView {
         )));
         imp.color_scheme.connect_selected_notify({
             let change = change.clone();
-            let rendering = Rc::clone(&rendering);
+            let rendering = rendering.clone();
             move |row| {
                 let scheme = usize::try_from(row.selected())
                     .ok()
                     .and_then(|index| ColorScheme::ALL.get(index));
                 if let Some(scheme) = scheme
-                    && !rendering.get()
+                    && !rendering.is_on()
                 {
                     change(SettingsChange::ColorScheme(*scheme));
                 }
@@ -112,17 +112,17 @@ impl SettingsView {
         });
         imp.skip_trash.connect_active_notify({
             let change = change.clone();
-            let rendering = Rc::clone(&rendering);
+            let rendering = rendering.clone();
             move |row| {
-                if !rendering.get() {
+                if !rendering.is_on() {
                     change(SettingsChange::SkipTrash(row.is_active()));
                 }
             }
         });
         imp.background_analysis.connect_active_notify({
-            let rendering = Rc::clone(&rendering);
+            let rendering = rendering.clone();
             move |row| {
-                if !rendering.get() {
+                if !rendering.is_on() {
                     change(SettingsChange::BackgroundAnalysis(row.is_active()));
                 }
             }
@@ -154,26 +154,26 @@ impl SettingsView {
         }
         let imp = self.dialog.imp();
 
-        self.rendering.set(true);
-        // The row keeps what's being typed until it's applied
-        if self
-            .shown
-            .as_ref()
-            .is_none_or(|shown| shown.rcon_password != settings.rcon_password)
-        {
-            imp.password.set_text(&settings.rcon_password);
-        }
-        if let Some(index) = ColorScheme::ALL
-            .iter()
-            .position(|scheme| *scheme == settings.color_scheme)
-            .and_then(|index| u32::try_from(index).ok())
-        {
-            imp.color_scheme.set_selected(index);
-        }
-        imp.skip_trash.set_active(settings.skip_trash);
-        imp.background_analysis
-            .set_active(settings.background_analysis);
-        self.rendering.set(false);
+        self.rendering.during(|| {
+            // The row keeps what's being typed until it's applied
+            if self
+                .shown
+                .as_ref()
+                .is_none_or(|shown| shown.rcon_password != settings.rcon_password)
+            {
+                imp.password.set_text(&settings.rcon_password);
+            }
+            if let Some(index) = ColorScheme::ALL
+                .iter()
+                .position(|scheme| *scheme == settings.color_scheme)
+                .and_then(|index| u32::try_from(index).ok())
+            {
+                imp.color_scheme.set_selected(index);
+            }
+            imp.skip_trash.set_active(settings.skip_trash);
+            imp.background_analysis
+                .set_active(settings.background_analysis);
+        });
 
         if self
             .shown

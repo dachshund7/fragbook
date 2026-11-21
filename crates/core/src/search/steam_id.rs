@@ -36,6 +36,12 @@ pub(crate) fn parse(text: &str) -> Shape {
     profile_url(text)
 }
 
+/// A 64-bit ID as its SteamID3, `[U:1:n]`, which profiles and the scoreboard show
+#[must_use]
+pub fn steam3_text(id: u64) -> String {
+    format!("[U:1:{}]", id.saturating_sub(INDIVIDUAL_BASE))
+}
+
 /// A 64-bit ID: 17 digits, within the individual accounts
 fn steam64(text: &str) -> Option<u64> {
     if text.len() != 17 || !text.bytes().all(|b| b.is_ascii_digit()) {

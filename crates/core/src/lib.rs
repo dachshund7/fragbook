@@ -25,4 +25,4 @@ mod tests;
 
 pub use backend::Backend;
 pub use background_analysis::Progress;
-pub use disk_cache::write_atomically;
+pub use disk_cache::{is_temporary_of, write_atomically};

@@ -215,16 +215,8 @@ fn forward<T: Clone + Send + Sync + 'static>(
 
 /// Updates the app with `msg`, logging it at trace level
 fn update(app: &mut screens::App, msg: Msg) -> Vec<screens::Effect> {
-    if log::log_enabled!(target: "msg", log::Level::Trace) {
-        match &msg {
-            // They hold the RCON password
-            Msg::Settings(_) => log::trace!(target: "msg", "Settings(…)"),
-            Msg::ChangeSettings(settings::SettingsChange::RconPassword(_)) => {
-                log::trace!(target: "msg", "ChangeSettings(RconPassword(…))");
-            }
-            msg => log::trace!(target: "msg", "{msg:?}"),
-        }
-    }
+    // The RCON password's `Debug` hides it
+    log::trace!(target: "msg", "{msg:?}");
 
     app.update(msg, Instant::now())
 }

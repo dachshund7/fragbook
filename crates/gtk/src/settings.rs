@@ -104,7 +104,7 @@ impl SettingsView {
         });
         imp.password.connect_apply({
             let change = change.clone();
-            move |row| change(SettingsChange::RconPassword(row.text().into()))
+            move |row| change(SettingsChange::RconPassword(row.text().as_str().into()))
         });
         imp.generate.connect_clicked({
             let change = change.clone();
@@ -161,7 +161,7 @@ impl SettingsView {
                 .as_ref()
                 .is_none_or(|shown| shown.rcon_password != settings.rcon_password)
             {
-                imp.password.set_text(&settings.rcon_password);
+                imp.password.set_text(settings.rcon_password.as_str());
             }
             if let Some(index) = ColorScheme::ALL
                 .iter()

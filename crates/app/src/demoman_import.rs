@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::{
     play::PlayOption,
-    settings::{Imported, demo_dirs_from_json},
+    settings::{Imported, Password, demo_dirs_from_json},
 };
 
 /// The localStorage of an installed DemoMan release, if there is one
@@ -93,7 +93,7 @@ pub fn read(path: &Path) -> Result<Imported, ImportError> {
                 imported.demo_dirs.is_some()
             }
             "rconPassword" => {
-                imported.rcon_password = json.as_str().map(str::to_owned);
+                imported.rcon_password = json.as_str().map(Password::from);
                 imported.rcon_password.is_some()
             }
             "skipTrash" => {
@@ -219,7 +219,7 @@ mod tests {
                 ..Imported::default()
             }
         );
-        assert_eq!(settings.rcon_password, "secret");
+        assert_eq!(settings.rcon_password.as_str(), "secret");
         assert_eq!(settings.preferred_play_option, PlayOption::Rcon);
     }
 
@@ -244,6 +244,7 @@ mod wal_tests {
     use rusqlite::Connection;
 
     use super::read;
+    use crate::settings::Password;
 
     #[test]
     fn test_reads_a_wal_database_without_touching_it() {
@@ -269,7 +270,10 @@ mod wal_tests {
         // The row is only in the WAL while the writer is open
         let imported = read(&path).unwrap();
 
-        assert_eq!(imported.rcon_password.as_deref(), Some("in the wal"));
+        assert_eq!(
+            imported.rcon_password.as_ref().map(Password::as_str),
+            Some("in the wal")
+        );
         assert_eq!(files(dir.path()), files_before);
         drop(writer);
 

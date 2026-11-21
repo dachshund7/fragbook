@@ -38,7 +38,7 @@ impl RconSetup {
     /// The launch options, with the current password
     #[must_use]
     pub fn launch_options(context: &Context) -> String {
-        rcon_setup::launch_options(&context.settings.rcon_password)
+        rcon_setup::launch_options(context.settings.rcon_password.as_str())
     }
 
     /// How the last test went, if one ran

@@ -19,7 +19,10 @@ use tokio::{
     time::{Duration, Instant},
 };
 
-use crate::{progress::AnalysisPause, settings::Settings};
+use crate::{
+    progress::AnalysisPause,
+    settings::{Password, Settings},
+};
 
 /// How often TF2 is pinged
 pub const PING_INTERVAL: Duration = Duration::from_secs(5);
@@ -131,7 +134,7 @@ pub(crate) fn start(
 /// [`PASSWORD_DELAY`]. Changes to other settings don't count.
 async fn debounce_password(
     mut settings: watch::Receiver<Settings>,
-    password: watch::Sender<String>,
+    password: watch::Sender<Password>,
 ) {
     loop {
         let current = password.borrow().clone();
@@ -171,7 +174,7 @@ struct Monitor<T> {
     tf2: T,
     set_paused: Box<dyn Fn(bool) + Send + Sync>,
     /// The password to ping with, once debounced
-    password: watch::Receiver<String>,
+    password: watch::Receiver<Password>,
     status: watch::Sender<RconStatus>,
     pause: watch::Sender<Option<AnalysisPause>>,
     /// The pause last applied
@@ -206,7 +209,7 @@ impl<T: Tf2> Monitor<T> {
     async fn ping(&mut self) {
         loop {
             let password = self.password.borrow_and_update().clone();
-            let answer = self.tf2.send(PING_COMMAND, &password).await;
+            let answer = self.tf2.send(PING_COMMAND, password.as_str()).await;
 
             if *self.password.borrow() == password {
                 self.handle_answer(answer);

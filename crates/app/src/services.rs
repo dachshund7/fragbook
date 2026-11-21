@@ -246,7 +246,7 @@ impl Services {
     pub fn send_rcon_command(&self, command: String) -> JoinHandle<Result<String, rcon::Error>> {
         let password = self.settings.borrow().rcon_password.clone();
 
-        self.spawn(async move { rcon::send_command(&command, &password).await })
+        self.spawn(async move { rcon::send_command(&command, password.as_str()).await })
     }
 
     /// Runs `request` on the runtime. Requests run concurrently, in no particular order, except
@@ -536,7 +536,7 @@ mod tests {
     use crate::{
         progress::AnalysisPause,
         rcon_monitor::{RconStatus, Tf2},
-        settings::SettingsFile,
+        settings::{Password, SettingsFile},
     };
 
     /// TF2 isn't running
@@ -606,7 +606,7 @@ mod tests {
         let changes: Vec<_> = (0..200)
             .map(|change| {
                 services.update_settings(move |settings| {
-                    settings.rcon_password = format!("password {change}");
+                    settings.rcon_password = format!("password {change}").into();
                 })
             })
             .collect();
@@ -618,10 +618,13 @@ mod tests {
             results
         });
 
-        assert_eq!(results.last().map(String::as_str), Some("password 199"));
-        assert_eq!(services.settings().borrow().rcon_password, "password 199");
+        assert_eq!(results.last().map(Password::as_str), Some("password 199"));
+        assert_eq!(
+            services.settings().borrow().rcon_password.as_str(),
+            "password 199"
+        );
         let on_disk = SettingsFile::load(dir.path().join("settings.json")).unwrap();
-        assert_eq!(on_disk.settings().rcon_password, "password 199");
+        assert_eq!(on_disk.settings().rcon_password.as_str(), "password 199");
     }
 
     #[test]

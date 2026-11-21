@@ -108,11 +108,41 @@ impl ColorScheme {
     }
 }
 
+/// The RCON password, which `Debug` doesn't show, so that the settings and the messages that hold
+/// it can be logged. Text made from it, as TF2's launch options, holds it as it is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password(String);
+
+impl Password {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Password {
+    fn from(password: String) -> Self {
+        Self(password)
+    }
+}
+
+impl From<&str> for Password {
+    fn from(password: &str) -> Self {
+        Self(password.to_owned())
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(…)")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// In the order they were added
     pub demo_dirs: Vec<DemoDir>,
-    pub rcon_password: String,
+    pub rcon_password: Password,
     /// Delete demos for good rather than moving them to the trash
     pub skip_trash: bool,
     pub preferred_play_option: PlayOption,
@@ -152,7 +182,7 @@ impl Default for Settings {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Imported {
     pub demo_dirs: Option<Vec<DemoDir>>,
-    pub rcon_password: Option<String>,
+    pub rcon_password: Option<Password>,
     pub skip_trash: Option<bool>,
     pub preferred_play_option: Option<PlayOption>,
     pub background_analysis: Option<bool>,
@@ -204,7 +234,7 @@ pub enum SettingsChange {
     RemoveDemoDir {
         path: String,
     },
-    RconPassword(String),
+    RconPassword(Password),
     SkipTrash(bool),
     PreferredPlayOption(PlayOption),
     BackgroundAnalysis(bool),
@@ -266,7 +296,7 @@ pub fn has_folder(demo_dirs: &[DemoDir], path: &str) -> bool {
 
 /// A new RCON password: 10 random letters and digits
 #[must_use]
-pub fn random_password() -> String {
+pub fn random_password() -> Password {
     const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     const LEN: usize = 10;
 
@@ -289,7 +319,7 @@ pub fn random_password() -> String {
         );
     }
 
-    password
+    password.into()
 }
 
 /// TF2's own demo folder, `<TF2>/tf/demos`, if Steam has TF2 and the folder exists
@@ -635,7 +665,7 @@ fn parse(object: &Map<String, Value>, bytes: &[u8], fallback: &Settings) -> (Set
 
     let settings = Settings {
         demo_dirs: demo_dirs.unwrap_or_else(|| fallback.demo_dirs.clone()),
-        rcon_password: rcon_password.map_or_else(|| fallback.rcon_password.clone(), str::to_owned),
+        rcon_password: rcon_password.map_or_else(|| fallback.rcon_password.clone(), Password::from),
         skip_trash: skip_trash.unwrap_or(fallback.skip_trash),
         preferred_play_option: preferred_play_option.unwrap_or(fallback.preferred_play_option),
         background_analysis: background_analysis.unwrap_or(fallback.background_analysis),
@@ -843,7 +873,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ColorScheme, DemoDir, Imported, Settings, SettingsChange, SettingsFile, random_password,
+        ColorScheme, DemoDir, Imported, Password, Settings, SettingsChange, SettingsFile,
+        random_password,
     };
     use crate::play::PlayOption;
 
@@ -875,7 +906,7 @@ mod tests {
         SettingsChange::PreferredPlayOption(PlayOption::CopyCommand).apply(&mut settings);
         SettingsChange::BackgroundAnalysis(false).apply(&mut settings);
         SettingsChange::ColorScheme(ColorScheme::Dark).apply(&mut settings);
-        assert_eq!(settings.rcon_password, "secret");
+        assert_eq!(settings.rcon_password.as_str(), "secret");
         assert!(settings.skip_trash);
         assert_eq!(settings.preferred_play_option, PlayOption::CopyCommand);
         assert!(!settings.background_analysis);
@@ -917,7 +948,7 @@ mod tests {
         .apply(&mut settings);
         assert!(!settings.first_launch);
         assert_eq!(settings.demo_dirs, [demo_dir("/old", "Old")]);
-        assert_eq!(settings.rcon_password, "demoman");
+        assert_eq!(settings.rcon_password.as_str(), "demoman");
     }
 
     fn write_json(path: &Path, value: &Value) {
@@ -940,11 +971,30 @@ mod tests {
     }
 
     #[test]
+    fn test_debug_hides_the_password() {
+        let settings = Settings {
+            rcon_password: "hunter2".into(),
+            ..Settings::new()
+        };
+        let change = SettingsChange::RconPassword("hunter2".into());
+
+        for debug in [format!("{settings:?}"), format!("{change:?}")] {
+            assert!(!debug.contains("hunter2"), "{debug}");
+            assert!(debug.contains("Password(…)"), "{debug}");
+        }
+    }
+
+    #[test]
     fn test_random_password() {
         let password = random_password();
 
-        assert_eq!(password.len(), 10);
-        assert!(password.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        assert_eq!(password.as_str().len(), 10);
+        assert!(
+            password
+                .as_str()
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric())
+        );
         assert_ne!(password, random_password());
     }
 
@@ -1064,7 +1114,7 @@ mod tests {
         let file = SettingsFile::load(path.clone()).unwrap();
 
         let settings = file.settings();
-        assert_ne!(settings.rcon_password, "12345");
+        assert_ne!(settings.rcon_password.as_str(), "12345");
         assert!(settings.skip_trash);
         assert_eq!(settings.preferred_play_option, PlayOption::Rcon);
         assert_eq!(settings.color_scheme, ColorScheme::System);
@@ -1090,7 +1140,7 @@ mod tests {
 
         let file = SettingsFile::load(path.clone()).unwrap();
 
-        assert_ne!(file.settings().rcon_password, "secret");
+        assert_ne!(file.settings().rcon_password.as_str(), "secret");
         assert!(!file.settings().first_launch);
         let aside = files_starting_with(dir.path(), "settings.json.corrupt-");
         let [aside] = aside.as_slice() else {
@@ -1122,7 +1172,7 @@ mod tests {
 
         // Not written at load
         assert_eq!(read_json(&path), newer);
-        assert_eq!(file.settings().rcon_password, "secret");
+        assert_eq!(file.settings().rcon_password.as_str(), "secret");
 
         // Copied aside before it's written in this version's layout
         file.update(|settings| settings.skip_trash = true).unwrap();
@@ -1176,7 +1226,7 @@ mod tests {
         let path = dir.path().join("settings.json");
         let barrier = Barrier::new(INSTANCES);
 
-        let passwords: Vec<String> = thread::scope(|scope| {
+        let passwords: Vec<Password> = thread::scope(|scope| {
             let threads: Vec<_> = (0..INSTANCES)
                 .map(|instance| {
                     let (path, barrier) = (path.clone(), &barrier);

@@ -218,6 +218,8 @@ pub struct DetailsView {
     /// The preferred option the play menu was built for
     menu_for: Cell<Option<PlayOption>>,
     dialog: Option<DialogView>,
+    /// The page's `details.*` actions
+    actions: gio::SimpleActionGroup,
     /// Set while rendering, so that the view stack's own signal doesn't come back as a click
     rendering: Rendering,
 }
@@ -271,7 +273,7 @@ impl DetailsView {
             let preferred = Rc::clone(&preferred);
             move |_button| send(Msg::Play(preferred.get()))
         });
-        add_actions(&page, &send);
+        let actions = add_actions(&page, &send);
 
         Self {
             page,
@@ -287,6 +289,7 @@ impl DetailsView {
             preferred,
             menu_for: Cell::new(None),
             dialog: None,
+            actions,
             rendering,
         }
     }
@@ -332,8 +335,17 @@ impl DetailsView {
             }
         }
         let loaded = matches!(details.demo(), Some(Ok(_)));
-        imp.rename.set_sensitive(loaded);
         imp.tags_button.set_sensitive(loaded);
+        // The Rename button and the Delete menu item follow their actions
+        for name in ["rename", "delete"] {
+            if let Some(action) = self
+                .actions
+                .lookup_action(name)
+                .and_downcast::<gio::SimpleAction>()
+            {
+                action.set_enabled(details.can_rename_or_delete());
+            }
+        }
 
         self.rendering.during(|| {
             if imp.tabs.visible_child_name().as_deref() != Some(tab_name(details.tab())) {
@@ -720,8 +732,8 @@ fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32,
         .set_confirm_enabled(dialog.can_save(num_ticks) && !writing);
 }
 
-/// Installs the page's `details.*` actions
-fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) {
+/// Installs the page's `details.*` actions, and returns them
+fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) -> gio::SimpleActionGroup {
     let actions = gio::SimpleActionGroup::new();
 
     for (name, msg) in [
@@ -788,4 +800,5 @@ fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) {
     actions.add_action(&play);
 
     page.insert_action_group("details", Some(&actions));
+    actions
 }

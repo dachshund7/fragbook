@@ -324,6 +324,13 @@ impl Details {
         !matches!(self.write, Write::Idle)
     }
 
+    /// Whether Rename and Delete are offered: once the demo is read, but not while a change is
+    /// saved, whose reply goes by the demo's path, which a rename changes
+    #[must_use]
+    pub fn can_rename_or_delete(&self) -> bool {
+        self.loaded_demo().is_some() && !self.is_writing()
+    }
+
     #[must_use]
     pub const fn dialog(&self) -> Option<&DetailsDialog> {
         self.dialog.as_ref()
@@ -652,6 +659,7 @@ impl Details {
 
     fn open_demo_dialog(&mut self, dialog: impl FnOnce(&Demo) -> Dialog) {
         if self.dialog.is_none()
+            && self.can_rename_or_delete()
             && let Some(demo) = self.loaded_demo()
         {
             self.dialog = Some(DetailsDialog::Demo(dialog(demo)));
@@ -879,6 +887,41 @@ mod tests {
             &commands[..],
             [Command::Request(Request::Demo { .. })]
         ));
+    }
+
+    #[test]
+    fn test_no_rename_or_delete_while_a_change_saves() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+        details.update(Msg::ToggleTag("scrim".into()), &context(), now);
+
+        assert!(!details.can_rename_or_delete());
+        for msg in [Msg::Rename, Msg::Delete] {
+            details.update(msg, &context(), now);
+            assert!(details.dialog().is_none());
+        }
+
+        // Once it's saved and read again
+        let commands = details.reply(
+            Reply::TagsSet {
+                path: PATH.into(),
+                result: Ok(()),
+            },
+            now,
+        );
+        let [Command::Request(Request::Demo { generation, .. })] = commands[..] else {
+            panic!("no reload: {commands:?}")
+        };
+        details.reply(
+            Reply::Demo {
+                generation,
+                result: Ok(match_demo(Vec::new())),
+            },
+            now,
+        );
+        assert!(details.can_rename_or_delete());
+        details.update(Msg::Rename, &context(), now);
+        assert!(details.dialog().is_some());
     }
 
     #[test]

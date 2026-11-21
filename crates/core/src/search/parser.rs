@@ -90,6 +90,40 @@ pub struct TypedTerm<'a> {
     pub value: String,
 }
 
+/// The field of the parentheses that the byte offset `at` of `text` is in, whose bare values take
+/// it, as `class:` is for the end of `class:(scout OR `. A field's name before parentheses inside
+/// another field's is an error to the parser, which keeps the outer field, and so does this.
+#[must_use]
+pub fn group_at(text: &str, at: usize) -> Option<Field> {
+    // Each pair of parentheses open before `at`, innermost last, with its field
+    let mut groups: Vec<Option<Field>> = Vec::new();
+    // The field of a word that's a field's name and its colon alone, just before
+    let mut named = None;
+    for Spanned { token, span } in tokens(text) {
+        if span.end > at {
+            break;
+        }
+        match &token {
+            Token::Open => {
+                let outer = groups.last().copied().flatten();
+                groups.push(outer.or(named));
+            }
+            Token::Close => {
+                groups.pop();
+            }
+            _ => {}
+        }
+        named = match &token {
+            Token::Word(word) if word.pieces.len() == 1 => word
+                .unquoted_start()
+                .strip_suffix(':')
+                .and_then(Field::from_name),
+            _ => None,
+        };
+    }
+    groups.last().copied().flatten()
+}
+
 /// The first word of `text` as a term of a field, `name:` with an operator and a value: `None` if
 /// it doesn't start with a name of letters and a colon
 #[must_use]
@@ -616,7 +650,28 @@ fn distance(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{TypedTerm, distance, near_name, typed_term};
+    use super::{TypedTerm, distance, group_at, near_name, typed_term};
+    use crate::search::Field;
+
+    #[test]
+    fn test_group_at() {
+        let at_end = |text: &str| group_at(text, text.len());
+        assert_eq!(at_end("class:(s"), Some(Field::Class));
+        assert_eq!(at_end("class:("), Some(Field::Class));
+        assert_eq!(at_end("-map: (a OR b"), Some(Field::Map));
+        // Nested, and a field inside, which keeps the outer one
+        assert_eq!(at_end("map:((a"), Some(Field::Map));
+        assert_eq!(at_end("map:(tag:(a"), Some(Field::Map));
+        // Closed, plain, or not open yet
+        assert_eq!(at_end("map:(a) b"), None);
+        assert_eq!(at_end("(a"), None);
+        assert_eq!(at_end("x:(a"), None);
+        assert_eq!(at_end(r#"map:"x"(a"#), None);
+        assert_eq!(group_at("map:(a)", 6), Some(Field::Map));
+        assert_eq!(group_at("map:(a)", 4), None);
+        // A stray ")" closes nothing
+        assert_eq!(at_end(") map:(a"), Some(Field::Map));
+    }
 
     #[test]
     fn test_typed_term() {

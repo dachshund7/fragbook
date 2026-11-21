@@ -395,8 +395,13 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
             )
             .await,
         ),
-        // `Services::run` runs the others itself, since they need more than the backend
-        request => request.failed("not a backend request"),
+        // `Services::run` runs these itself, since they need more than the backend
+        request @ (Request::Search { .. }
+        | Request::Scan
+        | Request::KnownValues { .. }
+        | Request::KnownTags
+        | Request::Rcon { .. }
+        | Request::Settings(_)) => request.failed("not a backend request"),
     }
 }
 

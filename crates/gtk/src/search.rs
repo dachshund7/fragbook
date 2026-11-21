@@ -197,7 +197,8 @@ impl Search {
 }
 
 /// The entry's keys: Down opens the popover, and while it's open the arrows move through the
-/// suggestions, Return and Tab apply the one they chose, and Escape closes it
+/// suggestions, Return and Tab apply the one they chose, and Escape closes it. Arrows with Shift,
+/// Control, Alt or Super are the entry's own.
 fn keys(
     popover: &gtk::Popover,
     suggestion_list: &gtk::ListBox,
@@ -212,9 +213,16 @@ fn keys(
         let list = suggestion_list.clone();
         let wanted = Rc::clone(wanted);
         let revision = Rc::clone(revision);
-        move |_controller, key, _code, _modifiers| {
+        move |_controller, key, _code, modifiers| {
+            let bare = !modifiers.intersects(
+                gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::META_MASK,
+            );
             if !popover.is_visible() {
-                if key != gdk::Key::Down {
+                if key != gdk::Key::Down || !bare {
                     return glib::Propagation::Proceed;
                 }
                 wanted.set(true);
@@ -223,7 +231,7 @@ fn keys(
             }
             let selected = list.selected_row().map(|row| row.index());
             match key {
-                gdk::Key::Down | gdk::Key::Up => {
+                gdk::Key::Down | gdk::Key::Up if bare => {
                     let step = if key == gdk::Key::Down { 1 } else { -1 };
                     let next = selected.map_or(0, |index| index + step);
                     if let Some(row) = list.row_at_index(next) {

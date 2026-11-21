@@ -287,7 +287,7 @@ fn add_demo_dir(settings: &mut Settings, mut dir: DemoDir) {
 /// Whether one of `demo_dirs` is the folder `path`, once both are normalised
 /// (`normalize_folder`), as `/tf/demos/` is `/tf/demos`
 #[must_use]
-pub fn has_folder(demo_dirs: &[DemoDir], path: &str) -> bool {
+pub(crate) fn has_folder(demo_dirs: &[DemoDir], path: &str) -> bool {
     let path = fragbook_core::library::normalize_folder(path);
     demo_dirs
         .iter()

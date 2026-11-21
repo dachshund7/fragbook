@@ -76,22 +76,30 @@ pub struct Services {
 
 impl Services {
     /// Reads the settings from `settings_path`, and starts the backend, with its caches in
-    /// `cache_dir` and its library at `library_path`, and the RCON monitor, which pauses
-    /// background analysis until TF2 answers or doesn't
+    /// `cache_dir`, its library at `library_path` and its play history at `plays_path`, and the
+    /// RCON monitor, which pauses background analysis until TF2 answers or doesn't
     ///
     /// # Errors
     /// If a thread can't be started, the settings can't be read, or the library can't be opened
     pub fn start(
         cache_dir: &Path,
         library_path: &Path,
+        plays_path: &Path,
         settings_path: PathBuf,
     ) -> Result<Self, StartError> {
-        Self::start_with(cache_dir, library_path, settings_path, rcon_monitor::Rcon)
+        Self::start_with(
+            cache_dir,
+            library_path,
+            plays_path,
+            settings_path,
+            rcon_monitor::Rcon,
+        )
     }
 
     fn start_with(
         cache_dir: &Path,
         library_path: &Path,
+        plays_path: &Path,
         settings_path: PathBuf,
         tf2: impl rcon_monitor::Tf2,
     ) -> Result<Self, StartError> {
@@ -111,7 +119,7 @@ impl Services {
 
         let (progress_sender, progress) = watch::channel(Progress::default());
         let backend = Arc::new(
-            Backend::start_with_library(cache_dir, library_path, move |new_progress| {
+            Backend::start_with_library(cache_dir, library_path, plays_path, move |new_progress| {
                 progress_sender.send_replace(new_progress);
             })
             .map_err(StartError::Library)?,
@@ -514,9 +522,13 @@ fn write_settings(
 }
 
 impl Drop for Services {
-    /// Writes the settings changes made so far, but doesn't wait for the runtime's tasks: a parse
-    /// for the details view can't be cancelled
+    /// Writes the settings changes and the plays recorded so far, but doesn't wait for the
+    /// runtime's tasks: a parse for the details view can't be cancelled
     fn drop(&mut self) {
+        // A play is reported once it's written, but one whose report the app no longer waits
+        // for may still be on its way
+        self.backend.sync_plays();
+
         // The writer ends once the changes queued before the queue closed are written
         drop(self.settings_changes.take());
         if let Some(writer) = self.settings_writer.take()
@@ -562,6 +574,7 @@ mod tests {
         let services = Services::start_with(
             &dir.path().join("cache"),
             &dir.path().join("library.db"),
+            &dir.path().join("plays.db"),
             dir.path().join("settings.json"),
             Closed,
         )

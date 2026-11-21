@@ -1,6 +1,7 @@
 //! Tests of the library: scans, writes and searches
 
 use std::{
+    collections::HashMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -13,10 +14,12 @@ use tempfile::TempDir;
 use super::{Folder, KnownPlayer, Library, SearchResult};
 use crate::{
     demo::{
-        FileStamp, SortKey,
+        FileStamp, Fingerprint, SortKey,
         analyser::{GameSummary, PlayerSummary, UserId},
+        read_fingerprint,
     },
     parsed_demo_cache::ParsedDemoCache,
+    plays::PlayStats,
     search::Query,
     tests::{TEST_DEMO, make_old, set_modified},
 };
@@ -69,6 +72,14 @@ impl Fixture {
     }
 
     fn search(&self, query: &str) -> SearchResult {
+        self.search_with_plays(query, &HashMap::new())
+    }
+
+    fn search_with_plays(
+        &self,
+        query: &str,
+        plays: &HashMap<Fingerprint, PlayStats>,
+    ) -> SearchResult {
         self.library
             .search(
                 &Query::parse(query),
@@ -76,13 +87,18 @@ impl Fixture {
                 SortKey::Name,
                 false,
                 0,
+                Some(plays),
             )
             .unwrap()
     }
 
     /// The names of the demos `query` finds
     fn find(&self, query: &str) -> Vec<String> {
-        self.search(query)
+        self.find_with_plays(query, &HashMap::new())
+    }
+
+    fn find_with_plays(&self, query: &str, plays: &HashMap<Fingerprint, PlayStats>) -> Vec<String> {
+        self.search_with_plays(query, plays)
             .hits
             .into_iter()
             .map(|hit| hit.demo.name.clone())
@@ -208,9 +224,97 @@ fn test_only_the_folders_searched_show() {
     fixture.scan();
     let result = fixture
         .library
-        .search(&Query::parse(""), &[], SortKey::Name, false, 0)
+        .search(&Query::parse(""), &[], SortKey::Name, false, 0, None)
         .unwrap();
     assert_eq!(result.hits, []);
+}
+
+/// The play history of the demos at `paths`, each played once
+fn played(paths: &[&str]) -> HashMap<Fingerprint, PlayStats> {
+    paths
+        .iter()
+        .map(|path| {
+            let stats = PlayStats {
+                count: 1,
+                last: Some(100),
+                marked: false,
+            };
+            (read_fingerprint(path).unwrap(), stats)
+        })
+        .collect()
+}
+
+/// A demo whose first bytes differ from the fixture demo's, as another recording's would
+fn other_recording(path: &str) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes.extend_from_slice(b"another recording");
+    fs::write(path, bytes).unwrap();
+    make_old(Path::new(path));
+}
+
+#[test]
+fn test_played_demos() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    let b = fixture.demo("b.dem");
+    other_recording(&b);
+    fixture.scan();
+    let plays = played(&[&a]);
+
+    let result = fixture.search_with_plays("has:played", &plays);
+    let names: Vec<_> = result
+        .hits
+        .iter()
+        .map(|hit| hit.demo.name.as_str())
+        .collect();
+    assert_eq!(names, ["a"]);
+    assert_eq!(result.hits[0].plays, plays[&read_fingerprint(&a).unwrap()]);
+    assert_eq!(
+        fixture.search_with_plays("-has:played", &plays).hits.len(),
+        1
+    );
+    // Every hit has its stats, whatever the query
+    let all = fixture.search_with_plays("", &plays);
+    assert!(all.hits[0].plays.is_played());
+    assert!(!all.hits[1].plays.is_played());
+
+    // Without the play history, nothing is played
+    let without = fixture
+        .library
+        .search(
+            &Query::parse("has:played"),
+            &fixture.folders(),
+            SortKey::Name,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
+    assert_eq!(without.hits, []);
+}
+
+/// Plays follow a demo's content, not its path
+#[test]
+fn test_plays_follow_the_demo() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+    let plays = played(&[&a]);
+
+    // Renamed or moved outside the app
+    let moved = Path::new(&fixture.folder).join("moved.dem");
+    fs::rename(&a, &moved).unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find_with_plays("has:played", &plays), ["moved"]);
+
+    // A new recording under the name of a played one
+    fs::rename(&moved, &a).unwrap();
+    other_recording(&a);
+    fixture.scan();
+    assert_eq!(
+        fixture.find_with_plays("has:played", &plays),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -437,6 +541,7 @@ fn test_a_second_instance_sees_the_first_ones_writes() {
             SortKey::Name,
             false,
             0,
+            None,
         )
         .unwrap();
     assert_eq!(result.hits.len(), 1);

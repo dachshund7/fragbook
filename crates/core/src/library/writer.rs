@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use super::db::{self, ANALYSED, FAILED};
 use crate::{
     demo::{
-        DemoEvent, FileStamp,
+        DemoEvent, FileStamp, Fingerprint,
         analyser::{GameSummary, tick_seconds},
         is_stv_header, read_demo_header, read_events_and_tags,
     },
@@ -191,6 +191,7 @@ fn run(connection: &mut Connection, job: Job) -> rusqlite::Result<bool> {
 struct Read {
     stamp: FileStamp,
     sidecar: Option<FileStamp>,
+    fingerprint: Fingerprint,
     name: String,
     server: String,
     client: String,
@@ -231,8 +232,8 @@ fn read(path: &str) -> Found {
         .ok()
         .filter(fs::Metadata::is_file)
         .map(|metadata| FileStamp::of(&metadata));
-    let header = match read_demo_header(path) {
-        Ok(header) => header,
+    let (header, fingerprint) = match read_demo_header(path) {
+        Ok(read) => read,
         Err(error) => {
             log::debug!("Could not read the header of {path}: {error}");
             return Found::Unreadable(stamp);
@@ -255,6 +256,7 @@ fn read(path: &str) -> Found {
     Found::Demo(Box::new(Read {
         stamp,
         sidecar,
+        fingerprint,
         name,
         server: header.server,
         client: header.nick,
@@ -325,12 +327,14 @@ fn refresh(
         // row as it was before the update, whatever the order of its assignments.
         let mut upsert = transaction.prepare_cached(
             "INSERT INTO demos (path, folder, mtime_ns, size, sidecar_mtime_ns, sidecar_size,
-                name, server, client, map, playback_time, num_ticks, is_stv, events, tags)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                fingerprint, name, server, client, map, playback_time, num_ticks, is_stv, events,
+                tags)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             ON CONFLICT (path) DO UPDATE SET
                 folder = excluded.folder,
                 sidecar_mtime_ns = excluded.sidecar_mtime_ns,
                 sidecar_size = excluded.sidecar_size,
+                fingerprint = excluded.fingerprint,
                 name = excluded.name,
                 server = excluded.server,
                 client = excluded.client,
@@ -362,6 +366,7 @@ fn refresh(
                 size,
                 sidecar_mtime,
                 sidecar_size,
+                demo.fingerprint.as_bytes(),
                 demo.name,
                 demo.server,
                 demo.client,

@@ -45,6 +45,17 @@ pub enum Error {
     /// The library's writer thread is gone, as while the app quits
     #[error("the library is closed")]
     LibraryClosed,
+    /// The play history can't be used now, with why
+    #[error("the play history isn't available: {0}")]
+    PlaysUnavailable(String),
+    /// The play history's database failed its check, with what the check found. It's left as it
+    /// is.
+    #[error("the play history is damaged: {0}")]
+    PlaysDamaged(String),
+    /// An error of the play history's database, told apart from the library's [`Self::Database`]:
+    /// the library can be made again, the play history can't
+    #[error("play history database error: {0}")]
+    PlaysDatabase(#[source] rusqlite::Error),
 }
 
 impl From<disk_cache::Error> for Error {

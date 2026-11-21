@@ -26,6 +26,57 @@ pub mod error;
 
 pub(crate) const HEADER_SIZE: usize = 8 + 4 + 4 + 260 + 260 + 260 + 260 + 4 + 4 + 4 + 4;
 
+/// The bytes at the start of a demo that its [`Fingerprint`] covers: the header as TF2 writes it.
+/// Not [`HEADER_SIZE`], which is what the parser reads: this one never changes.
+const FINGERPRINT_HEADER_LEN: usize = 1072;
+
+const _: () = assert!(
+    HEADER_SIZE >= FINGERPRINT_HEADER_LEN,
+    "the header read must hold what the fingerprint covers"
+);
+
+/// What tells a demo apart from every other, whatever its name, folder or mtime: SHA-256 of the
+/// file's size, as 8 little-endian bytes, then its first 1072 bytes. The header holds the server,
+/// the client, the map, the duration and the counts of ticks, frames and signon bytes, so two
+/// recordings with the same fingerprint are in practice the same recording.
+///
+/// NEVER change how it's made: play history keeps demos by it, so a change makes every demo
+/// unplayed. `test_fingerprint_is_stable` pins it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fingerprint([u8; 32]);
+
+impl Fingerprint {
+    fn of(file_size: u64, header: &[u8; FINGERPRINT_HEADER_LEN]) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(file_size.to_le_bytes());
+        hasher.update(header);
+        Self(hasher.finalize().into())
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// The fingerprint kept as these bytes, if they're one
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        bytes.try_into().ok().map(Self)
+    }
+}
+
+impl std::fmt::Debug for Fingerprint {
+    /// The first 8 bytes, in hex: enough to tell demos apart in a log
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0.iter().take(8) {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DemoEventType {
     Bookmark,
@@ -127,8 +178,12 @@ pub(crate) fn is_stv_header(header: &tf_demo_parser::demo::header::Header) -> bo
 /// - The file is not able to be opened, possibly because it doesn't exist or the user has insufficient permissions
 /// - The file is incomplete or has an invalid header
 /// - The file header indicates that this demo was recorded for a game that is not TF2
-pub(crate) fn read_demo_header(path: &str) -> Result<tf_demo_parser::demo::header::Header> {
+pub(crate) fn read_demo_header(
+    path: &str,
+) -> Result<(tf_demo_parser::demo::header::Header, Fingerprint)> {
     let mut file = File::open(path)?;
+    // From the file read, so that the size and the bytes are of one file
+    let file_size = file.metadata()?.len();
 
     let mut buf = [0u8; HEADER_SIZE];
     file.read_exact(&mut buf)?;
@@ -142,7 +197,18 @@ pub(crate) fn read_demo_header(path: &str) -> Result<tf_demo_parser::demo::heade
         return Err(Error::NotTf2);
     }
 
-    Ok(header)
+    let covered = buf
+        .first_chunk()
+        .expect("the header is at least as long as the fingerprint's part, as checked above");
+    Ok((header, Fingerprint::of(file_size, covered)))
+}
+
+/// The fingerprint of the demo at `path`
+///
+/// # Errors
+/// If the file can't be read, or isn't a TF2 demo
+pub(crate) fn read_fingerprint(path: &str) -> Result<Fingerprint> {
+    read_demo_header(path).map(|(_header, fingerprint)| fingerprint)
 }
 
 /// Read the JSON file at `json_path` and extract lists of tags and events, which are empty if
@@ -184,7 +250,7 @@ pub(crate) fn read_demo(path: &str) -> Result<Demo> {
     if !metadata.is_file() {
         return Err(Error::NotAFile);
     }
-    let header = read_demo_header(path)?;
+    let (header, _fingerprint) = read_demo_header(path)?;
     let (events, tags) = read_events_and_tags(&Path::new(path).with_extension("json"));
     Ok(Demo::new(
         name,

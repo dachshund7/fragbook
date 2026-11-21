@@ -136,6 +136,55 @@ fn test_demo_loading() {
     assert_eq!(demo.tags, vec!["test"]);
 }
 
+/// The fingerprint of the fixture demo. NEVER change this constant: play history keeps demos by
+/// their fingerprints, so a fingerprint made another way makes every demo unplayed. If this test
+/// fails, change the code back.
+#[test]
+fn test_fingerprint_is_stable() {
+    use std::fmt::Write;
+
+    let fingerprint = crate::demo::read_fingerprint(TEST_DEMO).unwrap();
+    let hex = fingerprint
+        .as_bytes()
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+    // `hashlib.sha256(struct.pack("<Q", size) + first_1072_bytes)` gives the same
+    assert_eq!(
+        hex,
+        "64bfba15a8a5e88be60e7441460cd8140998636e3f24b0df9e98f925ad69d02f"
+    );
+}
+
+/// A demo's fingerprint is of its content: not its name, folder or mtime
+#[test]
+fn test_fingerprint_is_of_the_content() {
+    use crate::demo::read_fingerprint;
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut header = vec![0; 2048];
+    fs::File::open(TEST_DEMO)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    let a = dir.path().join("a.dem");
+    fs::create_dir(dir.path().join("elsewhere")).unwrap();
+    let b = dir.path().join("elsewhere").join("b.dem");
+    fs::write(&a, &header).unwrap();
+    fs::write(&b, &header).unwrap();
+    make_old(&a);
+    let fingerprint = |path: &Path| read_fingerprint(path.to_str().unwrap()).unwrap();
+    assert_eq!(fingerprint(&a), fingerprint(&b));
+
+    // Another size, with the same header
+    header.push(0);
+    fs::write(&b, &header).unwrap();
+    assert_ne!(fingerprint(&a), fingerprint(&b));
+}
+
 #[test]
 fn test_json_read_and_write() {
     use crate::demo::{read_events_and_tags, write_events_and_tags};

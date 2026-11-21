@@ -20,12 +20,13 @@ use crate::{
     background_analysis::{BackgroundAnalysis, Progress},
     demo::{
         Demo, DemoEvent, Error, Filter, SortKey, analyser::GameSummary, error::Result,
-        filter_demos, read_demos_in_directory, sort_demos,
+        filter_demos, read_demos_in_directory, read_fingerprint, sort_demos,
     },
     demo_cache::DemoMetadataCache,
     game_summaries::GameSummaries,
     library::{Folder, KnownValues, Library, SearchResult},
     parsed_demo_cache::ParsedDemoCache,
+    plays::{PlayMethod, PlayStats, Plays},
     search::Query,
     thread_priority,
 };
@@ -43,9 +44,10 @@ pub struct Backend {
     library: Option<LibraryState>,
 }
 
-/// The library, and its scans
+/// The library, its scans, and the play history, which the native apps have with it
 struct LibraryState {
     library: Arc<Library>,
+    plays: Arc<Plays>,
     /// Counts the scans asked for, so that one asked for while another runs is made once, after
     scans_asked: AtomicU64,
     /// The number of scans asked for when the last one started, held while a scan runs, and
@@ -74,22 +76,30 @@ impl Backend {
     }
 
     /// [`Self::start`], with the library in the database at `library_path`, whose demos background
-    /// analysis then analyses; see [`Self::scan`]
+    /// analysis then analyses (see [`Self::scan`]), and the play history in the one at
+    /// `plays_path`
     ///
     /// # Errors
-    /// If the library can't be opened, or a thread can't be spawned
+    /// If the library can't be opened, or a thread can't be spawned. The play history is opened
+    /// when it's first needed, and each operation on it says if it can't be.
     pub fn start_with_library(
         cache_dir: &Path,
         library_path: &Path,
+        plays_path: &Path,
         on_progress: impl Fn(Progress) + Send + 'static,
     ) -> Result<Self> {
         let library = Arc::new(Library::open(library_path, cache_dir)?);
-        Ok(Self::start_inner(cache_dir, Some(library), on_progress)?)
+        let plays = Arc::new(Plays::start(plays_path)?);
+        Ok(Self::start_inner(
+            cache_dir,
+            Some((library, plays)),
+            on_progress,
+        )?)
     }
 
     fn start_inner(
         cache_dir: &Path,
-        library: Option<Arc<Library>>,
+        library: Option<(Arc<Library>, Arc<Plays>)>,
         on_progress: impl Fn(Progress) + Send + 'static,
     ) -> io::Result<Self> {
         // Debug builds keep their own entries. Their version differs from an installed
@@ -104,15 +114,21 @@ impl Backend {
         )));
         clean_up_in_background(Arc::clone(&game_summaries))?;
 
-        let background_analysis =
-            BackgroundAnalysis::start(Arc::clone(&game_summaries), library.clone(), on_progress)?;
+        let background_analysis = BackgroundAnalysis::start(
+            Arc::clone(&game_summaries),
+            library
+                .as_ref()
+                .map(|(library, _plays)| Arc::clone(library)),
+            on_progress,
+        )?;
 
         Ok(Self {
             demo_cache: Arc::new(Mutex::new(DemoMetadataCache::new())),
             game_summaries,
             background_analysis,
-            library: library.map(|library| LibraryState {
+            library: library.map(|(library, plays)| LibraryState {
                 library,
+                plays,
                 scans_asked: AtomicU64::new(0),
                 scans_started: Mutex::new(0),
                 warmed: std::sync::atomic::AtomicBool::new(false),
@@ -311,16 +327,100 @@ impl Backend {
         sort_key: SortKey,
         reverse: bool,
     ) -> Result<SearchResult> {
-        let library = Arc::clone(&self.library()?.library);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| {
-                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
-            });
+        let state = self.library()?;
+        let library = Arc::clone(&state.library);
+        let plays = Arc::clone(&state.plays);
+        let now = unix_now();
         tokio::task::spawn_blocking(move || {
-            library.search(&query, &folders, sort_key, reverse, now)
+            let history = plays.stats().map_err(|error| {
+                log::debug!("Could not read the play history: {error}");
+                error.to_string()
+            });
+            if let Err(reason) = &history
+                && query.needs().plays
+            {
+                return Ok(SearchResult {
+                    plays_error: Some(reason.clone()),
+                    ..SearchResult::default()
+                });
+            }
+            let mut result = library.search(
+                &query,
+                &folders,
+                sort_key,
+                reverse,
+                now,
+                history.as_ref().ok(),
+            )?;
+            result.plays_error = history.err();
+            Ok(result)
         })
         .await?
+    }
+
+    /// Records that the demo at `demo_path` was played from the app by `method`, now. Returns once
+    /// it's on disk.
+    ///
+    /// # Errors
+    /// If there's no play history, the demo can't be read, or the play can't be written
+    pub async fn record_play(&self, demo_path: String, method: PlayMethod) -> Result<()> {
+        let plays = Arc::clone(&self.library()?.plays);
+        tokio::task::spawn_blocking(move || {
+            let fingerprint = read_fingerprint(&demo_path)?;
+            plays.record(fingerprint, method, &demo_path, unix_now())
+        })
+        .await?
+    }
+
+    /// Marks the demos at `demo_paths` as played or unplayed, all at once. Returns the ones that
+    /// couldn't be read, with why, once the others are on disk.
+    ///
+    /// # Errors
+    /// If there's no play history, or it can't be written
+    pub async fn mark_played(
+        &self,
+        demo_paths: Vec<String>,
+        played: bool,
+    ) -> Result<Vec<(String, Error)>> {
+        let plays = Arc::clone(&self.library()?.plays);
+        tokio::task::spawn_blocking(move || {
+            let mut demos = Vec::new();
+            let mut unread = Vec::new();
+            for path in demo_paths {
+                match read_fingerprint(&path) {
+                    Ok(fingerprint) => demos.push((fingerprint, path)),
+                    Err(error) => unread.push((path, error)),
+                }
+            }
+            if !demos.is_empty() {
+                plays.mark(demos, played, unix_now())?;
+            }
+            Ok(unread)
+        })
+        .await?
+    }
+
+    /// What the play history knows of the demo at `demo_path`, wherever it is
+    ///
+    /// # Errors
+    /// If there's no play history, it can't be read, or the demo can't be read
+    pub async fn play_stats(&self, demo_path: String) -> Result<PlayStats> {
+        let plays = Arc::clone(&self.library()?.plays);
+        tokio::task::spawn_blocking(move || plays.stats_of(read_fingerprint(&demo_path)?)).await?
+    }
+
+    /// Goes up whenever the play history changes, by this instance or another; `None` without
+    /// one
+    #[must_use]
+    pub fn plays_revision(&self) -> Option<watch::Receiver<u64>> {
+        self.library.as_ref().map(|state| state.plays.revision())
+    }
+
+    /// Waits until the play history's writes asked for so far are done, as before the app quits
+    pub fn sync_plays(&self) {
+        if let Some(state) = &self.library {
+            state.plays.sync();
+        }
     }
 
     /// What the demos of the library's `folders` hold, for autocompletion
@@ -423,6 +523,15 @@ impl Backend {
     }
 }
 
+/// The time in seconds since the epoch
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
 /// Waits on the blocking pool until the library's writer has done what `done` tells of, so that
 /// the search the app makes after a change of its own finds it
 async fn written(done: std::sync::mpsc::Receiver<()>) {
@@ -453,9 +562,126 @@ mod tests {
     use crate::{
         demo::SortKey,
         library::Folder,
+        plays::PlayMethod,
         search::Query,
         tests::{TEST_DEMO, make_old, runtime},
     };
+
+    /// A folder of demos `a.dem` and `b.dem`, which are two recordings, and a backend with a
+    /// library of it
+    fn library_fixture(plays_path: Option<&std::path::Path>) -> (tempfile::TempDir, Backend) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("demos");
+        fs::create_dir(&folder).unwrap();
+        let mut header = vec![0; 4096];
+        fs::File::open(TEST_DEMO)
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        for name in ["a.dem", "b.dem"] {
+            header.push(0);
+            fs::write(folder.join(name), &header).unwrap();
+            make_old(&folder.join(name));
+        }
+        let backend = Backend::start_with_library(
+            &dir.path().join("cache"),
+            &dir.path().join("library.db"),
+            &plays_path.map_or_else(|| dir.path().join("plays.db"), ToOwned::to_owned),
+            |_progress| {},
+        )
+        .unwrap();
+        (dir, backend)
+    }
+
+    fn names(result: &crate::library::SearchResult) -> Vec<&str> {
+        result
+            .hits
+            .iter()
+            .map(|hit| hit.demo.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn test_plays_through_the_backend() {
+        let (dir, backend) = library_fixture(None);
+        let folder = dir.path().join("demos");
+        let path = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        let folders = vec![Folder {
+            path: path(""),
+            label: "Demos".into(),
+        }];
+        let runtime = runtime();
+        runtime.block_on(backend.scan(vec![path("")])).unwrap();
+        let search = |query: &str| {
+            runtime
+                .block_on(backend.search(
+                    Query::parse(query),
+                    folders.clone(),
+                    SortKey::Name,
+                    false,
+                ))
+                .unwrap()
+        };
+
+        runtime
+            .block_on(backend.record_play(path("a.dem"), PlayMethod::Rcon))
+            .unwrap();
+        assert_eq!(names(&search("has:played")), ["a"]);
+        let stats = runtime.block_on(backend.play_stats(path("a.dem"))).unwrap();
+        assert_eq!(stats.count, 1);
+
+        let unread = runtime
+            .block_on(backend.mark_played(vec![path("b.dem"), path("missing.dem")], true))
+            .unwrap();
+        let unread: Vec<_> = unread.iter().map(|(path, _error)| path.as_str()).collect();
+        assert_eq!(unread, [path("missing.dem")]);
+        assert_eq!(names(&search("has:played")), ["a", "b"]);
+
+        runtime
+            .block_on(backend.mark_played(vec![path("a.dem")], false))
+            .unwrap();
+        assert_eq!(names(&search("-has:played")), ["a"]);
+        assert!(search("").plays_error.is_none());
+    }
+
+    #[test]
+    fn test_a_search_that_needs_plays_it_cant_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let damaged = dir.path().join("plays.db");
+        fs::write(&damaged, b"not a database".repeat(100)).unwrap();
+        let (fixture_dir, backend) = library_fixture(Some(&damaged));
+        let folder = fixture_dir
+            .path()
+            .join("demos")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let folders = vec![Folder {
+            path: folder.clone(),
+            label: "Demos".into(),
+        }];
+        let runtime = runtime();
+        runtime.block_on(backend.scan(vec![folder])).unwrap();
+        let search = |query: &str| {
+            runtime
+                .block_on(backend.search(
+                    Query::parse(query),
+                    folders.clone(),
+                    SortKey::Name,
+                    false,
+                ))
+                .unwrap()
+        };
+
+        // Nothing, and why
+        let needing = search("-has:played");
+        assert_eq!(needing.hits, []);
+        assert!(needing.plays_error.is_some());
+        // A search that doesn't need them lists its demos, and says why they show no plays
+        let other = search("");
+        assert_eq!(names(&other), ["a", "b"]);
+        assert!(other.plays_error.is_some());
+    }
 
     #[test]
     fn test_the_library_through_the_backend() {
@@ -474,6 +700,7 @@ mod tests {
         let backend = Backend::start_with_library(
             &dir.path().join("cache"),
             &dir.path().join("library.db"),
+            &dir.path().join("plays.db"),
             |_progress| {},
         )
         .unwrap();

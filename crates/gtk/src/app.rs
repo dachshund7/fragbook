@@ -129,15 +129,21 @@ fn start_services() -> Result<Services, String> {
     let data_dir = paths::data_dir().map_err(|error| error.to_string())?;
     let settings_path = settings::default_path().map_err(|error| error.to_string())?;
     // Debug builds keep a library of their own, as they do with the parsed-demo cache: the
-    // analysis of each would otherwise be another version to the other
-    let library = if cfg!(debug_assertions) {
-        "library-dev.db"
+    // analysis of each would otherwise be another version to the other. And a play history of
+    // their own, so that plays while testing stay out of the real one.
+    let (library, plays) = if cfg!(debug_assertions) {
+        ("library-dev.db", "plays-dev.db")
     } else {
-        "library.db"
+        ("library.db", "plays.db")
     };
 
-    Services::start(&cache_dir, &data_dir.join(library), settings_path)
-        .map_err(|error| error.to_string())
+    Services::start(
+        &cache_dir,
+        &data_dir.join(library),
+        &data_dir.join(plays),
+        settings_path,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<String>, state: &State) {

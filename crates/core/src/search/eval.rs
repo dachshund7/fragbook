@@ -28,6 +28,8 @@ pub struct Candidate<'a> {
     /// In bytes
     pub size: i64,
     pub is_stv: bool,
+    /// Whether it was played from the app, or marked as played
+    pub played: bool,
     /// Its players, `None` if it hasn't been analysed
     pub players: Option<&'a [Player<'a>]>,
 }
@@ -66,6 +68,7 @@ fn eval(node: &Node, demo: &Candidate, player: Option<&Player>) -> Truth {
             Has::Events => !demo.bookmarks.is_empty() || !demo.killstreaks.is_empty(),
             Has::Bookmarks => !demo.bookmarks.is_empty(),
             Has::Killstreaks => !demo.killstreaks.is_empty(),
+            Has::Played => demo.played,
         }
         .into(),
         Node::Type(demo_type) => match demo_type {

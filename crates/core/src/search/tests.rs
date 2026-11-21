@@ -21,6 +21,7 @@ struct Demo {
     length: i64,
     size: i64,
     is_stv: bool,
+    played: bool,
     players: Option<Vec<TestPlayer>>,
 }
 
@@ -98,6 +99,7 @@ fn stv() -> Demo {
         length: 1700,
         size: 120_000_000,
         is_stv: true,
+        played: true,
         players: Some(vec![
             player(WATSON, "Watson", &[(SCOUT, 1500.0)]),
             player(MORIARTY, "Moriarty", &[(MEDIC, 1600.0)]),
@@ -148,6 +150,7 @@ fn matches(query: &str, demo: &Demo) -> bool {
         length: demo.length,
         size: demo.size,
         is_stv: demo.is_stv,
+        played: demo.played,
         players: players.as_deref(),
     };
     Query::parse(query)
@@ -252,6 +255,8 @@ fn test_fields() {
     assert_eq!(which("has:bookmarks"), [true, false, false]);
     assert_eq!(which("has:killstreaks"), [false, false, false]);
     assert_eq!(which("-has:tags"), [false, true, true]);
+    assert_eq!(which("has:played"), [false, true, false]);
+    assert_eq!(which("-has:played"), [true, false, true]);
     // Spaces after the colon, as pasted
     assert_eq!(which("map: upward"), [true, false, false]);
     // A field group
@@ -267,6 +272,10 @@ fn test_server_looks_at_the_header_and_the_hostname() {
     assert_eq!(which("server:74.91"), [false, false, true]);
     assert!(Query::parse("server:x").needs().hostname);
     assert!(!Query::parse("server:x").needs().players);
+    // Play history isn't analysis
+    assert!(Query::parse("upward -has:played").needs().plays);
+    assert!(!Query::parse("has:played").needs().analysis());
+    assert!(!Query::parse("has:tags").needs().plays);
 }
 
 #[test]

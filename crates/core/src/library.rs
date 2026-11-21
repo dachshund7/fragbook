@@ -36,9 +36,10 @@ use writer::{Job, Writer};
 
 use crate::{
     demo::{
-        Demo, DemoEvent, DemoEventType, FileStamp, SortKey, analyser::GameSummary,
+        Demo, DemoEvent, DemoEventType, FileStamp, Fingerprint, SortKey, analyser::GameSummary,
         compare_demos_by, error::Result,
     },
+    plays::PlayStats,
     search::{Candidate, Player, Query, Truth, fold},
 };
 
@@ -58,6 +59,9 @@ pub struct Hit {
     pub demo: Arc<Demo>,
     /// The index of its folder in the folders searched
     pub folder: usize,
+    /// What the play history knows of it: nothing if the history couldn't be read, which
+    /// [`SearchResult::plays_error`] then says
+    pub plays: PlayStats,
 }
 
 /// What a search found
@@ -68,6 +72,9 @@ pub struct SearchResult {
     /// The demos that the search may find once they're analysed, as it's about what only the
     /// analysis knows
     pub unanalysed: usize,
+    /// Why the play history couldn't be read, if it couldn't. A search that needs it then finds
+    /// nothing.
+    pub plays_error: Option<String>,
 }
 
 /// A player autocompletion offers, by the name they had most often and their SteamID
@@ -229,7 +236,8 @@ impl Library {
     }
 
     /// The demos of `folders` that `query` matches, sorted by `key`, at the time `now` (in seconds
-    /// since the epoch) for relative dates
+    /// since the epoch) for relative dates, with what `plays` knows of each. Without `plays`, as
+    /// when the play history can't be read, no demo is played.
     ///
     /// # Errors
     /// If the library can't be read
@@ -240,6 +248,7 @@ impl Library {
         key: SortKey,
         reverse: bool,
         now: i64,
+        plays: Option<&HashMap<Fingerprint, PlayStats>>,
     ) -> Result<SearchResult> {
         let query = query.at(now);
         let unavailable = self.unavailable().clone();
@@ -270,6 +279,11 @@ impl Library {
             let Some(&folder) = folder_index.get(row.folder.as_str()) else {
                 continue;
             };
+            let stats = row
+                .fingerprint
+                .and_then(|fingerprint| plays?.get(&fingerprint))
+                .copied()
+                .unwrap_or_default();
             let truth = if query.matches_all() {
                 Truth::True
             } else {
@@ -277,12 +291,13 @@ impl Library {
                 let (label, path) = folded_folders
                     .get(folder)
                     .map_or(("", ""), |(label, path)| (label.as_str(), path.as_str()));
-                row.matches(&query, &players, label, path)
+                row.matches(&query, &players, label, path, stats.is_played())
             };
             match truth {
                 Truth::True => result.hits.push(Hit {
                     demo: Arc::new(row.demo),
                     folder,
+                    plays: stats,
                 }),
                 Truth::Unknown if row.analysis.is_none() => result.unanalysed += 1,
                 Truth::Unknown | Truth::False => {}
@@ -529,6 +544,8 @@ fn stamps_of(
 struct DemoRow {
     demo: Demo,
     folder: String,
+    /// `None` only for bytes that aren't one, which the library never writes
+    fingerprint: Option<Fingerprint>,
     analysis: Option<i64>,
     hostname: Option<String>,
 }
@@ -536,7 +553,7 @@ struct DemoRow {
 fn demo_rows(connection: &mut Connection) -> rusqlite::Result<Vec<DemoRow>> {
     let mut statement = connection.prepare_cached(
         "SELECT path, folder, mtime_ns, size, name, server, client, map, playback_time, num_ticks,
-            is_stv, events, tags, analysis, hostname
+            is_stv, events, tags, analysis, hostname, fingerprint
         FROM demos",
     )?;
     let rows = statement.query_map([], |row| {
@@ -571,6 +588,11 @@ fn demo_rows(connection: &mut Connection) -> rusqlite::Result<Vec<DemoRow>> {
                 is_stv: row.get(10)?,
             },
             folder: row.get(1)?,
+            fingerprint: row
+                .get_ref(15)?
+                .as_blob()
+                .ok()
+                .and_then(Fingerprint::from_bytes),
             analysis: row.get(13)?,
             hostname: row.get(14)?,
         })
@@ -613,7 +635,14 @@ fn player_rows(connection: &mut Connection) -> rusqlite::Result<HashMap<String, 
 }
 
 impl DemoRow {
-    fn matches(&self, query: &Query, players: &[PlayerRow], label: &str, path: &str) -> Truth {
+    fn matches(
+        &self,
+        query: &Query,
+        players: &[PlayerRow],
+        label: &str,
+        path: &str,
+        played: bool,
+    ) -> Truth {
         let demo = &self.demo;
         let name = fold(&demo.name);
         let map = fold(&demo.map_name);
@@ -656,6 +685,7 @@ impl DemoRow {
             length: whole_seconds(demo.playback_time),
             size: i64::try_from(demo.filesize).unwrap_or(i64::MAX),
             is_stv: demo.is_stv,
+            played,
             players: analysed.then_some(players.as_slice()),
         };
         query.matches_resolved(&candidate)

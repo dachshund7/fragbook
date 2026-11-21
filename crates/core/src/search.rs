@@ -204,6 +204,8 @@ pub struct Needs {
     pub players: bool,
     /// The server's name, which only the parse of a POV demo has
     pub hostname: bool,
+    /// Whether the demo was played, from the play history
+    pub plays: bool,
 }
 
 impl Needs {
@@ -245,7 +247,8 @@ enum Node {
 impl Node {
     fn add_needs(&self, needs: &mut Needs) {
         match self {
-            Self::All | Self::Word(_) | Self::Has(_) | Self::Type(_) => (),
+            Self::All | Self::Word(_) | Self::Type(_) => (),
+            Self::Has(has) => needs.plays |= *has == Has::Played,
             Self::SteamId(_) | Self::IsRecorder => needs.players = true,
             Self::AnyPlayer(node) | Self::PlayerGroup(node) => {
                 needs.players = true;
@@ -450,10 +453,18 @@ pub enum Has {
     Events,
     Bookmarks,
     Killstreaks,
+    /// Played from the app, or marked as played
+    Played,
 }
 
 impl Has {
-    pub const ALL: [Self; 4] = [Self::Tags, Self::Events, Self::Bookmarks, Self::Killstreaks];
+    pub const ALL: [Self; 5] = [
+        Self::Tags,
+        Self::Events,
+        Self::Bookmarks,
+        Self::Killstreaks,
+        Self::Played,
+    ];
 
     #[must_use]
     pub fn name(self) -> &'static str {
@@ -462,6 +473,7 @@ impl Has {
             Self::Events => "events",
             Self::Bookmarks => "bookmarks",
             Self::Killstreaks => "killstreaks",
+            Self::Played => "played",
         }
     }
 
@@ -682,7 +694,7 @@ impl Problem {
             }
             K::ReversedRange => "A range goes from the smaller value to the larger one".to_owned(),
             K::UnknownHas(value) => format!(
-                "has:{value} isn't known; has: takes tags, events, bookmarks or killstreaks"
+                "has:{value} isn't known; has: takes tags, events, bookmarks, killstreaks or played"
             ),
             K::UnknownType(value) => {
                 format!("type:{value} isn't known; type: takes pov or stv")

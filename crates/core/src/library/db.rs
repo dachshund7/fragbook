@@ -15,7 +15,7 @@ use crate::demo::FileStamp;
 
 /// The version of [`SCHEMA`]. Bump it whenever the schema, or what goes into a column, changes:
 /// the database is then made again, and filled by the next scan.
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// The demos, by path, and their players. `STRICT`, so that a value of the wrong type fails
 /// rather than being kept as whatever it is.
@@ -23,6 +23,8 @@ const SCHEMA_VERSION: i32 = 1;
 /// - A demo's stamp (`mtime_ns`, `size`) and its sidecar's (NULL without one) are those its
 ///   header and sidecar were read at, taken before reading. The scan reads a demo again when
 ///   either differs from its file's.
+/// - `fingerprint` is the demo's [`crate::demo::Fingerprint`], read with its header, by which a
+///   search finds its plays in the play history.
 /// - `analysis` is NULL until the demo is analysed, then `1`, or `2` if its parse failed.
 ///   `analysis_version` is the parsed-demo cache's version it was made by; a demo analysed by
 ///   another one stays searchable and is analysed again. Both, the hostname and the players are
@@ -40,6 +42,7 @@ const SCHEMA: &str = "
         size INTEGER NOT NULL,
         sidecar_mtime_ns INTEGER,
         sidecar_size INTEGER,
+        fingerprint BLOB NOT NULL,
         name TEXT NOT NULL,
         server TEXT NOT NULL,
         client TEXT NOT NULL,
@@ -187,9 +190,9 @@ mod tests {
         let connection = open(&path).unwrap();
         connection
             .execute_batch(
-                "INSERT INTO demos (path, folder, mtime_ns, size, name, server, client, map,
-                    playback_time, num_ticks, is_stv, events, tags)
-                VALUES ('a', 'f', 0, 0, 'a', '', '', '', 0, 0, 0, '[]', '[]');
+                "INSERT INTO demos (path, folder, mtime_ns, size, fingerprint, name, server,
+                    client, map, playback_time, num_ticks, is_stv, events, tags)
+                VALUES ('a', 'f', 0, 0, x'00', 'a', '', '', '', 0, 0, 0, '[]', '[]');
                 PRAGMA user_version = 99;",
             )
             .unwrap();

@@ -1700,11 +1700,9 @@ impl GameDetailsAnalyser {
 
         self.handle_score_data(entity, parser_state);
 
+        // No player: a SourceTV or replay relay's slot, which `Players` leaves out, or a slot
+        // whose user info hasn't arrived. Not logged, as this runs for every update of the entity.
         let Some(player) = self.players.get_by_entity_id_mut(entity.entity_index) else {
-            trace!(
-                "player for entity ID {} not known in handle_player_entity",
-                u32::from(entity.entity_index)
-            );
             return;
         };
 

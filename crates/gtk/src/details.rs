@@ -1,12 +1,17 @@
 //! The details of one demo: the header, the demo's data, the play button, and the tabs
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
     bookmarks, format,
-    play::{PlayOption, PlayState},
+    play::{self, PlayOption, PlayState},
     screens::{
         Context, Msg as AppMsg, PageId, PageMsg,
         details::{BookmarkDialog, Details, DetailsDialog, Msg, Tab},
@@ -214,9 +219,14 @@ pub struct DetailsView {
     timeline_halves: Halves,
     shown_demo: Option<Arc<Demo>>,
     shown_tags: Option<TagsShown>,
+    /// The info's last row, which the demo's rows go above: it comes with the play stats, which
+    /// load apart from the demo
+    played_name: gtk::Label,
+    played_value: gtk::Label,
     preferred: Rc<Cell<PlayOption>>,
-    /// The preferred option the play menu was built for
-    menu_for: Cell<Option<PlayOption>>,
+    /// The preferred option the play menu was built for, and whether the demo was played, if
+    /// that's known
+    menu_for: Cell<Option<(PlayOption, Option<bool>)>>,
     dialog: Option<DialogView>,
     /// The page's `details.*` actions
     actions: gio::SimpleActionGroup,
@@ -286,6 +296,16 @@ impl DetailsView {
             timeline_halves,
             shown_demo: None,
             shown_tags: None,
+            played_name: gtk::Label::builder()
+                .label("Played")
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build(),
+            played_value: gtk::Label::builder()
+                .xalign(0.0)
+                .selectable(true)
+                .wrap(true)
+                .build(),
             preferred,
             menu_for: Cell::new(None),
             dialog: None,
@@ -363,6 +383,7 @@ impl DetailsView {
             self.timeline.render(details, summary, &self.send);
         }
 
+        self.render_played(details);
         self.render_play(details, context);
         self.render_tags(details);
         self.render_dialog(details, context);
@@ -396,6 +417,7 @@ impl DetailsView {
                 false,
             ),
         ];
+        let played_row = i32::try_from(rows.len()).unwrap_or(i32::MAX);
         for (row, (name, value, monospace)) in (0..).zip(rows) {
             imp.info.attach(
                 &gtk::Label::builder()
@@ -420,6 +442,8 @@ impl DetailsView {
             }
             imp.info.attach(&value, 1, row, 1, 1);
         }
+        imp.info.attach(&self.played_name, 0, played_row, 1, 1);
+        imp.info.attach(&self.played_value, 1, played_row, 1, 1);
 
         imp.tag_count.set_label(&demo.tags.len().to_string());
         self.render_bookmarks(demo);
@@ -481,6 +505,24 @@ impl DetailsView {
         }
     }
 
+    /// When the demo was last played, once the play history has said
+    fn render_played(&self, details: &Details) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
+        let (text, tooltip) = match details.plays() {
+            None => (String::new(), None),
+            Some(Ok(stats)) => (play::played_value(stats, now), None),
+            Some(Err(error)) => ("Unknown".to_owned(), Some(error.as_str())),
+        };
+        if self.played_value.label() != text {
+            self.played_value.set_label(&text);
+        }
+        self.played_value.set_tooltip_text(tooltip);
+    }
+
     fn render_play(&self, details: &Details, context: &Context) {
         let imp = self.page.imp();
         let preferred = context.settings.preferred_play_option;
@@ -512,11 +554,15 @@ impl DetailsView {
         }
 
         // A new menu would close the one that's open, and every message renders
-        if self.menu_for.get() == Some(preferred) {
+        let played = match details.plays() {
+            Some(Ok(stats)) => Some(stats.is_played()),
+            None | Some(Err(_)) => None,
+        };
+        if self.menu_for.get() == Some((preferred, played)) {
             imp.play_menu.set_sensitive(button.is_menu_enabled());
             return;
         }
-        self.menu_for.set(Some(preferred));
+        self.menu_for.set(Some((preferred, played)));
         let other = preferred.other();
         let menu = gio::Menu::new();
         let item = gio::MenuItem::new(Some(other.label()), None);
@@ -525,6 +571,15 @@ impl DetailsView {
             Some(&option_name(other).to_variant()),
         );
         menu.append_item(&item);
+        // The mark that changes something, or both while the play history hasn't said
+        let marks = gio::Menu::new();
+        if played != Some(true) {
+            marks.append(Some("Mark as _Played"), Some("details.mark-played"));
+        }
+        if played != Some(false) {
+            marks.append(Some("Mark as _Unplayed"), Some("details.mark-unplayed"));
+        }
+        menu.append_section(None, &marks);
         imp.play_menu.set_menu_model(Some(&menu));
         imp.play_menu.set_sensitive(button.is_menu_enabled());
     }
@@ -743,6 +798,8 @@ fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) -> gio::SimpleActionG
         ("retry", Msg::Retry),
         ("contribute-thumbnail", Msg::ContributeThumbnail),
         ("add-bookmark", Msg::AddBookmark),
+        ("mark-played", Msg::MarkPlayed(true)),
+        ("mark-unplayed", Msg::MarkPlayed(false)),
     ] {
         let action = gio::SimpleAction::new(name, None);
         let send = Rc::clone(send);

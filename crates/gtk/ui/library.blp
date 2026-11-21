@@ -155,6 +155,20 @@ template $FragbookLibraryPage: Adw.NavigationPage {
         ]
       }
 
+      // One button for both, so that the bar fits a narrow window while selecting
+      [end]
+      Gtk.MenuButton mark_selected {
+        label: "_Mark";
+        use-underline: true;
+        tooltip-text: "Mark as Played or Unplayed";
+        menu-model: mark_menu;
+
+        // Raised as the buttons beside it are: libadwaita draws a menu button in a bar flat
+        styles [
+          "raised",
+        ]
+      }
+
       [end]
       Gtk.Button tag_selected {
         label: "_Tags…";
@@ -168,4 +182,18 @@ template $FragbookLibraryPage: Adw.NavigationPage {
       }
     }
   };
+}
+
+menu mark_menu {
+  section {
+    item {
+      label: "Mark as _Played";
+      action: "list.mark-selected-played";
+    }
+
+    item {
+      label: "Mark as _Unplayed";
+      action: "list.mark-selected-unplayed";
+    }
+  }
 }

@@ -1,9 +1,9 @@
-//! A demo in the list's `gio::ListStore`, with its folder's label, and whether it's selected as a
-//! property that its row follows
+//! A demo in the list's `gio::ListStore`, with its folder's label and its plays, and whether it's
+//! selected as a property that its row follows
 
 use std::sync::Arc;
 
-use fragbook_core::demo::Demo;
+use fragbook_core::{demo::Demo, plays::PlayStats};
 use gtk::{glib, subclass::prelude::*};
 
 mod imp {
@@ -12,7 +12,7 @@ mod imp {
         sync::Arc,
     };
 
-    use fragbook_core::demo::Demo;
+    use fragbook_core::{demo::Demo, plays::PlayStats};
     use gtk::{glib, prelude::*, subclass::prelude::*};
 
     #[derive(glib::Properties, Default)]
@@ -22,6 +22,7 @@ mod imp {
         selected: Cell<bool>,
         pub demo: OnceCell<Arc<Demo>>,
         pub folder: OnceCell<String>,
+        pub plays: OnceCell<PlayStats>,
     }
 
     #[glib::object_subclass]
@@ -39,10 +40,11 @@ glib::wrapper! {
 }
 
 impl DemoItem {
-    pub fn new(demo: Arc<Demo>, folder: String) -> Self {
+    pub fn new(demo: Arc<Demo>, folder: String, plays: PlayStats) -> Self {
         let item: Self = glib::Object::new();
         let _set = item.imp().demo.set(demo);
         let _set = item.imp().folder.set(folder);
+        let _set = item.imp().plays.set(plays);
         item
     }
 
@@ -53,5 +55,10 @@ impl DemoItem {
     /// The label of the demo's folder
     pub fn folder(&self) -> &str {
         self.imp().folder.get().map_or("", String::as_str)
+    }
+
+    /// What the play history knows of the demo
+    pub fn plays(&self) -> PlayStats {
+        self.imp().plays.get().copied().unwrap_or_default()
     }
 }

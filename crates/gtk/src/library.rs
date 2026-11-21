@@ -20,13 +20,17 @@ use async_channel::Sender;
 use fragbook_app::{
     format,
     list::{self, ListedDemo, SORT_KEYS, Sort},
+    play,
     screens::{
         Context, Msg, PageId, PageMsg, dialogs as dialog_model,
         library::{self, Empty, Library, Shown},
     },
     selection::Selection,
 };
-use fragbook_core::demo::{Demo, DemoEventType};
+use fragbook_core::{
+    demo::{Demo, DemoEventType},
+    plays::PlayStats,
+};
 use gtk::{gdk, gio, glib};
 
 use crate::{
@@ -79,6 +83,8 @@ mod imp {
         #[template_child]
         pub delete_selected: gtk::TemplateChild<gtk::Button>,
         #[template_child]
+        pub mark_selected: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
         pub cancel: gtk::TemplateChild<gtk::Button>,
     }
 
@@ -119,6 +125,8 @@ mod imp {
         pub name: gtk::TemplateChild<gtk::Label>,
         #[template_child]
         pub stv: gtk::TemplateChild<gtk::Image>,
+        #[template_child]
+        pub played: gtk::TemplateChild<gtk::Image>,
         #[template_child]
         pub tags: gtk::TemplateChild<gtk::Box>,
         #[template_child]
@@ -184,8 +192,11 @@ impl DemoRow {
         imp.time
             .set_tooltip_text(Some(&format!("Recorded {}", format_date(demo.birthtime))));
         let folder = shows_folder.then(|| item.folder().to_owned());
-        show_time(&imp.time, demo, folder.as_deref(), unix_now());
+        let now = unix_now();
+        show_time(&imp.time, demo, folder.as_deref(), now);
         imp.folder.replace(folder);
+        let plays = item.plays();
+        show_played(&imp.played, &plays, now);
 
         while let Some(child) = imp.tags.first_child() {
             imp.tags.remove(&child);
@@ -216,7 +227,8 @@ impl DemoRow {
                 .as_deref(),
         );
 
-        imp.menu.set_menu_model(Some(&row_menu(&demo.path)));
+        imp.menu
+            .set_menu_model(Some(&row_menu(&demo.path, plays.is_played())));
 
         self.show_selected(item.selected());
         let handler = item.connect_selected_notify({
@@ -238,18 +250,20 @@ impl DemoRow {
         }
     }
 
-    /// Brings the time since the recording up to date, if the row shows a demo
+    /// Brings the times since the recording and the last play up to date, if the row shows a
+    /// demo
     fn update_time(&self, now: u64) {
         let imp = self.imp();
-        // Not borrowed while the label changes, in case GTK binds a row meanwhile
-        let demo = imp
+        // Not borrowed while the labels change, in case GTK binds a row meanwhile
+        let shown = imp
             .bound
             .borrow()
             .as_ref()
-            .and_then(|(item, _)| item.demo().cloned());
-        if let Some(demo) = demo {
+            .and_then(|(item, _)| Some((item.demo().cloned()?, item.plays())));
+        if let Some((demo, plays)) = shown {
             let folder = imp.folder.borrow().clone();
             show_time(&imp.time, &demo, folder.as_deref(), now);
+            show_played(&imp.played, &plays, now);
         }
     }
 
@@ -277,6 +291,13 @@ fn show_time(label: &gtk::Label, demo: &Demo, folder: Option<&str>, now: u64) {
         text.push_str(folder);
     }
     label.set_label(&text);
+}
+
+/// Whether the demo was played, and when as the icon's tooltip
+fn show_played(icon: &gtk::Image, plays: &PlayStats, now: u64) {
+    let text = play::played_text(plays, i64::try_from(now).unwrap_or(i64::MAX));
+    icon.set_tooltip_text(text.as_deref());
+    icon.set_visible(text.is_some());
 }
 
 /// The time in seconds since the Unix epoch, as `Demo::birthtime` counts it
@@ -310,10 +331,17 @@ fn bookmark_tooltip(demo: &Demo) -> String {
         .join("\n")
 }
 
-fn row_menu(path: &str) -> gio::Menu {
+/// The menu of a row's demo, which offers to mark it unplayed if it's `played`, else played
+fn row_menu(path: &str, played: bool) -> gio::Menu {
     let menu = gio::Menu::new();
+    let mark = if played {
+        ("_Mark as Unplayed", "list.mark-unplayed")
+    } else {
+        ("_Mark as Played", "list.mark-played")
+    };
     for (label, action) in [
         ("_Play", "list.play"),
+        mark,
         ("_Show in Folder", "list.show-in-folder"),
         ("_Rename…", "list.rename"),
         ("_Delete…", "list.delete"),
@@ -500,12 +528,18 @@ impl LibraryView {
             list.suggestions_revision(),
         );
         self.render_sort(list.sort());
-        match list.problem() {
-            Some(problem) => {
-                imp.banner.set_title(&problem.message());
-                imp.banner.set_revealed(true);
-            }
-            None => imp.banner.set_revealed(false),
+        // Why a search that needs the play history found nothing comes first: the search's own
+        // problem, if it has one, says nothing about that
+        if let Some(problem) = list.plays_problem() {
+            imp.banner.set_title(&problem);
+            imp.banner.set_button_label(None);
+            imp.banner.set_revealed(true);
+        } else if let Some(problem) = list.problem() {
+            imp.banner.set_title(&problem.message());
+            imp.banner.set_button_label(Some("Search _Syntax"));
+            imp.banner.set_revealed(true);
+        } else {
+            imp.banner.set_revealed(false);
         }
 
         let visible = match list.shown(context) {
@@ -616,6 +650,7 @@ impl LibraryView {
         for button in [&imp.tag_selected, &imp.delete_selected, &imp.cancel] {
             button.set_visible(selecting);
         }
+        imp.mark_selected.set_visible(selecting);
         if selecting {
             imp.bottom_bar.add_css_class("selection-mode");
         } else {
@@ -647,7 +682,13 @@ fn splice(store: &gio::ListStore, old: &[ListedDemo], new: &[ListedDemo]) {
         .get(..new_rest.len() - suffix)
         .unwrap_or_default()
         .iter()
-        .map(|listed| DemoItem::new(Arc::clone(&listed.demo), listed.folder.clone()))
+        .map(|listed| {
+            DemoItem::new(
+                Arc::clone(&listed.demo),
+                listed.folder.clone(),
+                listed.plays,
+            )
+        })
         .collect();
     store.splice(
         u32::try_from(prefix).unwrap_or(u32::MAX),
@@ -752,6 +793,8 @@ fn add_actions(
         ("deselect-all", library::Msg::DeselectAll),
         ("tag-selected", library::Msg::TagSelected),
         ("delete-selected", library::Msg::DeleteSelected),
+        ("mark-selected-played", library::Msg::MarkSelected(true)),
+        ("mark-selected-unplayed", library::Msg::MarkSelected(false)),
     ] {
         let action = gio::SimpleAction::new(name, None);
         let emit = emit.clone();
@@ -772,8 +815,16 @@ fn add_actions(
     });
     actions.add_action(&select_all);
 
-    let with_path: [(&str, WithPath); 4] = [
+    let with_path: [(&str, WithPath); 6] = [
         ("play", library::Msg::Play),
+        ("mark-played", |path| library::Msg::MarkPlayed {
+            path,
+            played: true,
+        }),
+        ("mark-unplayed", |path| library::Msg::MarkPlayed {
+            path,
+            played: false,
+        }),
         ("show-in-folder", library::Msg::ShowInFolder),
         ("rename", library::Msg::Rename),
         ("delete", library::Msg::Delete),

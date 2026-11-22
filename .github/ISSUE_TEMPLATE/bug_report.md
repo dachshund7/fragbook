@@ -23,9 +23,16 @@ A clear and concise description of what you expected to happen.
 **Screenshots**
 If applicable, add screenshots to help explain your problem.
 
-**Desktop (please complete the following information):**
- - OS: [e.g. Windows 10]
- - DemoMan Version [e.g. 2.0.0]
+**System (please complete the following information):**
+ - Distribution and version: [e.g. Fedora 41, Ubuntu 24.04]
+ - Desktop: [e.g. GNOME 47, KDE Plasma 6, bspwm]
+ - Fragbook version, from About Fragbook in the main menu: [e.g. 2.3.0]
+ - Installed from: [the release tarball, or built from source]
+
+**Log**
+If it helps, attach `~/.local/share/fragbook/logs/logs.log`, or the part of it from around when
+the bug happened. It has the paths of your demos, so look it over for anything you'd rather not
+share.
 
 **Additional context**
 Add any other context about the problem here.

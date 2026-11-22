@@ -87,9 +87,6 @@ pub const CLASS_ICONS: [&[u8]; 9] = [
     include_bytes!("../class_icons/engineer.png"),
 ];
 
-/// The about page's banner, 4096×1024
-pub const BANNER: &[u8] = include_bytes!("../banner.png");
-
 #[cfg(test)]
 mod tests {
     use super::{CLASS_ICONS, kill_icon, map_thumbnail};

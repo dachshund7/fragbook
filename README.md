@@ -1,6 +1,8 @@
 <p align="center">
-  <img src="./crates/assets/banner.png" height="200" alt="Fragbook">
+  <img src="./crates/gtk/data/icons/scalable/apps/io.github.dachshund7.Fragbook.svg" height="128" alt="">
 </p>
+
+<h1 align="center">Fragbook</h1>
 
 <p align="center">A demo manager for Team Fortress 2, for Linux and GNOME.</p>
 

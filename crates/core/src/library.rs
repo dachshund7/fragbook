@@ -25,7 +25,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -98,11 +98,7 @@ pub struct KnownValues {
     pub players: Vec<KnownPlayer>,
 }
 
-pub struct Library {
-    shared: Arc<Shared>,
-}
-
-struct Shared {
+pub(crate) struct Library {
     path: PathBuf,
     writer: Writer,
     /// Connections for reading, opened as needed and kept for the next read
@@ -128,31 +124,26 @@ impl Library {
                 );
                 let temporary = fallback_dir.join(format!("library-{}.db", std::process::id()));
                 // A file of an earlier process with the same ID
-                for suffix in ["", "-wal", "-shm"] {
-                    let mut file = temporary.as_os_str().to_owned();
-                    file.push(suffix);
-                    let _ = std::fs::remove_file(file);
-                }
+                db::remove_files(&temporary);
                 let connection = open_at(&temporary)?;
                 (temporary, connection)
             }
         };
         let (revision, _) = watch::channel(0);
         let writer = Writer::start(connection, revision.clone())?;
-        let shared = Arc::new(Shared {
+        Ok(Self {
             path,
             writer,
             readers: Mutex::new(Vec::new()),
             revision,
             unavailable: Mutex::new(HashSet::new()),
-        });
-        Ok(Self { shared })
+        })
     }
 
     /// Goes up whenever the library changes, by this instance or another
     #[must_use]
     pub fn revision(&self) -> watch::Receiver<u64> {
-        self.shared.revision.subscribe()
+        self.revision.subscribe()
     }
 
     /// Lists the folders and brings the library up to date with them, returning once what changed
@@ -164,7 +155,7 @@ impl Library {
         for folder in folders {
             self.scan_folder(folder)?;
         }
-        if !self.shared.writer.sync() {
+        if !self.writer.sync() {
             return Err(crate::demo::Error::LibraryClosed);
         }
         Ok(())
@@ -203,13 +194,13 @@ impl Library {
             .collect();
 
         for paths in changed.chunks(BATCH) {
-            self.shared.writer.send(Job::Refresh {
+            self.writer.send(Job::Refresh {
                 folder: Some(folder.to_owned()),
                 paths: paths.to_vec(),
             });
         }
         if !gone.is_empty() {
-            self.shared.writer.send(Job::Gone(gone));
+            self.writer.send(Job::Gone(gone));
         }
         Ok(())
     }
@@ -224,13 +215,12 @@ impl Library {
         drop(unavailable);
         // Its demos show or hide
         if changed {
-            self.shared.revision.send_modify(|revision| *revision += 1);
+            self.revision.send_modify(|revision| *revision += 1);
         }
     }
 
     fn unavailable(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.shared
-            .unavailable
+        self.unavailable
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -250,6 +240,10 @@ impl Library {
         now: i64,
         plays: Option<&HashMap<Fingerprint, PlayStats>>,
     ) -> Result<SearchResult> {
+        // It matches nothing, nor is anything unknown to it
+        if query.has_errors() {
+            return Ok(SearchResult::default());
+        }
         let query = query.at(now);
         let unavailable = self.unavailable().clone();
         let folder_index: HashMap<&str, usize> = folders
@@ -316,6 +310,28 @@ impl Library {
     pub fn known_values(&self, folders: &[String]) -> Result<KnownValues> {
         let folders = self.available(folders);
         self.read(|connection| known_values(connection, &folders))
+    }
+
+    /// The tags of the demos of the available ones of `folders`, for the tag pickers: what
+    /// [`Self::known_values`] has as `tags`, without reading the rest
+    ///
+    /// # Errors
+    /// If the library can't be read
+    pub fn known_tags(&self, folders: &[String]) -> Result<Vec<String>> {
+        let folders = self.available(folders);
+        self.read(|connection| {
+            let mut tags = HashSet::new();
+            let mut statement =
+                connection.prepare_cached("SELECT tags FROM demos WHERE folder = ?1")?;
+            for folder in folders {
+                let mut rows = statement.query([folder])?;
+                while let Some(row) = rows.next()? {
+                    let json: String = row.get(0)?;
+                    tags.extend(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default());
+                }
+            }
+            Ok(tags.into_iter().collect())
+        })
     }
 
     /// The ones of `folders` that the last scan of each didn't find unavailable
@@ -385,7 +401,7 @@ impl Library {
         demos.sort_unstable_by_key(|&(_, _, mtime)| std::cmp::Reverse(mtime));
         Ok(demos
             .into_iter()
-            .map(|(path, _, mtime)| (PathBuf::from(path), time_of(mtime)))
+            .map(|(path, _, mtime)| (PathBuf::from(path), db::time_of(mtime)))
             .collect())
     }
 
@@ -422,7 +438,7 @@ impl Library {
         version: String,
     ) -> mpsc::Receiver<()> {
         let path = path.to_string_lossy().into_owned();
-        self.shared.writer.send_and_tell(Job::Parsed {
+        self.writer.send_and_tell(Job::Parsed {
             path,
             stamp,
             summary,
@@ -438,7 +454,7 @@ impl Library {
         version: String,
     ) -> mpsc::Receiver<()> {
         let path = path.to_string_lossy().into_owned();
-        self.shared.writer.send_and_tell(Job::Failed {
+        self.writer.send_and_tell(Job::Failed {
             path,
             stamp,
             version,
@@ -448,7 +464,7 @@ impl Library {
     /// Reads the demo at `path` again, as after the app changed its tags or events. A demo the
     /// library doesn't have is left to the next scan.
     pub(crate) fn refresh(&self, path: &str) -> mpsc::Receiver<()> {
-        self.shared.writer.send_and_tell(Job::Refresh {
+        self.writer.send_and_tell(Job::Refresh {
             folder: None,
             paths: vec![path.to_owned()],
         })
@@ -456,7 +472,7 @@ impl Library {
 
     /// Moves the demo at `from` to `to`, with its players, after the app renamed it
     pub(crate) fn renamed(&self, from: &str, to: &str) -> mpsc::Receiver<()> {
-        self.shared.writer.send(Job::Renamed {
+        self.writer.send(Job::Renamed {
             from: from.to_owned(),
             to: to.to_owned(),
         });
@@ -465,39 +481,34 @@ impl Library {
 
     /// Removes the demo at `path`, after the app deleted it
     pub(crate) fn deleted(&self, path: &str) -> mpsc::Receiver<()> {
-        self.shared
-            .writer
-            .send_and_tell(Job::Deleted(path.to_owned()))
+        self.writer.send_and_tell(Job::Deleted(path.to_owned()))
     }
 
     /// Removes the demos of `folder`, which the user removed from the library
     pub fn remove_folder(&self, folder: &str) {
-        self.shared
-            .writer
-            .send(Job::RemoveFolder(folder.to_owned()));
+        self.writer.send(Job::RemoveFolder(folder.to_owned()));
         self.unavailable().remove(folder);
     }
 
     /// Waits until every write asked for so far is done
+    #[cfg(test)]
     pub fn sync(&self) {
-        self.shared.writer.sync();
+        self.writer.sync();
     }
 
     /// Runs `read` with a connection for reading, which is kept for the next read
     fn read<T>(&self, read: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Result<T> {
         let connection = self
-            .shared
             .readers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop();
         let mut connection = match connection {
             Some(connection) => connection,
-            None => db::connect(&self.shared.path)?,
+            None => db::connect(&self.path)?,
         };
         let result = read(&mut connection);
-        self.shared
-            .readers
+        self.readers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(connection);
@@ -510,13 +521,6 @@ fn open_at(path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(parent)?;
     }
     Ok(db::open(path)?)
-}
-
-fn time_of(nanos: i64) -> SystemTime {
-    match u64::try_from(nanos) {
-        Ok(after) => UNIX_EPOCH + Duration::from_nanos(after),
-        Err(_) => UNIX_EPOCH - Duration::from_nanos(nanos.unsigned_abs()),
-    }
 }
 
 /// A demo's stamp and its sidecar's, as the database keeps them

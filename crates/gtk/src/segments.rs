@@ -4,7 +4,7 @@ use fragbook_app::describe::{self, Align, Row, Segment};
 use fragbook_core::demo::analyser::Team;
 use gtk::prelude::*;
 
-use crate::images::Images;
+use crate::images::{Images, ThemedTexture};
 
 /// The CSS class of a team's colour
 pub const fn team_class(team: Team) -> &'static str {
@@ -37,15 +37,9 @@ pub fn render(content: &gtk::Box, row: &Row, images: &Images) {
             Segment::Player { name, team } => label(name, &[team_class(*team)]).upcast(),
             Segment::Team(team) => label(describe::team_name(*team), &[team_class(*team)]).upcast(),
             Segment::KillIcon(name) => {
-                // The icon keeps its own size
-                let icon = images.kill_icon(name);
-                let picture = gtk::Picture::builder()
-                    .can_shrink(false)
-                    .valign(gtk::Align::Center)
-                    .margin_start(4)
-                    .margin_end(4)
-                    .build();
-                picture.set_paintable(icon.as_ref());
+                let picture = ThemedTexture::picture(images.kill_icon(name).as_ref());
+                picture.set_margin_start(4);
+                picture.set_margin_end(4);
                 picture.upcast()
             }
             Segment::Killstreak(count) => {
@@ -55,12 +49,7 @@ pub fn render(content: &gtk::Box, row: &Row, images: &Images) {
                     .margin_start(4)
                     .build();
                 streak.append(&label(&count.to_string(), &["heading"]));
-                let icon = gtk::Picture::builder()
-                    .can_shrink(false)
-                    .valign(gtk::Align::Center)
-                    .build();
-                icon.set_paintable(images.killstreak_icon().as_ref());
-                streak.append(&icon);
+                streak.append(&ThemedTexture::picture(images.killstreak_icon().as_ref()));
                 streak.upcast()
             }
             Segment::Note { text, tooltip } => {

@@ -13,7 +13,7 @@
 //! completing in the middle of a search doesn't double it. A `-` or `NOT` before a word stays, and
 //! the keywords `AND`, `OR` and `NOT` complete to nothing.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt::Write as _};
 
 use fragbook_core::{
     library::KnownPlayer,
@@ -164,18 +164,32 @@ impl KnownValues {
         }
     }
 
-    /// The players whose SteamIDs start with `digits`, as the IDs to insert, at most `limit` of
-    /// them
-    fn players_by_id(&self, digits: &str, limit: usize) -> Vec<Offer<'_>> {
-        self.players
-            .iter()
-            .filter_map(|player| {
-                let id = player.value.steam_id.to_string();
-                id.starts_with(digits)
-                    .then_some((Cow::Owned(id), Some(&player.value)))
-            })
-            .take(limit)
-            .collect()
+    /// The players whose SteamIDs start with `digits`, as the IDs to insert, then the others
+    /// whose names contain `wanted`, `digits` folded, as their names, at most `limit` of them in
+    /// all. A player whose ID matches isn't offered by name too, as the labels would be the same.
+    fn players_by_id_or_name(&self, digits: &str, wanted: &str, limit: usize) -> Vec<Offer<'_>> {
+        let mut by_id = Vec::new();
+        let mut by_name = Vec::new();
+        let mut id = String::new();
+        // Until the IDs fill the list
+        for player in &self.players {
+            if by_id.len() >= limit {
+                break;
+            }
+            id.clear();
+            let _infallible = write!(id, "{}", player.value.steam_id);
+            if id.starts_with(digits) {
+                by_id.push((Cow::Owned(id.clone()), Some(&player.value)));
+            } else if by_name.len() < limit && player.folded.contains(wanted) {
+                by_name.push((
+                    Cow::Borrowed(player.value.name.as_str()),
+                    Some(&player.value),
+                ));
+            }
+        }
+        let left = limit.saturating_sub(by_id.len());
+        by_id.extend(by_name.into_iter().take(left));
+        by_id
     }
 }
 
@@ -259,26 +273,11 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
 
     // Digits may be the start of a SteamID, whose players go first, by their ID
     let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    let mut values = if digits && Field::from_name(name) == Some(Field::Player) {
-        known.players_by_id(&value, MAX_SUGGESTIONS)
+    let values = if digits && Field::from_name(name) == Some(Field::Player) {
+        known.players_by_id_or_name(&value, &wanted, MAX_SUGGESTIONS)
     } else {
-        Vec::new()
+        known.matching(name, &wanted, MAX_SUGGESTIONS)
     };
-    // Then by name, but not those offered by ID, whose labels would be the same
-    let by_id: Vec<u64> = values
-        .iter()
-        .filter_map(|(_inserted, player)| player.map(|player| player.steam_id))
-        .collect();
-    let left = MAX_SUGGESTIONS.saturating_sub(values.len());
-    values.extend(
-        known
-            .matching(name, &wanted, left + by_id.len())
-            .into_iter()
-            .filter(|(_inserted, player)| {
-                player.is_none_or(|player| !by_id.contains(&player.steam_id))
-            })
-            .take(left),
-    );
 
     // What's inserted: a player's name, not the SteamID3 that every label has
     values
@@ -437,6 +436,48 @@ mod tests {
         let suggestions = suggest("player:7656", None, &known);
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].query, "player:76561198000000000 ");
+    }
+
+    #[test]
+    fn test_players_by_id_go_before_those_by_name() {
+        let known = |by_id: u64| {
+            let players = (0..by_id)
+                .map(|n| KnownPlayer {
+                    name: format!("player {n}"),
+                    steam_id: 76_561_198_000_000_000 + n,
+                })
+                .chain([KnownPlayer {
+                    name: "7656 fan".into(),
+                    steam_id: 42,
+                }]);
+            KnownValues::new(
+                library::KnownValues {
+                    // The name first, which the IDs still go before
+                    players: players.rev().collect(),
+                    ..library::KnownValues::default()
+                },
+                Vec::new(),
+            )
+        };
+        let queries = |known: &KnownValues| -> Vec<String> {
+            suggest("player:7656", None, known)
+                .into_iter()
+                .map(|suggestion| suggestion.query)
+                .collect()
+        };
+
+        assert_eq!(
+            queries(&known(2)),
+            [
+                "player:76561198000000001 ",
+                "player:76561198000000000 ",
+                "player:\"7656 fan\" ",
+            ]
+        );
+        // The IDs fill the list
+        let all = queries(&known(60));
+        assert_eq!(all.len(), MAX_SUGGESTIONS);
+        assert!(all.iter().all(|query| query.starts_with("player:7656119")));
     }
 
     #[test]

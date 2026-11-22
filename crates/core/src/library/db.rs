@@ -73,13 +73,6 @@ pub(super) const ANALYSED: i64 = 1;
 /// `analysis` of a demo that couldn't be parsed
 pub(super) const FAILED: i64 = 2;
 
-/// Opens the database at `path`, making it again if it's damaged or of another version. Only the
-/// library's first connection does this: one opened later, while others use the database, mustn't
-/// delete it from under them (see [`connect`]).
-pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
-    open_or_recreate(path)
-}
-
 /// Another connection to the database at `path`, which [`open`] made
 pub(super) fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
@@ -87,9 +80,13 @@ pub(super) fn connect(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-/// Deletes the database's files only when SQLite says the database is damaged or isn't one: an
-/// error such as `SQLITE_BUSY` or an I/O error may come from another instance using it
-fn open_or_recreate(path: &Path) -> rusqlite::Result<Connection> {
+/// Opens the database at `path`, making it again if it's damaged or of another version. Only the
+/// library's first connection does this: one opened later, while others use the database, mustn't
+/// delete it from under them (see [`connect`]).
+///
+/// It deletes the database's files only when SQLite says the database is damaged or isn't one:
+/// an error such as `SQLITE_BUSY` or an I/O error may come from another instance using it.
+pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
     match open_at(path) {
         Err(error)
             if matches!(
@@ -98,18 +95,24 @@ fn open_or_recreate(path: &Path) -> rusqlite::Result<Connection> {
             ) =>
         {
             log::warn!("The library database is damaged, making it again: {error}");
-            for suffix in ["", "-wal", "-shm"] {
-                let mut file = path.as_os_str().to_owned();
-                file.push(suffix);
-                if let Err(error) = std::fs::remove_file(&file)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    log::warn!("Could not remove {}: {error}", Path::new(&file).display());
-                }
-            }
+            remove_files(path);
             open_at(path)
         }
         result => result,
+    }
+}
+
+/// Deletes the database at `path`, with its write-ahead log and shared memory, as far as they
+/// exist
+pub(super) fn remove_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        if let Err(error) = std::fs::remove_file(&file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("Could not remove {}: {error}", Path::new(&file).display());
+        }
     }
 }
 
@@ -153,15 +156,23 @@ fn prepare(mut connection: Connection) -> rusqlite::Result<Connection> {
 
 /// A modification time as the database keeps it: nanoseconds since the epoch, negative before it,
 /// saturating at what 64 bits hold
-pub(super) fn nanos(time: SystemTime) -> i64 {
+fn nanos(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
         Err(before) => i64::try_from(before.duration().as_nanos()).map_or(i64::MIN, |n| -n),
     }
 }
 
+/// The time that [`nanos`] keeps as `nanos`
+pub(super) fn time_of(nanos: i64) -> SystemTime {
+    match u64::try_from(nanos) {
+        Ok(after) => UNIX_EPOCH + Duration::from_nanos(after),
+        Err(_) => UNIX_EPOCH - Duration::from_nanos(nanos.unsigned_abs()),
+    }
+}
+
 /// A file's size as the database keeps it
-pub(super) fn size(bytes: u64) -> i64 {
+fn size(bytes: u64) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 

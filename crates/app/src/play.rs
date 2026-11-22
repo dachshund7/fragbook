@@ -71,14 +71,17 @@ impl PlayOption {
     }
 
     /// The name of the option in the settings file
-    pub(crate) const fn key(self) -> &'static str {
+    #[must_use]
+    pub const fn key(self) -> &'static str {
         match self {
             Self::Rcon => "rcon",
             Self::CopyCommand => "copyCommand",
         }
     }
 
-    pub(crate) fn from_key(key: &str) -> Option<Self> {
+    /// The option [`Self::key`] names
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
         [Self::Rcon, Self::CopyCommand]
             .into_iter()
             .find(|option| option.key() == key)
@@ -180,6 +183,22 @@ pub fn played_value(stats: &PlayStats, now: i64) -> String {
     }
 }
 
+/// What to say of a [`crate::request::Reply::PlayDemo`] that didn't play the demo or didn't
+/// record the play, if it didn't
+#[must_use]
+pub(crate) fn play_failure(
+    played: &Result<(), String>,
+    recorded: Option<&Result<(), String>>,
+) -> Option<String> {
+    match (played, recorded) {
+        (Err(error), _) => Some(format!("Could not play the demo: {error}")),
+        (Ok(()), Some(Err(error))) => Some(format!(
+            "Played, but the play couldn't be recorded: {error}"
+        )),
+        (Ok(()), Some(Ok(())) | None) => None,
+    }
+}
+
 /// What to say of a [`crate::request::Reply::Marked`] that didn't mark every demo, if it didn't
 #[must_use]
 pub fn mark_failure(
@@ -250,14 +269,14 @@ impl PlayButton {
     }
 
     /// A click on `option`, which the caller makes the preferred option whatever this returns. It
-    /// returns the option to run, if it can run.
-    pub const fn click(&mut self, option: PlayOption, connected: bool) -> Option<PlayOption> {
+    /// returns whether the option is to run.
+    pub const fn click(&mut self, option: PlayOption, connected: bool) -> bool {
         if matches!(self.state, PlayState::Running) || !option.is_available(connected) {
-            return None;
+            return false;
         }
 
         self.state = PlayState::Running;
-        Some(option)
+        true
     }
 
     /// The option clicked has run, at `now`
@@ -414,7 +433,7 @@ mod tests {
     fn test_unavailable_option_doesnt_run() {
         let mut button = PlayButton::default();
 
-        assert_eq!(button.click(PlayOption::Rcon, false), None);
+        assert!(!button.click(PlayOption::Rcon, false));
         assert_eq!(button.state(), PlayState::Ready);
         assert!(!button.is_enabled(PlayOption::Rcon, false));
         assert!(button.is_enabled(PlayOption::CopyCommand, false));
@@ -425,12 +444,9 @@ mod tests {
         let mut button = PlayButton::default();
         let start = Instant::now();
 
-        assert_eq!(
-            button.click(PlayOption::CopyCommand, false),
-            Some(PlayOption::CopyCommand)
-        );
+        assert!(button.click(PlayOption::CopyCommand, false));
         // Nothing else runs meanwhile
-        assert_eq!(button.click(PlayOption::CopyCommand, false), None);
+        assert!(!button.click(PlayOption::CopyCommand, false));
         assert!(!button.is_menu_enabled());
 
         button.finished(false, start);

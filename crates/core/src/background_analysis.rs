@@ -224,17 +224,8 @@ impl BackgroundAnalysis {
     /// before: the library asks only for the demos whose analysis it still lacks, which may be
     /// because a parse finished before the scan had the demo as it is now.
     pub fn enqueue_library(&self, demos: Vec<(PathBuf, SystemTime)>) {
-        let mut state = self.shared.state();
-        let added = state.enqueue_library(demos, SystemTime::now(), Instant::now());
-        if added {
-            state.revision += 1;
-        }
-        drop(state);
-
-        if added {
-            self.shared.wake.notify_all();
-            self.shared.progress_changed.notify_all();
-        }
+        self.shared
+            .enqueue_with(|state, now, instant| state.enqueue_library(demos, now, instant));
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -294,8 +285,13 @@ impl Shared {
 
     /// Queues the demos, given with their mtimes, that weren't queued before
     fn enqueue<'a>(&self, dir_path: &Path, demos: impl Iterator<Item = (&'a Path, SystemTime)>) {
+        self.enqueue_with(|state, now, instant| state.enqueue(dir_path, demos, now, instant));
+    }
+
+    /// Queues demos through `enqueue`, which says whether it added any, at the current time
+    fn enqueue_with(&self, enqueue: impl FnOnce(&mut State, SystemTime, Instant) -> bool) {
         let mut state = self.state();
-        let added = state.enqueue(dir_path, demos, SystemTime::now(), Instant::now());
+        let added = enqueue(&mut state, SystemTime::now(), Instant::now());
         if added {
             state.revision += 1;
         }

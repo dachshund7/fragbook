@@ -305,7 +305,7 @@ fn show_played(icon: &gtk::Image, plays: &PlayStats, now: u64) {
 }
 
 /// The time in seconds since the Unix epoch, as `Demo::birthtime` counts it
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -502,30 +502,21 @@ impl LibraryView {
         });
 
         let bar = Rc::new(Cell::new(BarLayout::default()));
-        match adw::BreakpointCondition::parse(NARROW_BAR) {
-            Ok(condition) => {
-                let breakpoint = adw::Breakpoint::new(condition);
-                for narrow in [true, false] {
-                    let page = page.downgrade();
-                    let bar = Rc::clone(&bar);
-                    let set = move |_breakpoint: &adw::Breakpoint| {
-                        bar.set(BarLayout {
-                            narrow,
-                            ..bar.get()
-                        });
-                        if let Some(page) = page.upgrade() {
-                            lay_out_bar(&page, bar.get());
-                        }
-                    };
-                    if narrow {
-                        breakpoint.connect_apply(set);
-                    } else {
-                        breakpoint.connect_unapply(set);
-                    }
+        let follow = {
+            let page = page.downgrade();
+            let bar = Rc::clone(&bar);
+            move |narrow| {
+                bar.set(BarLayout {
+                    narrow,
+                    ..bar.get()
+                });
+                if let Some(page) = page.upgrade() {
+                    lay_out_bar(&page, bar.get());
                 }
-                imp.breakpoint_bin.add_breakpoint(breakpoint);
             }
-            Err(error) => log::error!("Bad breakpoint condition {NARROW_BAR:?}: {error}"),
+        };
+        if let Some(breakpoint) = crate::breakpoint::narrow(NARROW_BAR, follow) {
+            imp.breakpoint_bin.add_breakpoint(breakpoint);
         }
         lay_out_bar(&page, bar.get());
 
@@ -613,8 +604,8 @@ impl LibraryView {
             self.store.remove_all();
             self.shown = Arc::new([]);
         }
-        // The model keeps the `Arc` of a list that didn't change
-        if !Arc::ptr_eq(&self.shown, list.listed()) && self.shown != *list.listed() {
+        // The model keeps the `Arc` of a list that didn't change, so another one did
+        if !Arc::ptr_eq(&self.shown, list.listed()) {
             splice(&self.store, &self.shown, list.listed());
             self.shown = Arc::clone(list.listed());
             // New items start unselected

@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -21,7 +20,7 @@ use crate::{
     parsed_demo_cache::ParsedDemoCache,
     plays::PlayStats,
     search::Query,
-    tests::{TEST_DEMO, make_old, set_modified},
+    tests::{make_old, set_modified, test_demo_header},
 };
 
 const WATSON: &str = "76561197960278073";
@@ -48,12 +47,7 @@ impl Fixture {
     /// A demo of the folder: the fixture demo's header, which is all the library reads of it
     fn demo(&self, name: &str) -> String {
         let path = Path::new(&self.folder).join(name);
-        let mut header = vec![0; 4096];
-        fs::File::open(TEST_DEMO)
-            .unwrap()
-            .read_exact(&mut header)
-            .unwrap();
-        fs::write(&path, header).unwrap();
+        fs::write(&path, test_demo_header()).unwrap();
         make_old(&path);
         path.to_str().unwrap().to_owned()
     }
@@ -507,6 +501,13 @@ fn test_known_values() {
         .unwrap();
     assert_eq!(known.maps, ["cp_process_f5"]);
     assert_eq!(known.tags, ["pub"]);
+    assert_eq!(
+        fixture
+            .library
+            .known_tags(std::slice::from_ref(&fixture.folder))
+            .unwrap(),
+        ["pub"]
+    );
     assert_eq!(known.events, ["general"]);
     assert!(
         known
@@ -554,7 +555,7 @@ fn test_a_library_that_cant_be_opened_is_temporary() {
     let file = dir.path().join("file");
     fs::write(&file, "").unwrap();
     let library = Library::open(&file.join("library.db"), dir.path()).unwrap();
-    let temporary: PathBuf = library.shared.path.clone();
+    let temporary: PathBuf = library.path.clone();
     assert_eq!(temporary.parent(), Some(dir.path()));
 }
 

@@ -391,12 +391,8 @@ impl Library {
                 Vec::new()
             }
             Msg::Open(path) => vec![Command::Push(Route::Details(path))],
-            Msg::Play(path) => vec![match play::playdemo_command(&path) {
-                Ok(_command) => Command::Request(Request::PlayDemo { path }),
-                Err(error) => Command::Ui(UiEffect::Notify(format!(
-                    "Could not play the demo: {error}"
-                ))),
-            }],
+            // `Services` refuses a path TF2 can't play, and the reply says why
+            Msg::Play(path) => vec![Command::Request(Request::PlayDemo { path })],
             Msg::MarkPlayed { path, played } => vec![Command::Request(Request::MarkPlayed {
                 paths: vec![path],
                 played,
@@ -481,16 +477,10 @@ impl Library {
             }
             Reply::PlayDemo {
                 played, recorded, ..
-            } => match (played, recorded) {
-                (Err(error), _) => vec![Command::Ui(UiEffect::Notify(format!(
-                    "Could not play the demo: {error}"
-                )))],
-                (Ok(()), Some(Err(error))) => vec![Command::Ui(UiEffect::Notify(format!(
-                    "Played, but the play couldn't be recorded: {error}"
-                )))],
+            } => match play::play_failure(&played, recorded.as_ref()) {
+                Some(failure) => vec![Command::Ui(UiEffect::Notify(failure))],
                 // At once, rather than when the play history's change searches again
-                (Ok(()), Some(Ok(()))) => self.load(now),
-                (Ok(()), None) => Vec::new(),
+                None => self.load(now),
             },
             Reply::Marked { played, result } => {
                 let mut commands = self.load(now);
@@ -530,12 +520,7 @@ impl Library {
     /// last one
     pub fn library_changed(&mut self, now: Instant) {
         self.known_stale = true;
-        if self.refresh_due.is_none() {
-            let earliest = self
-                .last_search
-                .map_or(now, |last| (last + REFRESH_INTERVAL).max(now));
-            self.refresh_due = Some(earliest);
-        }
+        self.plays_changed(now);
     }
 
     /// The play history changed: the search runs again, as for the library's changes, to show

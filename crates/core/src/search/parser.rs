@@ -77,6 +77,13 @@ fn operator(start: &str) -> Option<(&'static str, Op)> {
         .find(|(prefix, _op)| start.starts_with(prefix))
 }
 
+/// Whether a field's value written as `value`, without quotes, would start with an operator
+/// rather than be compared with one, for completions that quote such a value
+#[must_use]
+pub fn starts_with_operator(value: &str) -> bool {
+    operator(value).is_some()
+}
+
 /// A field's term as it's typed, as the search reads it, for completions
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedTerm<'a> {

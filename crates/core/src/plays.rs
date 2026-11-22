@@ -137,7 +137,7 @@ impl PlayStats {
 }
 
 /// The play history in a database file, with the thread that writes it
-pub struct Plays {
+pub(crate) struct Plays {
     path: PathBuf,
     /// `None` only once it's dropped
     writer: Option<mpsc::Sender<Envelope>>,

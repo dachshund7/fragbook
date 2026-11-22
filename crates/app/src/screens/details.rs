@@ -195,18 +195,52 @@ enum Write {
     Reloading,
 }
 
+/// What one of the page's loads brought, once it arrived or failed, and the generation of the
+/// last one asked for, which its reply carries: a reply to an older one is dropped
+#[derive(Debug)]
+struct Load<T> {
+    generation: u64,
+    value: Option<Result<T, String>>,
+}
+
+impl<T> Load<T> {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            value: None,
+        }
+    }
+
+    /// Asks for another load, keeping what shows until it answers, and returns its generation
+    const fn start(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    /// Whether a reply of `generation` answers the last load asked for
+    const fn is_current(&self, generation: u64) -> bool {
+        generation == self.generation
+    }
+
+    const fn get(&self) -> Option<&Result<T, String>> {
+        self.value.as_ref()
+    }
+
+    /// The value, if it loaded
+    fn loaded(&self) -> Option<&T> {
+        self.value.as_ref()?.as_ref().ok()
+    }
+}
+
 #[derive(Debug)]
 pub struct Details {
     path: String,
-    /// Of the last load of the header data
-    generation: u64,
-    /// Of the last load of the parse
-    summary_generation: u64,
-    demo: Option<Result<Arc<Demo>, String>>,
-    summary: Option<Result<Arc<GameSummary>, String>>,
-    /// Of the last load of the play stats
-    plays_generation: u64,
-    plays: Option<Result<PlayStats, String>>,
+    /// The header data
+    demo: Load<Arc<Demo>>,
+    /// The parse
+    summary: Load<Arc<GameSummary>>,
+    /// The play stats
+    plays: Load<PlayStats>,
     tab: Tab,
     player: Option<UserId>,
     scoreboard: ScoreboardTab,
@@ -228,12 +262,9 @@ impl Details {
     pub fn new(path: String) -> (Self, Vec<Command>) {
         let mut details = Self {
             path,
-            generation: 0,
-            summary_generation: 0,
-            demo: None,
-            summary: None,
-            plays_generation: 0,
-            plays: None,
+            demo: Load::new(),
+            summary: Load::new(),
+            plays: Load::new(),
             tab: Tab::default(),
             player: None,
             scoreboard: ScoreboardTab::default(),
@@ -259,19 +290,19 @@ impl Details {
     /// The header data, once it arrived or failed
     #[must_use]
     pub const fn demo(&self) -> Option<&Result<Arc<Demo>, String>> {
-        self.demo.as_ref()
+        self.demo.get()
     }
 
     /// The parse, once it arrived or failed
     #[must_use]
     pub const fn summary(&self) -> Option<&Result<Arc<GameSummary>, String>> {
-        self.summary.as_ref()
+        self.summary.get()
     }
 
     /// What the play history knows of the demo, once it arrived or failed
     #[must_use]
     pub const fn plays(&self) -> Option<&Result<PlayStats, String>> {
-        self.plays.as_ref()
+        self.plays.get()
     }
 
     #[must_use]
@@ -358,13 +389,11 @@ impl Details {
     }
 
     fn loaded_demo(&self) -> Option<&Arc<Demo>> {
-        self.demo.as_ref().and_then(|demo| demo.as_ref().ok())
+        self.demo.loaded()
     }
 
     fn loaded_summary(&self) -> Option<&Arc<GameSummary>> {
-        self.summary
-            .as_ref()
-            .and_then(|summary| summary.as_ref().ok())
+        self.summary.loaded()
     }
 
     /// A player of the parse, if it loaded
@@ -513,17 +542,17 @@ impl Details {
     /// A reply to one of the page's requests
     pub fn reply(&mut self, reply: Reply, now: Instant) -> Vec<Command> {
         match reply {
-            Reply::Demo { generation, result } if generation == self.generation => {
+            Reply::Demo { generation, result } if self.demo.is_current(generation) => {
                 if let Err(error) = &result {
                     log::error!("Could not read {}: {error}", self.path);
                 }
-                self.demo = Some(result);
+                self.demo.value = Some(result);
                 // Read after the change, so the next one starts from what's on disk
                 if self.write == Write::Reloading {
                     self.write = Write::Idle;
                 }
             }
-            Reply::Details { generation, result } if generation == self.summary_generation => {
+            Reply::Details { generation, result } if self.summary.is_current(generation) => {
                 match &result {
                     Ok(summary) => {
                         if self.player.is_none() {
@@ -533,7 +562,7 @@ impl Details {
                     }
                     Err(error) => log::error!("Could not analyse {}: {error}", self.path),
                 }
-                self.summary = Some(result);
+                self.summary.value = Some(result);
                 self.filter_highlights();
             }
             Reply::KnownTags(known) => self.tag_picker.set_known_tags(known),
@@ -551,29 +580,23 @@ impl Details {
             Reply::EventsSet { path, result } if path == self.path => {
                 return self.events_set(result);
             }
-            Reply::PlayStats { generation, result } if generation == self.plays_generation => {
+            Reply::PlayStats { generation, result } if self.plays.is_current(generation) => {
                 if let Err(error) = &result {
                     log::error!("Could not read the plays of {}: {error}", self.path);
                 }
-                self.plays = Some(result);
+                self.plays.value = Some(result);
             }
             Reply::PlayDemo {
                 played, recorded, ..
             } => {
                 self.play.finished(played.is_ok(), now);
-                return match (played, recorded) {
-                    (Err(error), _) => {
-                        log::error!("Could not play {}: {error}", self.path);
-                        vec![Command::Ui(UiEffect::Notify(format!(
-                            "Could not play the demo: {error}"
-                        )))]
-                    }
-                    (Ok(()), Some(Err(error))) => vec![Command::Ui(UiEffect::Notify(format!(
-                        "Played, but the play couldn't be recorded: {error}"
-                    )))],
+                if let Err(error) = &played {
+                    log::error!("Could not play {}: {error}", self.path);
+                }
+                return match play::play_failure(&played, recorded.as_ref()) {
+                    Some(failure) => vec![Command::Ui(UiEffect::Notify(failure))],
                     // At once, rather than when the play history's change reads them again
-                    (Ok(()), Some(Ok(()))) => self.load_plays(),
-                    (Ok(()), None) => Vec::new(),
+                    None => self.load_plays(),
                 };
             }
             Reply::PlayRecorded { result, .. } => {
@@ -628,10 +651,9 @@ impl Details {
 
     fn load_all(&mut self) -> Vec<Command> {
         let mut commands = self.load_demo();
-        self.summary = None;
-        self.summary_generation += 1;
+        self.summary.value = None;
         commands.push(Command::Request(Request::Details {
-            generation: self.summary_generation,
+            generation: self.summary.start(),
             path: self.path.clone(),
         }));
         commands.extend(self.load_plays());
@@ -641,10 +663,8 @@ impl Details {
 
     /// Reloads the header data, keeping what shows meanwhile
     fn load_demo(&mut self) -> Vec<Command> {
-        self.generation += 1;
-
         vec![Command::Request(Request::Demo {
-            generation: self.generation,
+            generation: self.demo.start(),
             path: self.path.clone(),
         })]
     }
@@ -652,10 +672,8 @@ impl Details {
     /// Reloads the play stats, keeping what shows meanwhile. They go by the demo's content, so a
     /// rename doesn't change them.
     fn load_plays(&mut self) -> Vec<Command> {
-        self.plays_generation += 1;
-
         vec![Command::Request(Request::PlayStats {
-            generation: self.plays_generation,
+            generation: self.plays.start(),
             path: self.path.clone(),
         })]
     }
@@ -694,9 +712,9 @@ impl Details {
             )));
         }
 
-        let Some(option) = self.play.click(option, context.rcon.is_connected()) else {
+        if !self.play.click(option, context.rcon.is_connected()) {
             return commands;
-        };
+        }
         let command = match play::playdemo_command(&self.path) {
             Ok(command) => command,
             Err(error) => {

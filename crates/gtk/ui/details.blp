@@ -261,8 +261,11 @@ template $FragbookDetailsPage: Adw.NavigationPage {
                     action-name: "details.rename";
                   }
 
+                  // It follows the header bar's, which the page sets, but for the popover,
+                  // which goes with the button that shows
                   Gtk.MenuButton narrow_tags_button {
                     tooltip-text: "Tags";
+                    sensitive: bind tags_button.sensitive;
 
                     child: Gtk.Box {
                       spacing: 4;
@@ -271,7 +274,9 @@ template $FragbookDetailsPage: Adw.NavigationPage {
                         icon-name: "tag-symbolic";
                       }
 
-                      Gtk.Label narrow_tag_count {}
+                      Gtk.Label {
+                        label: bind tag_count.label;
+                      }
                     };
                   }
 

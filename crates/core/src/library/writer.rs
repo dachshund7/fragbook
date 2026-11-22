@@ -71,7 +71,6 @@ struct Envelope {
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The way to the writer's thread
-#[derive(Clone)]
 pub(super) struct Writer {
     sender: mpsc::Sender<Envelope>,
 }

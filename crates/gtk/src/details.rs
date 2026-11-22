@@ -1,11 +1,6 @@
 //! The details of one demo: the header, the demo's data, the play button, and the tabs
 
-use std::{
-    cell::Cell,
-    rc::Rc,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
@@ -27,7 +22,7 @@ use gtk::{gio, glib};
 use crate::{
     alert::{Alert, Appearance},
     dialogs::{self, DemoDialog},
-    images::Images,
+    images::{Images, ThemedTexture},
     players_tab::{Players, PlayersTab},
     rendering::Rendering,
     timeline_tab::{Timeline, TimelineTab},
@@ -62,8 +57,6 @@ mod imp {
         pub narrow_actions: gtk::TemplateChild<gtk::Box>,
         #[template_child]
         pub narrow_tags_button: gtk::TemplateChild<gtk::MenuButton>,
-        #[template_child]
-        pub narrow_tag_count: gtk::TemplateChild<gtk::Label>,
         #[template_child]
         pub tag_count: gtk::TemplateChild<gtk::Label>,
         #[template_child]
@@ -140,14 +133,6 @@ fn tab_of(name: &str) -> Option<Tab> {
     [Tab::Players, Tab::Bookmarks, Tab::Timeline]
         .into_iter()
         .find(|tab| tab_name(*tab) == name)
-}
-
-/// The action target of a play option
-const fn option_name(option: PlayOption) -> &'static str {
-    match option {
-        PlayOption::Rcon => "rcon",
-        PlayOption::CopyCommand => "copy",
-    }
 }
 
 /// A tab's halves that wait for the parse
@@ -373,7 +358,6 @@ impl DetailsView {
         }
         let loaded = matches!(details.demo(), Some(Ok(_)));
         imp.tags_button.set_sensitive(loaded);
-        imp.narrow_tags_button.set_sensitive(loaded);
         // The Rename button and the Delete menu item follow their actions
         for name in ["rename", "delete"] {
             if let Some(action) = self
@@ -491,12 +475,7 @@ impl DetailsView {
                     gtk::Image::from_icon_name("bookmark-new-symbolic").upcast()
                 }
                 DemoEventType::Killstreak => {
-                    let picture = gtk::Picture::builder()
-                        .can_shrink(false)
-                        .valign(gtk::Align::Center)
-                        .build();
-                    picture.set_paintable(self.images.killstreak_icon().as_ref());
-                    picture.upcast()
+                    ThemedTexture::picture(self.images.killstreak_icon().as_ref()).upcast()
                 }
             };
             row.add_prefix(&prefix);
@@ -526,11 +505,7 @@ impl DetailsView {
 
     /// When the demo was last played, once the play history has said
     fn render_played(&self, details: &Details) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| {
-                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
-            });
+        let now = i64::try_from(crate::library::unix_now()).unwrap_or(i64::MAX);
         let (text, tooltip) = match details.plays() {
             None => (String::new(), None),
             Some(Ok(stats)) => (play::played_value(stats, now), None),
@@ -585,10 +560,7 @@ impl DetailsView {
         let other = preferred.other();
         let menu = gio::Menu::new();
         let item = gio::MenuItem::new(Some(other.label()), None);
-        item.set_action_and_target_value(
-            Some("details.play"),
-            Some(&option_name(other).to_variant()),
-        );
+        item.set_action_and_target_value(Some("details.play"), Some(&other.key().to_variant()));
         menu.append_item(&item);
         // The mark that changes something, or both while the play history hasn't said
         let marks = gio::Menu::new();
@@ -674,21 +646,7 @@ impl DetailsView {
                 )
         );
         if !keep {
-            match self.dialog.take() {
-                Some(DialogView::Demo(dialog)) => {
-                    let mut dialog = Some(dialog);
-                    dialogs::render_demo_dialog(
-                        &mut dialog,
-                        None,
-                        false,
-                        &parent,
-                        &self.send_dialog,
-                    );
-                }
-                Some(DialogView::Bookmark(view)) => view.alert.force_close(),
-                Some(DialogView::DeleteBookmark(alert)) => alert.force_close(),
-                None => {}
-            }
+            self.close_dialogs();
         }
 
         match model {
@@ -806,7 +764,6 @@ fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32,
         .set_confirm_enabled(dialog.can_save(num_ticks) && !writing);
 }
 
-/// Installs the page's `details.*` actions, and returns them
 /// Below this width the page has its narrow layout. The wide one needs about 635 pixels at the
 /// default text size, for its thumbnail beside the info; `sp` grows with the text.
 const NARROW_PAGE: &str = "max-width: 720sp";
@@ -816,14 +773,34 @@ const NARROW_PAGE: &str = "max-width: 720sp";
 /// the tabs' narrow switcher, and the tabs' own narrow layouts
 fn add_breakpoint(page: &DetailsPage, players: &PlayersTab, timeline: &TimelineTab) {
     let imp = page.imp();
-    let condition = match adw::BreakpointCondition::parse(NARROW_PAGE) {
-        Ok(condition) => condition,
-        Err(error) => {
-            log::error!("Bad breakpoint condition {NARROW_PAGE:?}: {error}");
-            return;
+    let follow = {
+        let page = page.downgrade();
+        let players = players.downgrade();
+        let timeline = timeline.downgrade();
+        move |narrow| {
+            if let Some(players) = players.upgrade() {
+                players.set_narrow(narrow);
+            }
+            if let Some(timeline) = timeline.upgrade() {
+                timeline.set_narrow(narrow);
+            }
+            // The tag picker goes with the button that shows
+            let Some(page) = page.upgrade() else {
+                return;
+            };
+            let imp = page.imp();
+            let (from, to) = if narrow {
+                (&imp.tags_button, &imp.narrow_tags_button)
+            } else {
+                (&imp.narrow_tags_button, &imp.tags_button)
+            };
+            from.set_popover(None::<&gtk::Popover>);
+            to.set_popover(Some(&*imp.tags_popover));
         }
     };
-    let breakpoint = adw::Breakpoint::new(condition);
+    let Some(breakpoint) = crate::breakpoint::narrow(NARROW_PAGE, follow) else {
+        return;
+    };
     let hidden = false.to_value();
     for widget in [
         imp.thumbnail_stack.upcast_ref::<gtk::Widget>(),
@@ -844,47 +821,15 @@ fn add_breakpoint(page: &DetailsPage, players: &PlayersTab, timeline: &TimelineT
         "policy",
         Some(&adw::ViewSwitcherPolicy::Narrow.to_value()),
     );
-
-    for narrow in [true, false] {
-        let page = page.downgrade();
-        let players = players.downgrade();
-        let timeline = timeline.downgrade();
-        let follow = move |_breakpoint: &adw::Breakpoint| {
-            if let Some(players) = players.upgrade() {
-                players.set_narrow(narrow);
-            }
-            if let Some(timeline) = timeline.upgrade() {
-                timeline.set_narrow(narrow);
-            }
-            // The tag picker goes with the button that shows
-            let Some(page) = page.upgrade() else {
-                return;
-            };
-            let imp = page.imp();
-            let (from, to) = if narrow {
-                (&imp.tags_button, &imp.narrow_tags_button)
-            } else {
-                (&imp.narrow_tags_button, &imp.tags_button)
-            };
-            from.set_popover(None::<&gtk::Popover>);
-            to.set_popover(Some(&*imp.tags_popover));
-        };
-        if narrow {
-            breakpoint.connect_apply(follow);
-        } else {
-            breakpoint.connect_unapply(follow);
-        }
-    }
     imp.breakpoint_bin.add_breakpoint(breakpoint);
 }
 
-/// The number of the demo's tags, on the tag button of either layout
+/// The number of the demo's tags, on the tag button, which the narrow layout's follows
 fn set_tag_count(imp: &imp::DetailsPage, count: usize) {
-    let count = count.to_string();
-    imp.tag_count.set_label(&count);
-    imp.narrow_tag_count.set_label(&count);
+    imp.tag_count.set_label(&count.to_string());
 }
 
+/// Installs the page's `details.*` actions, and returns them
 fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) -> gio::SimpleActionGroup {
     let actions = gio::SimpleActionGroup::new();
 
@@ -941,11 +886,9 @@ fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) -> gio::SimpleActionG
     play.connect_activate({
         let send = Rc::clone(send);
         move |_action, parameter| {
-            let option = parameter.and_then(String::from_variant).and_then(|name| {
-                [PlayOption::Rcon, PlayOption::CopyCommand]
-                    .into_iter()
-                    .find(|option| option_name(*option) == name)
-            });
+            let option = parameter
+                .and_then(String::from_variant)
+                .and_then(|key| PlayOption::from_key(&key));
             if let Some(option) = option {
                 send(Msg::Play(option));
             }

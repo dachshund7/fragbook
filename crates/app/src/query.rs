@@ -24,8 +24,8 @@ pub fn quote_value(value: &str) -> String {
         || value
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '"'))
-        || value.starts_with(['<', '>', '=', ':'])
-        || value.starts_with("!=");
+        || value.starts_with(':')
+        || fragbook_core::search::starts_with_operator(value);
     if !needs_quotes {
         return value.to_owned();
     }

@@ -185,4 +185,14 @@ impl ThemedTexture {
         themed.imp().size.set(size);
         themed
     }
+
+    /// A picture of `icon` at its own size, centred vertically, or an empty one without it
+    pub fn picture(icon: Option<&Self>) -> gtk::Picture {
+        let picture = gtk::Picture::builder()
+            .can_shrink(false)
+            .valign(gtk::Align::Center)
+            .build();
+        picture.set_paintable(icon);
+        picture
+    }
 }

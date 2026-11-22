@@ -432,6 +432,15 @@ impl Backend {
         tokio::task::spawn_blocking(move || library.known_values(&folders)).await?
     }
 
+    /// The tags of the demos of the library's `folders`, for the native apps' tag pickers
+    ///
+    /// # Errors
+    /// If there's no library, or it can't be read
+    pub async fn known_tags(&self, folders: Vec<String>) -> Result<Vec<String>> {
+        let library = Arc::clone(&self.library()?.library);
+        tokio::task::spawn_blocking(move || library.known_tags(&folders)).await?
+    }
+
     /// Removes the demos of the folder at `path` from the library and from background analysis's
     /// queue, as the user removed it. It waits for a scan that's running, which could otherwise
     /// write the folder's demos again after. Nothing without a library.
@@ -556,7 +565,7 @@ fn clean_up_in_background(game_summaries: Arc<GameSummaries>) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Read};
+    use std::fs;
 
     use super::Backend;
     use crate::{
@@ -564,7 +573,7 @@ mod tests {
         library::Folder,
         plays::PlayMethod,
         search::Query,
-        tests::{TEST_DEMO, make_old, runtime},
+        tests::{make_old, runtime, test_demo_header},
     };
 
     /// A folder of demos `a.dem` and `b.dem`, which are two recordings, and a backend with a
@@ -573,11 +582,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("demos");
         fs::create_dir(&folder).unwrap();
-        let mut header = vec![0; 4096];
-        fs::File::open(TEST_DEMO)
-            .unwrap()
-            .read_exact(&mut header)
-            .unwrap();
+        let mut header = test_demo_header();
         for name in ["a.dem", "b.dem"] {
             header.push(0);
             fs::write(folder.join(name), &header).unwrap();
@@ -688,11 +693,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("demos");
         fs::create_dir(&folder).unwrap();
-        let mut header = vec![0; 4096];
-        fs::File::open(TEST_DEMO)
-            .unwrap()
-            .read_exact(&mut header)
-            .unwrap();
+        let header = test_demo_header();
         for name in ["a.dem", "b.dem"] {
             fs::write(folder.join(name), &header).unwrap();
             make_old(&folder.join(name));

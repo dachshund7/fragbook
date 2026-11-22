@@ -16,6 +16,8 @@ mod alert;
 #[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
+mod breakpoint;
+#[cfg(target_os = "linux")]
 mod class_bar;
 #[cfg(target_os = "linux")]
 mod demo_item;

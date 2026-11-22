@@ -16,6 +16,19 @@ use crate::{
 /// The real POV demo that tests parse, relative to `crates/core/`
 pub const TEST_DEMO: &str = "src/tests/data/demos/test_demo.dem";
 
+/// The first 4096 bytes of [`TEST_DEMO`], which hold its header: all that a listing, the library
+/// and a fingerprint read of a demo
+pub fn test_demo_header() -> Vec<u8> {
+    use std::io::Read;
+
+    let mut header = vec![0; 4096];
+    fs::File::open(TEST_DEMO)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    header
+}
+
 /// How old the demos of a [`SummariesFixture`] are: old enough for background analysis
 pub const DEMO_AGE: Duration = Duration::from_hours(1);
 
@@ -162,14 +175,9 @@ fn test_fingerprint_is_stable() {
 #[test]
 fn test_fingerprint_is_of_the_content() {
     use crate::demo::read_fingerprint;
-    use std::io::Read;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut header = vec![0; 2048];
-    fs::File::open(TEST_DEMO)
-        .unwrap()
-        .read_exact(&mut header)
-        .unwrap();
+    let mut header = test_demo_header();
     let a = dir.path().join("a.dem");
     fs::create_dir(dir.path().join("elsewhere")).unwrap();
     let b = dir.path().join("elsewhere").join("b.dem");

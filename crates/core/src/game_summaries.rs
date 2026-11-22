@@ -279,9 +279,11 @@ impl Drop for Owner {
 mod tests {
     use std::{
         path::Path,
+        pin::pin,
         sync::Arc,
+        task::{Context, Waker},
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use super::{Claim, Owner};
@@ -404,19 +406,18 @@ mod tests {
 
         let owner = fixture.owner(&path);
         let runtime = runtime();
-        let summaries = Arc::clone(&fixture.summaries);
-        let get = runtime.spawn(async move { summaries.get(path).await });
-        // Waiting, which it does once it holds a receiver beside the claim's own: if it claimed
-        // only after the load, it would read the cache itself
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while owner.sender.receiver_count() < 2 {
-            assert!(Instant::now() < deadline, "the request never waited");
-            thread::sleep(Duration::from_millis(1));
+        let mut get = pin!(fixture.summaries.get(path));
+        // Polled once, it finds the owner's claim and waits: had it claimed the demo only after
+        // the load, it would read the cache itself
+        {
+            let _runtime = runtime.enter();
+            let poll = get.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(poll.is_pending());
         }
 
         owner.load_or_parse(&|| false).unwrap();
 
-        let (summary, stamp) = runtime.block_on(get).unwrap().unwrap();
+        let (summary, stamp) = runtime.block_on(get).unwrap();
         assert_eq!(*summary, GameSummary::default());
         // The worker loaded it, and has the stamp itself
         assert_eq!(stamp, None);

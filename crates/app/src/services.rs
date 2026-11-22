@@ -94,10 +94,7 @@ impl Drop for InFlightGuard {
 }
 
 /// A change to the settings, and where its result goes
-type Change = (
-    Box<dyn FnOnce(&mut Settings) + Send>,
-    oneshot::Sender<io::Result<Settings>>,
-);
+type Change = (SettingsChange, oneshot::Sender<io::Result<Settings>>);
 
 /// The backend, the settings and the RCON monitor, for the life of the app
 pub struct Services {
@@ -211,12 +208,6 @@ impl Services {
         })
     }
 
-    /// The backend, whose async methods must run through [`Self::spawn`]
-    #[must_use]
-    pub const fn backend(&self) -> &Arc<Backend> {
-        &self.backend
-    }
-
     /// Runs `future` on the runtime
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
@@ -255,17 +246,16 @@ impl Services {
     /// Changes apply in the order this is called, whether or not the futures are awaited, and
     /// those made before `Services` is dropped are still written.
     ///
-    /// # Errors
-    /// If the settings file can't be read or written, or a corrupt one moved aside. The settings
-    /// stay as they were then.
-    pub fn update_settings(
+    /// It fails if the settings file can't be read or written, or a corrupt one moved aside. The
+    /// settings stay as they were then.
+    fn update_settings(
         &self,
-        change: impl FnOnce(&mut Settings) + Send + 'static,
+        change: SettingsChange,
     ) -> impl Future<Output = io::Result<Settings>> + Send + 'static {
         let (reply, result) = oneshot::channel();
         if let Some(changes) = &self.settings_changes {
             // If the writer has stopped, the reply is dropped with the change
-            let _not_sent = changes.send((Box::new(change), reply));
+            let _not_sent = changes.send((change, reply));
         }
 
         async move {
@@ -305,11 +295,19 @@ impl Services {
         unchanged(&self.rcon.pause)
     }
 
-    /// Sends `command` to TF2 over RCON with the current password, and returns TF2's answer
-    pub fn send_rcon_command(&self, command: String) -> JoinHandle<Result<String, rcon::Error>> {
+    /// Sends `command` to TF2 over RCON with the current password, for a task of the runtime to
+    /// await TF2's answer
+    fn send_rcon_command(
+        &self,
+        command: String,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
         let password = self.settings.borrow().rcon_password.clone();
 
-        self.spawn(async move { rcon::send_command(&command, password.as_str()).await })
+        async move {
+            rcon::send_command(&command, password.as_str())
+                .await
+                .map_err(|error| error.to_string())
+        }
     }
 
     /// Plays the demo at `path` in TF2 over RCON, and records the play if TF2's answer says it
@@ -324,10 +322,9 @@ impl Services {
             let _in_flight = in_flight;
             let played = match answer {
                 Ok(answer) => match answer.await {
-                    Ok(Ok(answer)) if play::started(&answer) => Ok(()),
-                    Ok(Ok(answer)) => Err(play::refusal(&answer)),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(error) => Err(error.to_string()),
+                    Ok(answer) if play::started(&answer) => Ok(()),
+                    Ok(answer) => Err(play::refusal(&answer)),
+                    Err(error) => Err(error),
                 },
                 Err(error) => Err(error),
             };
@@ -362,7 +359,7 @@ impl Services {
                     SettingsChange::RemoveDemoDir { path } => Some(normalize_folder(path)),
                     _ => None,
                 };
-                let update = self.update_settings(move |settings| change.apply(settings));
+                let update = self.update_settings(change);
                 let backend = Arc::clone(&self.backend);
                 self.spawn(async move {
                     let result = update.await;
@@ -423,11 +420,10 @@ impl Services {
             Request::Rcon { command } => {
                 let answer = self.send_rcon_command(command.clone());
                 self.spawn(async move {
-                    let result = match answer.await {
-                        Ok(result) => result.map_err(|error| error.to_string()),
-                        Err(error) => Err(error.to_string()),
-                    };
-                    Reply::Rcon { command, result }
+                    Reply::Rcon {
+                        command,
+                        result: answer.await,
+                    }
                 })
             }
             Request::PlayDemo { path } => self.play_demo(path),
@@ -444,12 +440,12 @@ impl Services {
                 let paths = folder_paths(&self.settings.borrow());
                 let backend = Arc::clone(&self.backend);
                 self.spawn(async move {
-                    Reply::KnownTags(
-                        backend
-                            .known_values(paths)
-                            .await
-                            .map_or_else(|_error| Vec::new(), |known| known.tags),
-                    )
+                    let known = backend
+                        .known_tags(paths)
+                        .await
+                        .inspect_err(|error| log::error!("Could not read the library: {error}"))
+                        .unwrap_or_default();
+                    Reply::KnownTags(known)
                 })
             }
             request => self.spawn(run(Arc::clone(&self.backend), request)),
@@ -644,7 +640,9 @@ fn write_settings(
     backend: &Backend,
 ) {
     for (change, reply) in changes {
-        let result = file.update(change).map(|()| file.settings().clone());
+        let result = file
+            .update(|settings| change.apply(settings))
+            .map(|()| file.settings().clone());
         if let Ok(settings) = &result {
             backend.set_background_analysis_enabled(settings.background_analysis);
             sender.send_replace(settings.clone());
@@ -689,7 +687,7 @@ mod tests {
         progress::AnalysisPause,
         rcon_monitor::{RconStatus, Tf2},
         request::{Reply, Request},
-        settings::{Password, SettingsFile},
+        settings::{Password, SettingsChange, SettingsFile},
     };
 
     /// TF2 isn't running
@@ -744,8 +742,7 @@ mod tests {
         let (services, dir) = services();
         let receiver = services.settings();
 
-        let saved =
-            block_on(services.update_settings(|settings| settings.skip_trash = true)).unwrap();
+        let saved = block_on(services.update_settings(SettingsChange::SkipTrash(true))).unwrap();
 
         assert!(saved.skip_trash);
         assert!(receiver.borrow().skip_trash);
@@ -759,9 +756,9 @@ mod tests {
 
         let changes: Vec<_> = (0..200)
             .map(|change| {
-                services.update_settings(move |settings| {
-                    settings.rcon_password = format!("password {change}").into();
-                })
+                services.update_settings(SettingsChange::RconPassword(
+                    format!("password {change}").into(),
+                ))
             })
             .collect();
         let results = block_on(async {
@@ -785,7 +782,7 @@ mod tests {
     fn test_drop_writes_the_changes_made() {
         let (services, dir) = services();
 
-        drop(services.update_settings(|settings| settings.skip_trash = true));
+        drop(services.update_settings(SettingsChange::SkipTrash(true)));
         drop(services);
 
         let on_disk = SettingsFile::load(dir.path().join("settings.json")).unwrap();
@@ -804,7 +801,11 @@ mod tests {
             Some(AnalysisPause::WaitingForFirstPing)
         );
 
-        block_on(services.update_settings(|settings| settings.first_launch = false)).unwrap();
+        block_on(services.update_settings(SettingsChange::EndFirstLaunch {
+            import: None,
+            tf2_demo_dir: None,
+        }))
+        .unwrap();
 
         assert!(!services.is_first_launch());
         // TF2 isn't running, so analysis resumes at the first ping
@@ -818,7 +819,7 @@ mod tests {
     #[test]
     fn test_backend_runs_on_the_runtime() {
         let (services, dir) = services();
-        let backend = std::sync::Arc::clone(services.backend());
+        let backend = std::sync::Arc::clone(&services.backend);
         let demo_dir = dir.path().to_str().unwrap().to_owned();
 
         let demos = block_on(services.spawn(async move {

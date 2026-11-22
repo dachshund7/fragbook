@@ -53,9 +53,7 @@ pub fn data_dir() -> Result<PathBuf, UnknownDir> {
 /// # Errors
 /// If the platform has no local data directory for the user
 pub fn log_dir() -> Result<PathBuf, UnknownDir> {
-    let dir = dirs::data_local_dir().ok_or(UnknownDir("local data"))?;
-
-    Ok(dir.join(DIR_NAME).join("logs"))
+    Ok(data_dir()?.join("logs"))
 }
 
 /// The directory for settings

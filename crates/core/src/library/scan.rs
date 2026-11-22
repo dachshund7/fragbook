@@ -1,6 +1,6 @@
 //! Listing a folder of the library, for the scan
 //!
-//! Unlike the Tauri app's listing, an error reading an entry fails the whole listing: a share
+//! Unlike DemoMan's listing, an error reading an entry fails the whole listing: a share
 //! that drops entries would otherwise look like a folder with fewer demos, and the scan would
 //! remove the rest. An entry gone by the time its metadata is read isn't an error: it's looked up
 //! in the folder that was opened, so it was deleted or renamed meanwhile.
@@ -12,8 +12,7 @@ use crate::demo::FileStamp;
 /// The demos of a folder and their sidecars, with their stamps
 #[derive(Debug, Default)]
 pub(super) struct Listing {
-    /// By path. Only files: links aren't followed, as the Tauri app's listing doesn't follow them
-    /// either.
+    /// By path. Only files: links aren't followed, as DemoMan's listing didn't follow them either.
     pub(super) demos: HashMap<String, FileStamp>,
     /// The `.json` files, by the path of the demo they'd belong to. Links are followed, as reading
     /// a sidecar follows them, so that a change to the file a link names is seen.

@@ -1,5 +1,3 @@
-use serde::{Serialize, Serializer};
-
 use crate::disk_cache;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -69,14 +67,5 @@ impl From<disk_cache::Error> for Error {
             disk_cache::Error::Serde(postcard_error) => Self::from(postcard_error),
             disk_cache::Error::InvalidFilename(_) => Self::BadFilename,
         }
-    }
-}
-
-impl Serialize for Error {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.to_string().as_str())
     }
 }

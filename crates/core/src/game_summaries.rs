@@ -31,7 +31,7 @@ use crate::{
     parsed_demo_cache::ParsedDemoCache,
 };
 
-/// What loading a demo produced: its summary, or the error as the frontend would receive it
+/// What loading a demo produced: its summary, or the error as the app shows it
 pub type Outcome = std::result::Result<Arc<GameSummary>, String>;
 
 type OutcomeReceiver = watch::Receiver<Option<Outcome>>;

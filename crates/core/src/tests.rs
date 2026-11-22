@@ -8,7 +8,7 @@ use std::{
 use tempfile::TempDir;
 
 use crate::{
-    demo::{Demo, FileStamp, analyser::GameSummary, read_demo},
+    demo::{FileStamp, analyser::GameSummary, read_demo},
     game_summaries::GameSummaries,
     parsed_demo_cache::ParsedDemoCache,
 };
@@ -16,8 +16,8 @@ use crate::{
 /// The real POV demo that tests parse, relative to `crates/core/`
 pub const TEST_DEMO: &str = "src/tests/data/demos/test_demo.dem";
 
-/// The first 4096 bytes of [`TEST_DEMO`], which hold its header: all that a listing, the library
-/// and a fingerprint read of a demo
+/// The first 4096 bytes of [`TEST_DEMO`], which hold its header: all that the library and a
+/// fingerprint read of a demo
 pub fn test_demo_header() -> Vec<u8> {
     use std::io::Read;
 
@@ -87,7 +87,7 @@ impl SummariesFixture {
     }
 }
 
-/// A runtime like the one Tauri runs commands on: multi-threaded, with timers
+/// A runtime like the apps' own: multi-threaded, with timers
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .enable_time()
@@ -110,27 +110,15 @@ pub fn set_modified(path: &Path, time: SystemTime) {
 
 #[test]
 fn test_demo_loading() {
-    use crate::demo::{DemoEvent, DemoEventType, read_demo_paths_in_directory};
+    use crate::demo::{DemoEvent, DemoEventType};
 
-    let demo_paths =
-        read_demo_paths_in_directory("src/tests/data/demos").expect("Failed to read directory");
+    // The fixtures that aren't demos fail, without a panic
+    for invalid in ["empty.dem", "random.dem", "directory.dem"] {
+        let path = format!("src/tests/data/demos/{invalid}");
+        assert!(read_demo(&path).is_err(), "{path}");
+    }
 
-    // Out of the four directory entries with the `.dem` extension,
-    // one is a directory and should be ignored.
-    assert_eq!(demo_paths.len(), 3);
-
-    let demos = demo_paths
-        .iter()
-        .filter_map(|(demo_path, _stamp)| read_demo(demo_path).ok())
-        .collect::<Vec<Demo>>();
-
-    // Only one of the four entries in the directory is a valid demo.
-    // The other entries should not end up in `demos`,
-    // and they should only produce a warn message and no panic.
-    // Note: The logger is not initialized in the test environment and thus no message is logged.
-    assert_eq!(demos.len(), 1);
-
-    let demo = &demos[0];
+    let demo = read_demo(TEST_DEMO).unwrap();
 
     assert_eq!(demo.name, "test_demo");
     assert_eq!(demo.filesize, 56_583_563);
@@ -210,110 +198,4 @@ fn test_json_read_and_write() {
     assert_eq!(old_file_content, new_file_content);
 
     std::fs::remove_file(json_path_new).unwrap();
-}
-
-#[test]
-fn test_demo_paths_keep_dots_in_names() {
-    use crate::demo::read_demo_paths_in_directory;
-
-    let dir = tempfile::tempdir().unwrap();
-    for name in ["match v1.2.dem", "plain.dem", "notes.txt"] {
-        std::fs::write(dir.path().join(name), b"").unwrap();
-    }
-    std::fs::create_dir(dir.path().join("folder.dem")).unwrap();
-
-    let mut demo_paths: Vec<_> = read_demo_paths_in_directory(dir.path().to_str().unwrap())
-        .unwrap()
-        .into_iter()
-        .map(|(path, _stamp)| path)
-        .collect();
-    demo_paths.sort();
-
-    let expected = ["match v1.2.dem", "plain.dem"].map(|name| {
-        let path = dir.path().join(name);
-        path.into_os_string().into_string().unwrap()
-    });
-    assert_eq!(demo_paths, expected);
-}
-
-/// Filters of one kind are OR-ed, different kinds AND-ed, `Not` excludes, and case doesn't matter
-#[test]
-fn test_filters() {
-    use crate::demo::{Demo, DemoEvent, DemoEventType, Filter, filter_demos};
-
-    let demo = |name: &str, map: &str, client: &str, tags: &[&str], events: &[&str]| {
-        Arc::new(Demo {
-            name: name.into(),
-            path: format!("/demos/{name}.dem"),
-            birthtime: 0,
-            filesize: 0,
-            events: events
-                .iter()
-                .map(|&value| DemoEvent {
-                    name: DemoEventType::Bookmark,
-                    value: value.into(),
-                    tick: 0,
-                })
-                .collect(),
-            tags: tags.iter().map(|&tag| tag.into()).collect(),
-            server_name: "Uncletopia | Chicago".into(),
-            client_name: client.into(),
-            map_name: map.into(),
-            playback_time: 0.0,
-            num_ticks: 0,
-            is_stv: client == "SourceTV Demo",
-        })
-    };
-    let demos = [
-        demo("pier", "pl_pier", "Sherlock", &["good"], &["Killstreak 5"]),
-        demo("upward", "pl_upward", "SourceTV Demo", &[], &[]),
-        demo(
-            "process",
-            "cp_process_f12",
-            "Sherlock",
-            &["Good", "comp"],
-            &[],
-        ),
-    ];
-    let names = |filters: &[Filter]| -> Vec<String> {
-        filter_demos(&demos, filters)
-            .iter()
-            .map(|demo| demo.name.clone())
-            .collect()
-    };
-    let text = String::from;
-
-    assert_eq!(names(&[]), ["pier", "upward", "process"]);
-    assert_eq!(names(&[Filter::MapName(text("PL_"))]), ["pier", "upward"]);
-    assert_eq!(
-        names(&[
-            Filter::MapName(text("pier")),
-            Filter::MapName(text("process"))
-        ]),
-        ["pier", "process"]
-    );
-    assert_eq!(
-        names(&[
-            Filter::MapName(text("pl_")),
-            Filter::PlayerName(text("sherlock"))
-        ]),
-        ["pier"]
-    );
-    assert_eq!(
-        names(&[Filter::Not(Box::new(Filter::TagName(text("good"))))]),
-        ["upward"]
-    );
-    assert_eq!(names(&[Filter::DemoType(text("stv"))]), ["upward"]);
-    assert_eq!(names(&[Filter::DemoType(text("pov"))]), ["pier", "process"]);
-    assert_eq!(names(&[Filter::Event(text("killstreak"))]), ["pier"]);
-    assert_eq!(names(&[Filter::Has(text("tags"))]), ["pier", "process"]);
-    assert_eq!(names(&[Filter::Has(text("events"))]), ["pier"]);
-    assert_eq!(names(&[Filter::FileName(text("UP"))]), ["upward"]);
-    // Free text looks at the names, the server, the map, the events and the tags
-    assert_eq!(
-        names(&[Filter::FreeText(text("chicago"))]),
-        ["pier", "upward", "process"]
-    );
-    assert_eq!(names(&[Filter::FreeText(text("comp"))]), ["process"]);
-    assert_eq!(names(&[Filter::FreeText(text("streak"))]), ["pier"]);
 }

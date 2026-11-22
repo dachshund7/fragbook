@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
     ffi::OsStr,
     fs::{self, remove_file},
     io::{self, ErrorKind},
@@ -33,9 +33,9 @@ fn sidecar_stamp(path: &str) -> Option<FileStamp> {
 /// The demos read so far, by path
 ///
 /// An entry is used only while its file and its sidecar keep the stamps they had when the entry
-/// was read. A demo that was listed while TF2 was recording it is read again once TF2 has
-/// finished, and with it the header, which TF2 writes last; a sidecar changed outside this app,
-/// by TF2 or another instance, is read again too.
+/// was read. A demo read while TF2 was recording it is read again once TF2 has finished, and with
+/// it the header, which TF2 writes last; a sidecar changed outside this app, by TF2 or another
+/// instance, is read again too.
 pub struct DemoMetadataCache {
     cache: HashMap<String, Cached>,
 }
@@ -72,11 +72,6 @@ impl DemoMetadataCache {
         };
 
         Ok(&mut cached.demo)
-    }
-
-    /// The demo at `path`, whose file a directory listing found with `stamp`
-    pub fn get_listed_demo(&mut self, path: &str, stamp: FileStamp) -> Result<Arc<Demo>> {
-        self.entry(path, stamp).map(|demo| Arc::clone(demo))
     }
 
     /// The demo at `path`, with the stamp its file has now
@@ -128,52 +123,6 @@ impl DemoMetadataCache {
         Ok(changed)
     }
 
-    pub fn get_known_events(&self) -> Vec<String> {
-        self.collect_demo_properties_multiple(|demo| {
-            demo.events.iter().map(|event| event.value.as_str())
-        })
-    }
-
-    pub fn get_known_demo_names(&self) -> Vec<String> {
-        self.collect_demo_properties(|demo| &demo.name)
-    }
-
-    pub fn get_known_maps(&self) -> Vec<String> {
-        self.collect_demo_properties(|demo| &demo.map_name)
-    }
-
-    pub fn get_known_players(&self) -> Vec<String> {
-        self.collect_demo_properties(|demo| &demo.client_name)
-    }
-
-    pub fn get_known_tags(&self) -> Vec<String> {
-        self.collect_demo_properties_multiple(|demo| demo.tags.iter().map(String::as_str))
-    }
-
-    pub fn collect_demo_properties(&self, f: impl Fn(&Demo) -> &str) -> Vec<String> {
-        self.cache
-            .values()
-            .map(|cached| f(&cached.demo))
-            .collect::<HashSet<&str>>()
-            .into_iter()
-            .map(String::from)
-            .collect()
-    }
-
-    pub fn collect_demo_properties_multiple<'a, F, T>(&'a self, f: F) -> Vec<String>
-    where
-        F: Fn(&'a Demo) -> T,
-        T: Iterator<Item = &'a str>,
-    {
-        self.cache
-            .values()
-            .flat_map(|cached| f(&cached.demo))
-            .collect::<HashSet<&str>>()
-            .into_iter()
-            .map(String::from)
-            .collect()
-    }
-
     pub fn delete(&mut self, path: &str, trash: bool) -> Result<()> {
         self.cache.remove(path);
 
@@ -218,7 +167,7 @@ impl DemoMetadataCache {
                 return Err(Error::JsonNotRenamed(name.into_owned(), error));
             };
 
-            // Only logged: the demo has been renamed, which an error would tell the frontend it
+            // Only logged: the demo has been renamed, which an error would tell the app it
             // hadn't. Its entry is dropped rather than moved, since the events and tags it holds
             // are in the JSON file left behind.
             log::error!(
@@ -342,7 +291,7 @@ mod tests {
         tests::{TEST_DEMO, make_old, set_modified},
     };
 
-    /// Replaces the demo's tags, as the Tauri app's `set_demo_tags` does
+    /// Replaces the demo's tags
     fn set_tags(
         cache: &mut DemoMetadataCache,
         path: &str,

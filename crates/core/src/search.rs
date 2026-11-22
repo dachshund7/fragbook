@@ -2,7 +2,7 @@
 //! `recorded:<2026`), `OR`, `-` or `NOT`, parentheses, and quotes
 //!
 //! The grammar and its leniency are those of dismas's search (the same author's music player),
-//! with the fields of a demo. The Tauri app keeps DemoMan's language, [`crate::demo::Filter`].
+//! with the fields of a demo.
 //!
 //! - The lexer works on the raw text, and only ASCII `-`, `"`, `(` and `)` are syntax. Values are
 //!   folded afterwards ([`fold::fold`]), so a pasted minus sign never negates.

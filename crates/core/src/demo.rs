@@ -1,10 +1,8 @@
 use std::{
     cmp::Ordering,
-    ffi::OsStr,
-    fs::{self, File, read_dir},
+    fs::{self, File},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,7 +10,7 @@ use bitbuffer::BitRead;
 use log::warn;
 use serde::{Deserialize, Serialize};
 
-use crate::{demo_cache::DemoMetadataCache, disk_cache::write_atomically};
+use crate::disk_cache::write_atomically;
 
 use self::{
     analyser::{GameDetailsAnalyser, GameSummary},
@@ -90,8 +88,7 @@ pub struct DemoEvent {
     pub tick: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Demo {
     pub name: String,
     pub path: String,
@@ -262,51 +259,7 @@ pub(crate) fn read_demo(path: &str) -> Result<Demo> {
     ))
 }
 
-/// Find all .dem files in the directory at `dir_path` and return their paths with their stamps,
-/// leaving out paths that aren't valid UTF-8
-///
-/// The paths are the directory entries' own. Rebuilding one from the file stem would cut a name
-/// like `match v1.2.dem` at its last dot. The stamps come from the directory entries too, which
-/// on Windows costs no system call per file.
-pub(crate) fn read_demo_paths_in_directory(dir_path: &str) -> Result<Vec<(String, FileStamp)>> {
-    let mut demos = Vec::new();
-
-    for dir_entry in read_dir(dir_path)?.flatten() {
-        let path = dir_entry.path();
-        if path.extension() != Some(OsStr::new("dem")) {
-            continue;
-        }
-
-        if let Ok(metadata) = dir_entry.metadata()
-            && metadata.is_file()
-            && let Ok(path) = path.into_os_string().into_string()
-        {
-            demos.push((path, FileStamp::of(&metadata)));
-        }
-    }
-
-    Ok(demos)
-}
-
-pub(crate) fn read_demos_in_directory(
-    dir_path: &str,
-    demo_cache: &mut DemoMetadataCache,
-) -> Result<Vec<Arc<Demo>>> {
-    let demos = read_demo_paths_in_directory(dir_path)?
-        .into_iter()
-        .filter_map(|(demo_path, stamp)| {
-            demo_cache
-                .get_listed_demo(&demo_path, stamp)
-                .inspect_err(|error| log::warn!("Could not load demo at {demo_path}: {error}"))
-                .ok()
-        })
-        .collect();
-
-    Ok(demos)
-}
-
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SortKey {
     #[default]
     Name,
@@ -335,129 +288,6 @@ pub(crate) fn compare_demos_by(key: SortKey, reverse: bool, d1: &Demo, d2: &Demo
     } else {
         ordering
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Filter {
-    DemoType(String),
-    Event(String),
-    FileName(String),
-    FreeText(String),
-    Has(String),
-    MapName(String),
-    Not(Box<Filter>),
-    PlayerName(String),
-    TagName(String),
-}
-
-#[derive(Default, Debug)]
-struct Filters {
-    demo_type: Vec<String>,
-    event: Vec<String>,
-    file_name: Vec<String>,
-    free_text: Vec<String>,
-    has: Vec<String>,
-    map_name: Vec<String>,
-    not: Vec<Filters>,
-    player_name: Vec<String>,
-    tag_name: Vec<String>,
-}
-
-impl Filters {
-    fn add_filter(&mut self, filter: &Filter) {
-        match filter {
-            Filter::DemoType(value) => self.demo_type.push(value.to_lowercase()),
-            Filter::Event(value) => self.event.push(value.to_lowercase()),
-            Filter::FileName(value) => self.file_name.push(value.to_lowercase()),
-            Filter::FreeText(value) => self.free_text.push(value.to_lowercase()),
-            Filter::Has(value) => self.has.push(value.to_lowercase()),
-            Filter::MapName(value) => self.map_name.push(value.to_lowercase()),
-            Filter::Not(filter) => {
-                let mut excluded = Self::default();
-                excluded.add_filter(filter);
-                self.not.push(excluded);
-            }
-            Filter::PlayerName(value) => self.player_name.push(value.to_lowercase()),
-            Filter::TagName(value) => self.tag_name.push(value.to_lowercase()),
-        }
-    }
-
-    fn matches(&self, demo: &Demo) -> bool {
-        let Demo {
-            name,
-            events,
-            tags,
-            server_name,
-            client_name,
-            map_name,
-            is_stv,
-            ..
-        } = demo;
-        let events = || events.iter().map(|event| event.value.as_str());
-        let tags = || tags.iter().map(String::as_str);
-        let demo_type = if *is_stv { "stv" } else { "pov" };
-        let all_text = [name, server_name, client_name, map_name]
-            .into_iter()
-            .map(String::as_str)
-            .chain(events())
-            .chain(tags());
-
-        matches_any(&self.demo_type, [demo_type])
-            && matches_any(&self.event, events())
-            && matches_any(&self.file_name, [name.as_str()])
-            && matches_any(&self.free_text, all_text)
-            && self.matches_has(demo)
-            && matches_any(&self.map_name, [map_name.as_str()])
-            && matches_any(&self.player_name, [client_name.as_str()])
-            && matches_any(&self.tag_name, tags())
-            && self.not.iter().all(|filter| !filter.matches(demo))
-    }
-
-    fn matches_has(&self, demo: &Demo) -> bool {
-        self.has.is_empty()
-            || self.has.iter().any(|query| match query.as_str() {
-                "events" => !demo.events.is_empty(),
-                "tags" => !demo.tags.is_empty(),
-                _ => false,
-            })
-    }
-}
-
-/// Whether there are no `queries`, or one of them is part of one of `fields`, ignoring case. The
-/// queries are lowercase already.
-fn matches_any<'a>(queries: &[String], fields: impl IntoIterator<Item = &'a str>) -> bool {
-    queries.is_empty()
-        || fields.into_iter().any(|field| {
-            let field = field.to_lowercase();
-            queries.iter().any(|query| field.contains(query.as_str()))
-        })
-}
-
-impl<'a> FromIterator<&'a Filter> for Filters {
-    fn from_iter<T: IntoIterator<Item = &'a Filter>>(filters: T) -> Self {
-        let mut result = Self::default();
-
-        for filter in filters {
-            result.add_filter(filter);
-        }
-
-        result
-    }
-}
-
-pub(crate) fn sort_demos(demos: &mut [Arc<Demo>], sort_key: SortKey, reverse: bool) {
-    demos.sort_unstable_by(|d1, d2| compare_demos_by(sort_key, reverse, d1, d2));
-}
-
-pub(crate) fn filter_demos(demos: &[Arc<Demo>], filters: &[Filter]) -> Vec<Arc<Demo>> {
-    let filters: Filters = filters.iter().collect();
-
-    demos
-        .iter()
-        .filter(|demo| filters.matches(demo))
-        .cloned()
-        .collect()
 }
 
 pub(crate) fn write_events_and_tags(

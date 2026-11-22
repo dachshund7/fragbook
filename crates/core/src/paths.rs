@@ -1,8 +1,8 @@
 //! Where the native apps keep their files: the platform's per-user directories, each with a folder
 //! named `fragbook`
 //!
-//! These are the directories Tauri resolves for an app's identifier, with Fragbook's name instead
-//! of DemoMan's ID, so that the two apps share none of them:
+//! These are the directories Tauri resolved for DemoMan's identifier, with Fragbook's name instead
+//! of its ID, so that the two apps share none of them:
 //!
 //! | Function       | Linux                          | Windows                        |
 //! | -------------- | ------------------------------ | ------------------------------ |
@@ -12,8 +12,6 @@
 //! | [`config_dir`] | `~/.config/fragbook`           | `%APPDATA%\fragbook`           |
 //!
 //! On Linux, the `XDG_*_HOME` variables take precedence over these defaults.
-//!
-//! The Tauri app keeps DemoMan's directories, through Tauri's path resolver.
 
 use std::path::PathBuf;
 

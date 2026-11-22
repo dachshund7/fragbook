@@ -12,8 +12,14 @@ use fragbook_core::{Backend, demo::analyser::GameSummary};
 fn summary() -> std::sync::Arc<GameSummary> {
     let demo =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/src/tests/data/demos/test_demo.dem");
-    let cache_dir = tempfile::tempdir().unwrap();
-    let backend = Backend::start(cache_dir.path(), |_progress| {}).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Backend::start(
+        dir.path(),
+        &dir.path().join("library.db"),
+        &dir.path().join("plays.db"),
+        |_progress| {},
+    )
+    .unwrap();
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

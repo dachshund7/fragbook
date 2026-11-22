@@ -46,5 +46,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 fastrand = "2"
 tempfile = "3"
-# The tests run async code on a runtime like Tauri's
+# The tests run async code on a runtime like the apps' own: multi-threaded, with timers
 tokio = { version = "1.43", features = ["rt-multi-thread"] }

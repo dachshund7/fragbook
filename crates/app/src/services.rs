@@ -160,17 +160,13 @@ impl Services {
 
         let (progress_sender, progress) = watch::channel(Progress::default());
         let backend = Arc::new(
-            Backend::start_with_library(cache_dir, library_path, plays_path, move |new_progress| {
+            Backend::start(cache_dir, library_path, plays_path, move |new_progress| {
                 progress_sender.send_replace(new_progress);
             })
             .map_err(StartError::Library)?,
         );
-        let library = backend
-            .library_revision()
-            .unwrap_or_else(|| watch::channel(0).1);
-        let plays = backend
-            .plays_revision()
-            .unwrap_or_else(|| watch::channel(0).1);
+        let library = backend.library_revision();
+        let plays = backend.plays_revision();
 
         let (settings_sender, settings_receiver) = watch::channel(settings.clone());
         // Paused before it's enabled, so that no parse starts in between
@@ -695,7 +691,7 @@ impl Drop for Services {
 mod tests {
     use std::{future::Future, time::Duration};
 
-    use fragbook_core::{demo::SortKey, plays::PlayMethod};
+    use fragbook_core::plays::PlayMethod;
 
     use super::{InFlight, Services};
     use crate::{
@@ -835,17 +831,14 @@ mod tests {
     fn test_backend_runs_on_the_runtime() {
         let (services, dir) = services();
         let backend = std::sync::Arc::clone(&services.backend);
-        let demo_dir = dir.path().to_str().unwrap().to_owned();
+        let folder = dir.path().to_str().unwrap().to_owned();
 
-        let demos = block_on(services.spawn(async move {
-            backend
-                .get_demos_in_directory(&demo_dir, SortKey::Name, false, &[])
-                .await
-        }))
-        .unwrap()
-        .unwrap();
+        // On its blocking pool, which a runtime without one would panic for
+        let tags = block_on(services.spawn(async move { backend.known_tags(vec![folder]).await }))
+            .unwrap()
+            .unwrap();
 
-        assert_eq!(demos, []);
+        assert_eq!(tags, Vec::<String>::new());
     }
 
     #[test]

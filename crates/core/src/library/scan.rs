@@ -90,6 +90,9 @@ mod tests {
         fs::write(folder.join("a.json"), "{}").unwrap();
         fs::write(folder.join("b.dem"), "xx").unwrap();
         fs::write(folder.join("c.json"), "{}").unwrap();
+        // Dots in a name, which a path rebuilt from the file stem would cut at the last one
+        fs::write(folder.join("match v1.2.dem"), "x").unwrap();
+        fs::write(folder.join("match v1.2.json"), "{}").unwrap();
         fs::write(folder.join("notes.txt"), "").unwrap();
         fs::create_dir(folder.join("sub.dem")).unwrap();
         #[cfg(unix)]
@@ -109,15 +112,29 @@ mod tests {
         let mut demos: Vec<_> = listing.demos.keys().cloned().collect();
         demos.sort();
         let name = |name: &str| folder.join(name).to_str().unwrap().to_owned();
-        assert_eq!(demos, [name("a.dem"), name("b.dem")]);
+        assert_eq!(
+            demos,
+            [name("a.dem"), name("b.dem"), name("match v1.2.dem")]
+        );
         let mut sidecars: Vec<_> = listing.sidecars.keys().cloned().collect();
         sidecars.sort();
         if cfg!(unix) {
-            assert_eq!(sidecars, [name("a.dem"), name("c.dem"), name("d.dem")]);
+            assert_eq!(
+                sidecars,
+                [
+                    name("a.dem"),
+                    name("c.dem"),
+                    name("d.dem"),
+                    name("match v1.2.dem")
+                ]
+            );
             // The stamp of the file the link names
             assert_eq!(listing.sidecars[&name("d.dem")].file_size, 3);
         } else {
-            assert_eq!(sidecars, [name("a.dem"), name("c.dem")]);
+            assert_eq!(
+                sidecars,
+                [name("a.dem"), name("c.dem"), name("match v1.2.dem")]
+            );
         }
         assert_eq!(listing.demos[&name("b.dem")].file_size, 2);
     }

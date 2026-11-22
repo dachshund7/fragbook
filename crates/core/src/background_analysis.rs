@@ -548,6 +548,7 @@ mod tests {
         demo::{Error, FileStamp, read_demo_details},
         game_summaries::Claim,
         library::Library,
+        parsed_demo_cache::ParsedDemoCache,
         tests::{DEMO_AGE as OLD, SummariesFixture as Fixture},
     };
 
@@ -797,6 +798,36 @@ mod tests {
             state.queue.first().and_then(|demo| demo.not_before),
             Some(later)
         );
+    }
+
+    /// A worker gives the library what a parse found: the analysis of a demo that parses, and the
+    /// failure of one that doesn't, so that the next scan queues neither again
+    #[test]
+    fn test_the_library_gets_what_a_parse_found() {
+        let fixture = Fixture::new();
+        let analysis = fixture.analysis();
+        // Running, or the parses would stop at their first check
+        analysis.set_enabled(true);
+        let good = fixture.demo("good.dem");
+        // The fixture demo's header, which the library lists, then bytes that aren't packets
+        let broken = fixture.demo_dir.path().join("broken.dem");
+        let mut bytes = crate::tests::test_demo_header();
+        bytes.truncate(crate::demo::HEADER_SIZE);
+        bytes.extend([0xff; 4096]);
+        fs::write(&broken, bytes).unwrap();
+        crate::tests::make_old(&broken);
+        let folders = [fixture.demo_dir.path().to_str().unwrap().to_owned()];
+        let library = &analysis.shared.library;
+        library.scan(&folders).unwrap();
+        let version = ParsedDemoCache::version();
+        assert_eq!(library.to_analyze(&folders, &version).unwrap().len(), 2);
+
+        assert_eq!(analysis.shared.analyze(&good), Analyzed::Done);
+        assert_eq!(analysis.shared.analyze(&broken), Analyzed::Failed);
+
+        let stamp = FileStamp::of(&fs::metadata(&good).unwrap());
+        assert!(library.is_analyzed(&good, stamp, &version));
+        assert_eq!(library.to_analyze(&folders, &version).unwrap(), []);
     }
 
     #[test]

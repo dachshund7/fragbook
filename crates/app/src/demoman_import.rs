@@ -48,7 +48,11 @@ pub enum ImportError {
 /// # Errors
 /// If the database can't be copied, opened or read
 pub fn read(path: &Path) -> Result<Imported, ImportError> {
-    let copy_dir = tempfile::tempdir()?;
+    // Only the user may open it: the copy holds DemoMan's RCON password, and `fs::copy` keeps
+    // the permissions of DemoMan's file, while a folder `tempdir` makes has the default ones
+    let copy_dir = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()?;
     let copy = copy_dir.path().join("storage");
     fs::copy(path, &copy)?;
     let mut wal = path.as_os_str().to_owned();

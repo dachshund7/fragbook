@@ -95,20 +95,35 @@ fn write_atomically_with(path: &Path, bytes: &[u8], options: &OpenOptions) -> io
     result
 }
 
+/// The longest file name most file systems allow, in bytes (ext4, Btrfs, APFS) or UTF-16 units
+/// (NTFS), which are never more than the name's bytes in UTF-8
+const MAX_FILE_NAME: usize = 255;
+
 /// A path next to `path` that no other write or rename uses, in this process or another
+///
+/// Its name is `path`'s, then the process ID, a counter and `.tmp`. A name too long for that to
+/// fit in [`MAX_FILE_NAME`] is cut short, so that a demo with a long name can still be written.
 pub fn temporary_path(path: &Path) -> PathBuf {
     static WRITES: AtomicU64 = AtomicU64::new(0);
 
     let write = WRITES.fetch_add(1, Ordering::Relaxed);
+    let suffix = format!(".{}-{write}.{TEMPORARY_EXTENSION}", process::id());
 
-    let mut file_name = path.file_name().unwrap_or_default().to_owned();
-    file_name.push(format!(".{}-{write}.{TEMPORARY_EXTENSION}", process::id()));
+    let name = path.file_name().unwrap_or_default();
+    let mut file_name = if name.len() + suffix.len() <= MAX_FILE_NAME {
+        name.to_owned()
+    } else {
+        let name = name.to_string_lossy();
+        let end = name.floor_char_boundary(MAX_FILE_NAME.saturating_sub(suffix.len()));
+        name.get(..end).unwrap_or_default().into()
+    };
+    file_name.push(suffix);
 
     path.with_file_name(file_name)
 }
 
 /// Whether `file_name` is that of a temporary file [`temporary_path`] makes for a file named
-/// `name`
+/// `name`, one short enough not to be cut
 #[must_use]
 pub fn is_temporary_of(file_name: &str, name: &str) -> bool {
     file_name
@@ -321,6 +336,36 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first.parent(), path.parent());
         assert_eq!(first.extension().unwrap(), "tmp");
+    }
+
+    /// A name as long as a file system allows still gets a temporary name it allows, cut short
+    /// between characters, which a write can use
+    #[test]
+    fn test_a_long_name_is_cut_short() {
+        let dir = tempfile::tempdir().unwrap();
+        // 83 characters of 3 bytes, then `.json`: 254 bytes, which the process ID, counter and
+        // `.tmp` take past 255, and which a cut by bytes alone would cut inside a character
+        let name = format!("{}.json", "語".repeat(83));
+        assert_eq!(name.len(), 254);
+        let path = dir.path().join(&name);
+
+        let temporary = temporary_path(&path);
+
+        let file_name = temporary.file_name().unwrap().to_str().unwrap();
+        assert!(file_name.len() <= 255, "{} bytes", file_name.len());
+        assert!(file_name.starts_with("語語"));
+        assert_eq!(temporary.extension().unwrap(), "tmp");
+        // Short names aren't cut
+        let short = temporary_path(&dir.path().join("a.json"));
+        assert!(is_temporary_of(
+            short.file_name().unwrap().to_str().unwrap(),
+            "a.json"
+        ));
+
+        if cfg!(unix) {
+            super::write_atomically(&path, b"{}").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"{}");
+        }
     }
 
     #[test]

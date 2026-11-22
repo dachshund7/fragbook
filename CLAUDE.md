@@ -120,7 +120,7 @@ STV detection: `ServerInfo.stv` during a parse; `is_stv_header` (client name `So
 
 ### Sidecar JSON
 
-Events (bookmarks, killstreaks) and tags live in `<name>.json` next to `<name>.dem`. `write_events_and_tags` reproduces the formatting TF2 uses for this file (tab indentation; `test_json_read_and_write` asserts a byte-identical round trip) and deletes the file when both lists are empty. It writes through `disk_cache::write_atomically` (a temporary file, synced to disk and renamed over the sidecar), since a half-written sidecar would be invalid, and an invalid one blocks every later tag or event change. Rename and delete must move or remove the `.json` together with the `.dem`.
+Events (bookmarks, killstreaks) and tags live in `<name>.json` next to `<name>.dem`. `write_events_and_tags` reproduces the formatting TF2 uses for this file (tab indentation; `test_json_read_and_write` asserts a byte-identical round trip) and deletes the file when both lists are empty. It writes through `disk_cache::write_atomically` (a temporary file, synced to disk and renamed over the sidecar), since a half-written sidecar would be invalid, and an invalid one blocks every later tag or event change. Rename and delete must move or remove the `.json` together with the `.dem`. Temporary names are cut short where a long name would take them past 255 bytes (`temporary_path`).
 
 ### Search
 

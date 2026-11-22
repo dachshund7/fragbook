@@ -636,6 +636,55 @@ fn test_a_file_that_replaced_a_demo_unreadably() {
     assert_eq!(fixture.find(""), Vec::<String>::new());
 }
 
+/// A folder in a demo's place is no demo, as the listing has it
+#[test]
+fn test_a_folder_that_replaced_a_demo() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.demo("b.dem");
+    fixture.scan();
+
+    fs::remove_file(&a).unwrap();
+    fs::create_dir(&a).unwrap();
+    fixture.scan();
+
+    assert_eq!(fixture.find(""), ["b"]);
+}
+
+/// Nor is a link in a demo's place, even to a demo
+#[cfg(unix)]
+#[test]
+fn test_a_link_that_replaced_a_demo() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+
+    fs::remove_file(&a).unwrap();
+    std::os::unix::fs::symlink(fixture.demo("b.dem"), &a).unwrap();
+    fixture.scan();
+
+    assert_eq!(fixture.find(""), ["b"]);
+}
+
+/// A sidecar that's a link is read through it, and so is it stamped, so that a change to the file
+/// it names is seen
+#[cfg(unix)]
+#[test]
+fn test_a_linked_sidecar() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    let target = fixture.dir.path().join("tags.json");
+    fs::write(&target, r#"{"tags":["pub"]}"#).unwrap();
+    std::os::unix::fs::symlink(&target, Path::new(&a).with_extension("json")).unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find("tag:pub"), ["a"]);
+
+    fs::write(&target, r#"{"tags":["scrim"]}"#).unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find("tag:scrim"), ["a"]);
+    assert_eq!(fixture.find("tag:pub"), Vec::<String>::new());
+}
+
 #[test]
 fn test_unavailable_folders_arent_analysed() {
     let fixture = Fixture::new();

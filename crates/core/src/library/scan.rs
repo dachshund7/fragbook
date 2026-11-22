@@ -15,7 +15,8 @@ pub(super) struct Listing {
     /// By path. Only files: links aren't followed, as the Tauri app's listing doesn't follow them
     /// either.
     pub(super) demos: HashMap<String, FileStamp>,
-    /// The `.json` files, by the path of the demo they'd belong to
+    /// The `.json` files, by the path of the demo they'd belong to. Links are followed, as reading
+    /// a sidecar follows them, so that a change to the file a link names is seen.
     pub(super) sidecars: HashMap<String, FileStamp>,
 }
 
@@ -36,6 +37,14 @@ pub(super) fn list(folder: &str) -> io::Result<Listing> {
         // Windows. One deleted since the folder was read is left out, or the folder would go
         // unavailable whenever a scan runs while demos are deleted.
         let metadata = match entry.metadata() {
+            // A linked sidecar's stamp is that of the file it names. A link that can't be followed,
+            // as to nothing, to itself or into a folder that can't be read, is no sidecar: what it
+            // names says nothing about this folder, whose listing it mustn't fail. The writer
+            // stamps it the same way, so the two still compare.
+            Ok(metadata) if !is_demo && metadata.is_symlink() => match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_error) => continue,
+            },
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
@@ -85,7 +94,17 @@ mod tests {
         fs::write(folder.join("notes.txt"), "").unwrap();
         fs::create_dir(folder.join("sub.dem")).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(folder.join("missing.dem"), folder.join("link.dem")).unwrap();
+        {
+            use std::os::unix::fs::symlink;
+
+            symlink(folder.join("missing.dem"), folder.join("link.dem")).unwrap();
+            symlink(folder.join("b.dem"), folder.join("linked.dem")).unwrap();
+            // Sidecars are followed: one to a file, and one to nothing
+            fs::write(folder.join("target.txt"), "{ }").unwrap();
+            symlink(folder.join("target.txt"), folder.join("d.json")).unwrap();
+            symlink(folder.join("missing.json"), folder.join("e.json")).unwrap();
+            symlink(folder.join("f.json"), folder.join("f.json")).unwrap();
+        }
 
         let listing = list(folder.to_str().unwrap()).unwrap();
         let mut demos: Vec<_> = listing.demos.keys().cloned().collect();
@@ -94,7 +113,13 @@ mod tests {
         assert_eq!(demos, [name("a.dem"), name("b.dem")]);
         let mut sidecars: Vec<_> = listing.sidecars.keys().cloned().collect();
         sidecars.sort();
-        assert_eq!(sidecars, [name("a.dem"), name("c.dem")]);
+        if cfg!(unix) {
+            assert_eq!(sidecars, [name("a.dem"), name("c.dem"), name("d.dem")]);
+            // The stamp of the file the link names
+            assert_eq!(listing.sidecars[&name("d.dem")].file_size, 3);
+        } else {
+            assert_eq!(sidecars, [name("a.dem"), name("c.dem")]);
+        }
         assert_eq!(listing.demos[&name("b.dem")].file_size, 2);
     }
 

@@ -259,9 +259,12 @@ impl Library {
         let errors = query.has_errors();
 
         let (rows, mut players) = self.read(|connection| {
-            let rows = demo_rows(connection)?;
+            // One snapshot for both, so that a demo replaced at its path in between isn't paired
+            // with the other file's players. Nothing is written, so nothing needs committing.
+            let transaction = connection.transaction()?;
+            let rows = demo_rows(&transaction)?;
             let players = if needs.players && !errors {
-                player_rows(connection)?
+                player_rows(&transaction)?
             } else {
                 HashMap::new()
             };
@@ -564,7 +567,7 @@ struct DemoRow {
     hostname: Option<String>,
 }
 
-fn demo_rows(connection: &mut Connection) -> rusqlite::Result<Vec<DemoRow>> {
+fn demo_rows(connection: &Connection) -> rusqlite::Result<Vec<DemoRow>> {
     let mut statement = connection.prepare_cached(
         "SELECT path, folder, mtime_ns, size, name, server, client, map, playback_time, num_ticks,
             is_stv, events, tags, analysis, hostname, fingerprint
@@ -624,7 +627,7 @@ struct PlayerRow {
 }
 
 /// Every player of the library, by the path of their demo
-fn player_rows(connection: &mut Connection) -> rusqlite::Result<HashMap<String, Vec<PlayerRow>>> {
+fn player_rows(connection: &Connection) -> rusqlite::Result<HashMap<String, Vec<PlayerRow>>> {
     let mut statement = connection
         .prepare_cached("SELECT demo, steam_id, names, class_seconds, is_recorder FROM players")?;
     let mut rows = statement.query([])?;

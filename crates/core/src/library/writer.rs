@@ -212,8 +212,9 @@ enum Found {
     Nothing,
 }
 
-/// Reads the demo at `path`. Its stamp and its sidecar's are taken as the listing takes them,
-/// without following links, so that the two compare.
+/// Reads the demo at `path`. Its stamp and its sidecar's are taken as the listing takes them, so
+/// that the two compare: the demo's without following links, the sidecar's through them, as the
+/// sidecar is read.
 fn read(path: &str) -> Found {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => metadata,
@@ -227,7 +228,7 @@ fn read(path: &str) -> Found {
     };
     let stamp = FileStamp::of(&metadata);
     let json_path = Path::new(path).with_extension("json");
-    let sidecar = fs::symlink_metadata(&json_path)
+    let sidecar = fs::metadata(&json_path)
         .ok()
         .filter(fs::Metadata::is_file)
         .map(|metadata| FileStamp::of(&metadata));
@@ -383,11 +384,14 @@ fn refresh(
 }
 
 fn gone(connection: &mut Connection, paths: &[String]) -> rusqlite::Result<bool> {
-    // A demo that appeared at the path since the listing, as by a rename, stays
+    // A demo that appeared at the path since the listing, as by a rename, stays. So does one that
+    // can't be looked at now. Anything but a file, as a folder or a link put in its place, is no
+    // demo the listing would have.
     let gone: Vec<&String> = paths
         .iter()
-        .filter(|path| {
-            fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        .filter(|path| match fs::symlink_metadata(path) {
+            Ok(metadata) => !metadata.is_file(),
+            Err(error) => error.kind() == ErrorKind::NotFound,
         })
         .collect();
     if gone.is_empty() {

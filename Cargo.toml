@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/app", "crates/assets", "crates/core", "crates/gtk", "src-tauri"]
+members = ["crates/app", "crates/assets", "crates/core", "crates/gtk"]
 # Vendored dependencies are not ours to lint, format or test
 exclude = ["vendor/tf-demo-parser"]
 resolver = "3"
@@ -20,10 +20,6 @@ undocumented_unsafe_blocks = "warn"
 # Silence lints with `#[expect(..., reason = "...")]`, which warns once it is no longer needed
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
-
-# Disabled because of false positives inside tauri macros
-# Can be removed once https://github.com/tauri-apps/tauri/pull/14225 is merged
-used_underscore_binding = "allow"
 
 [profile.dev]
 opt-level = 3

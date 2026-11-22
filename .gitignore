@@ -1,19 +1,11 @@
-src-tauri/gen
- 
 # Logs
 logs
 *.log
-npm-debug.log*
 
-node_modules
-dist
 *.local
 .TODO
 
 target
-
-.eslintcache
-.stylelintcache
 
 # Local History VSCode Extension
 .history/

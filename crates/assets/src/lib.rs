@@ -70,25 +70,25 @@ pub struct ThemedIcon {
 
 /// The icon after a killstreak's count, 34×32, drawn at half size
 pub const KILLSTREAK_ICON: ThemedIcon = ThemedIcon {
-    dark: include_bytes!("../../../src/assets/kill_icons/killstreak_icon.png"),
-    light: include_bytes!("../../../src/assets/kill_icons/killstreak_icon_neg.png"),
+    dark: include_bytes!("../kill_icons/killstreak_icon.png"),
+    light: include_bytes!("../kill_icons/killstreak_icon_neg.png"),
 };
 
 /// The class icons, 64×64, from Scout to Engineer, in the order of `PlayerSummary::time_on_class`
 pub const CLASS_ICONS: [&[u8]; 9] = [
-    include_bytes!("../../../src/assets/class_icons/scout.png"),
-    include_bytes!("../../../src/assets/class_icons/sniper.png"),
-    include_bytes!("../../../src/assets/class_icons/soldier.png"),
-    include_bytes!("../../../src/assets/class_icons/demoman.png"),
-    include_bytes!("../../../src/assets/class_icons/medic.png"),
-    include_bytes!("../../../src/assets/class_icons/heavy.png"),
-    include_bytes!("../../../src/assets/class_icons/pyro.png"),
-    include_bytes!("../../../src/assets/class_icons/spy.png"),
-    include_bytes!("../../../src/assets/class_icons/engineer.png"),
+    include_bytes!("../class_icons/scout.png"),
+    include_bytes!("../class_icons/sniper.png"),
+    include_bytes!("../class_icons/soldier.png"),
+    include_bytes!("../class_icons/demoman.png"),
+    include_bytes!("../class_icons/medic.png"),
+    include_bytes!("../class_icons/heavy.png"),
+    include_bytes!("../class_icons/pyro.png"),
+    include_bytes!("../class_icons/spy.png"),
+    include_bytes!("../class_icons/engineer.png"),
 ];
 
 /// The about page's banner, 4096×1024
-pub const BANNER: &[u8] = include_bytes!("../../../src/assets/banner.png");
+pub const BANNER: &[u8] = include_bytes!("../banner.png");
 
 #[cfg(test)]
 mod tests {

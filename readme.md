@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./src/assets/banner.png" height="200">
+  <img src="./crates/assets/banner.png" height="200">
 </p>
 <p align="center">
   <a href="https://discord.gg/GduKxhYFhR">

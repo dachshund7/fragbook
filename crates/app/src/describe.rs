@@ -63,9 +63,9 @@ pub const fn team_name(team: Team) -> &'static str {
 pub fn capture_point_name(point_name: &str) -> &str {
     // English names by key, from the game's localisation files
     static NAMES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
-        // TODO: from `crates/assets` once the Tauri app's assets in `src/` are gone
+        // Beside the images in `crates/assets`, though only this crate reads them
         serde_json::from_str(include_str!(
-            "../../../src/assets/translations/capture_points.json"
+            "../../assets/translations/capture_points.json"
         ))
         .unwrap_or_else(|error| {
             log::error!("Could not read the capture point names: {error}");

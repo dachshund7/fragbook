@@ -1,9 +1,6 @@
 //! What the native apps' screens use: the backend, the settings and the RCON monitor, on a tokio
 //! runtime of their own
 //!
-//! Only the native apps create [`Services`]. The Tauri app uses [`Backend`] alone, with React
-//! still owning the settings and the RCON pings.
-//!
 //! The UIs never poll the backend's futures on their own executors: its file I/O, parses and
 //! timeouts need a tokio context. [`Services::spawn`] runs a future on the runtime, and its
 //! [`JoinHandle`] can be awaited from GTK's main loop or a Reactor background closure. State that

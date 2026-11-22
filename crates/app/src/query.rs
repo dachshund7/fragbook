@@ -1,7 +1,7 @@
 //! The search field's syntax, for the UIs: what to colour, what to say about the search, and how to
 //! write a value so that it reads back as itself
 //!
-//! The syntax itself is the core's (`fragbook_core::search`); the Tauri app keeps DemoMan's.
+//! The syntax itself is the core's (`fragbook_core::search`).
 
 pub use fragbook_core::search::{Highlight, HighlightKind, Problem, Query};
 

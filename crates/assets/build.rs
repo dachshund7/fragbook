@@ -1,8 +1,6 @@
 //! Generates the tables of the images the crate embeds: the map thumbnails by name, and the kill
 //! icons, cut out of their sprite sheets as one PNG per icon and theme, so that the UIs don't
 //! crop sprites
-//!
-//! The images are the Tauri app's, in `src/assets`, until it's deleted.
 
 use std::{
     env,
@@ -13,20 +11,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The Tauri app's assets, relative to this crate
-const ASSETS: &str = "../../src/assets";
-
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn main() -> Result<()> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    let assets = manifest_dir.join(ASSETS);
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
     let table = manifest_dir.join("kill_icons.tsv");
     for path in [
-        &assets.join("map_thumbnails"),
-        &assets.join("kill_icons"),
+        &manifest_dir.join("map_thumbnails"),
+        &manifest_dir.join("kill_icons"),
         &table,
     ] {
         println!("cargo::rerun-if-changed={}", path.display());
@@ -34,13 +28,13 @@ fn main() -> Result<()> {
 
     fs::write(
         out_dir.join("thumbnails.rs"),
-        thumbnails(&assets.join("map_thumbnails"))?,
+        thumbnails(&manifest_dir.join("map_thumbnails"))?,
     )?;
     fs::write(
         out_dir.join("kill_icons.rs"),
         kill_icons(
             &table,
-            &assets.join("kill_icons"),
+            &manifest_dir.join("kill_icons"),
             &out_dir.join("kill_icons"),
         )?,
     )?;

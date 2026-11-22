@@ -4,16 +4,6 @@
     "vadimcn.vscode-lldb",
 
     // Essential for rust development
-    "rust-lang.rust-analyzer",
-
-    // Not essential, adds tauri snippets
-    // and validation for the tauri config
-    "tauri-apps.tauri-vscode",
-
-    // Eslint integration
-    "dbaeumer.vscode-eslint",
-
-    // Prettier for js and rust
-    "esbenp.prettier-vscode"
+    "rust-lang.rust-analyzer"
   ]
 }

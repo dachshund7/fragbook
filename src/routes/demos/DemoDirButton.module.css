@@ -1,9 +1,0 @@
-.root {
-  background-color: var(--mantine-color-default);
-  border-radius: var(--mantine-radius-sm);
-  padding: var(--mantine-spacing-sm);
-
-  &:hover {
-    background-color: var(--mantine-color-default-hover);
-  }
-}

@@ -1,8 +1,8 @@
 //! The native apps' settings, in a JSON file in the configuration directory
 //!
-//! Debug builds keep their own file (`settings-dev.json`), as dev and release builds of the Tauri
-//! app kept their own webview storage. The keys are those the Tauri app stored, so that importing
-//! its settings maps one to one, plus `colorScheme`, which it didn't have (it was always dark):
+//! Debug builds keep their own file (`settings-dev.json`), as dev and release builds of DemoMan
+//! kept their own webview storage. The keys are those DemoMan stored, so that importing its
+//! settings maps one to one, plus `colorScheme`, which it didn't have (it was always dark):
 //!
 //! ```json
 //! {

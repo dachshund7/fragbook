@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The jobs only read the code
+permissions:
+  contents: read
+
+# A new push to a branch cancels the run of the previous one
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# As in release.yml, the actions are pinned to commits, which a tag moved to other code can't
+# change, as the jobs on main can save to its cache; the comments name the releases they are.
+# Update all the workflows together. The checkouts don't keep the token in .git, where the code a
+# job builds could read it. The advisories check is in advisories.yml
+
+jobs:
+  # Formatting and spelling, which don't need the app to build
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner has rustup, which brings its stable toolchain up to date, with rustfmt, without
+      # an action from elsewhere
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+          rustup default stable
+
+      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: typos
+
+      - name: Check the formatting
+        run: cargo fmt --all --check
+
+      - name: Check the spelling
+        run: typos
+
+  # The build, clippy, the tests, and the validation of the desktop file and the MIME type. On
+  # Ubuntu 24.04, whose GTK 4.14 and libadwaita 1.5 (GNOME 46) are the app's floor, so that a newer
+  # API used without a feature check fails here
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev \
+            gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-girepository-2.0 python3-gi \
+            desktop-file-utils libxml2-utils
+
+      # The release crates/gtk/build.rs pins; Ubuntu 24.04 packages 0.12.0. It runs from its
+      # source tree, with the config.py its meson build would generate
+      - name: Install blueprint-compiler
+        run: |
+          version=0.22.2
+          curl -sSfL -o blueprint-compiler.tar.gz \
+            "https://gitlab.gnome.org/GNOME/blueprint-compiler/-/archive/v$version/blueprint-compiler-v$version.tar.gz"
+          echo "ba4dddeb22a1929ed5987e74cb69c592e22bc74f0c04cfdb9028b907cf688af6  blueprint-compiler.tar.gz" \
+            | sha256sum --check
+          dir="$RUNNER_TEMP/blueprint-compiler"
+          mkdir -p "$dir"
+          tar xzf blueprint-compiler.tar.gz --strip-components=1 -C "$dir"
+          printf 'VERSION = "%s"\nDATADIR = ""\n' "$version" > "$dir/blueprintcompiler/config.py"
+          echo "BLUEPRINT_COMPILER=$dir/blueprint-compiler.py" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # --locked everywhere, so that a Cargo.toml change committed without its Cargo.lock fails
+      # rather than building from a lockfile that isn't the committed one, which the advisories
+      # check doesn't see
+      - name: Clippy
+        run: cargo clippy --locked --all-features --tests -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --all-features
+
+      - name: Validate the desktop file and the MIME type
+        run: |
+          desktop-file-validate crates/gtk/packaging/io.github.dachshund7.Fragbook.desktop
+          xmllint --noout crates/gtk/packaging/io.github.dachshund7.Fragbook.xml

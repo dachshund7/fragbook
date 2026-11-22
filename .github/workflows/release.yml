@@ -1,0 +1,125 @@
+name: Release
+
+# A prebuilt tarball of the GTK app, fragbook-<version>-x86_64-linux.tar.gz. Pushing a version's
+# tag builds it and puts it in a draft release, with notes GitHub writes from the merged pull
+# requests, grouped by their labels (.github/release.yml), which is checked and published by hand:
+# a published release can be immutable, and files can't be added to it then. Run by hand, it only
+# builds the tarball, in the artifacts of the run, to try it before a release
+on:
+  push:
+    tags: ['[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two pushes of a tag build one after the other, rather than racing to make its draft
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# As the draft job can write to the repository, the actions are pinned to commits, which a tag
+# moved to other code can't change; the comments name the releases they are. The checkout doesn't
+# keep the token in .git, where the code a build runs could read it
+
+jobs:
+  # The binary links the system's GTK and libadwaita, and its glibc, so it's built on Ubuntu
+  # 24.04, as in ci.yml: the oldest distribution with GNOME 46's libraries, the app's floor, so
+  # that it runs on every one with them. Built from its sources alone, without ci.yml's cache,
+  # which the runs on main save to
+  tarball:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev \
+            gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-girepository-2.0 python3-gi
+
+      # As in ci.yml
+      - name: Install blueprint-compiler
+        run: |
+          version=0.22.2
+          curl -sSfL -o blueprint-compiler.tar.gz \
+            "https://gitlab.gnome.org/GNOME/blueprint-compiler/-/archive/v$version/blueprint-compiler-v$version.tar.gz"
+          echo "ba4dddeb22a1929ed5987e74cb69c592e22bc74f0c04cfdb9028b907cf688af6  blueprint-compiler.tar.gz" \
+            | sha256sum --check
+          dir="$RUNNER_TEMP/blueprint-compiler"
+          mkdir -p "$dir"
+          tar xzf blueprint-compiler.tar.gz --strip-components=1 -C "$dir"
+          printf 'VERSION = "%s"\nDATADIR = ""\n' "$version" > "$dir/blueprintcompiler/config.py"
+          echo "BLUEPRINT_COMPILER=$dir/blueprint-compiler.py" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      # Optimized across crates, which makes the binary smaller, and without a symbol table. Local
+      # release builds leave both out, to build quickly and keep the function names for profiling
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'true'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --release --locked -p fragbook-gtk
+
+      # The version is the workspace's; a tag pushed for another one stops here
+      - name: Build the tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo pkgid -p fragbook-gtk | sed 's/.*@//')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$TAG" != "$version" ]; then
+            echo "::error::The tag $TAG isn't the version in Cargo.toml, $version"
+            exit 1
+          fi
+          crates/gtk/packaging/make-tarball.sh target/release/fragbook "$version" dist
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fragbook-tarball
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # The only job that can write to the repository. The build runs the code of every crate, its
+  # build scripts and macros, so it gets a token that only reads; this job runs none of the
+  # repository's code, only gh and GitHub's own actions, to put what it built in a draft release
+  draft:
+    if: github.event_name == 'push'
+    needs: [tarball]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      # A re-run puts the files in the draft it made before, and stops at a release that was
+      # published
+      - name: Make the draft release
+        run: |
+          shopt -s failglob
+          files=(dist/*.tar.gz)
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != true ]; then
+              echo "::error::The release $TAG is published already"
+              exit 1
+            fi
+            gh release upload "$TAG" --clobber "${files[@]}"
+          else
+            gh release create "$TAG" --draft --verify-tag --generate-notes \
+              --title "Fragbook $TAG" "${files[@]}"
+          fi

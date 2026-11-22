@@ -1,0 +1,15 @@
+# cargo deny check advisories, which the Advisories workflow runs: the crates in Cargo.lock against
+# the RustSec advisory database. Only the advisories are checked; the licenses and the sources of
+# the crates are left to review
+[advisories]
+# A crate no longer maintained only fails the check if Fragbook depends on it itself; for the
+# crates of its dependencies, it's up to them, as for proc-macro-error, which rcon's err-derive uses
+unmaintained = "workspace"
+# An advisory that doesn't apply to Fragbook goes here, with the reason
+ignore = []
+
+# Only the crates built for the system the app is built for are checked, so that an advisory about
+# a crate that only Windows or macOS builds use (winapi, objc) doesn't fail the daily check. The
+# WinUI app will add Windows
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]

@@ -14,11 +14,11 @@ The Cargo workspace root is the repo root (members `crates/app`, `crates/assets`
 
 ```sh
 cargo run -p fragbook-gtk [-- demo.dem]   # run the GTK app
-cargo fmt --check && cargo clippy --all-features --tests -- -D warnings   # run before committing, as CI does
+cargo fmt --check && cargo clippy --all-features --tests -- -D warnings && typos   # run before committing, as CI does
 cargo fmt                                  # format
 ```
 
-- `clippy::pedantic` and a few `restriction` lints are enabled workspace-wide in the root `Cargo.toml`, so they fail CI. Silence a justified case with `#[expect(lint, reason = "...")]`: `#[allow]` and attributes without a reason are rejected, and CI also fails on an `expect` whose lint no longer fires. `unsafe` blocks need a `// SAFETY:` comment.
+- CI (`.github/workflows/ci.yml`) checks the formatting and the spelling (`typos`, with `.typos.toml`'s exceptions, such as TF2's names), and builds, lints and tests the workspace on Ubuntu 24.04, whose GTK and libadwaita are the app's floor, with `--locked`; `advisories.yml` checks `Cargo.lock` against RustSec's advisories with `cargo deny` (`deny.toml`) and the workflows with `zizmor`, daily as well. The actions are pinned to commits, with their releases in comments, and the checkouts don't keep the token. `clippy::pedantic` and a few `restriction` lints are enabled workspace-wide in the root `Cargo.toml`, so they fail CI. Silence a justified case with `#[expect(lint, reason = "...")]`: `#[allow]` and attributes without a reason are rejected, and CI also fails on an `expect` whose lint no longer fires. `unsafe` blocks need a `// SAFETY:` comment.
 - The GTK app needs GTK 4.14 and libadwaita 1.5 or newer, and blueprint-compiler 0.22.2 exactly (`crates/gtk/build.rs` checks; `BLUEPRINT_COMPILER` names another copy). CI installs that release from GNOME's GitLab, since Ubuntu 24.04 has 0.12.0. The crate builds a stub `main` off Linux, so that the workspace builds on Windows for the WinUI app to come.
 - `crates/gtk/packaging/make-tarball.sh <binary> <version> <output dir>` lays a release out as an install prefix (`bin/fragbook`, and under `share/` the desktop entry, the `.dem` MIME type and the app icon) and packs it as `fragbook-<version>-x86_64-linux.tar.gz`. `desktop-file-validate` and `xmllint` check the two files.
 - The `fragbook-*` library crates (all but `fragbook-gtk`) have `clippy::pedantic` check what they export: `missing_errors_doc`, `must_use_candidate` and the like. Keep what only a crate uses `pub(crate)`, and give exported functions a `# Errors` section.
@@ -174,4 +174,4 @@ The apps search a SQLite database of every demo of the folders the user added (`
 
 ## Releases
 
-The app version is `version` under `[workspace.package]` in the root `Cargo.toml`, which every crate inherits. No workflow builds releases yet.
+The app version is `version` under `[workspace.package]` in the root `Cargo.toml`, which every crate inherits. Pushing a tag that is that version (`2.3.0`) runs `.github/workflows/release.yml`, which builds the GTK app with LTO on Ubuntu 24.04, packs it with `make-tarball.sh`, and puts the tarball in a draft GitHub release, with GitHub's notes grouped by PR label (`changelog:highlight`, `changelog:feature`, `changelog:fix`, `changelog:hidden`; `.github/release.yml`). Only the draft job can write to the repository, and it runs none of its code. Run by hand, the workflow only builds the tarball. `RELEASING.md` has the checklist, and the dependency updates between releases.

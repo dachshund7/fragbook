@@ -1,0 +1,21 @@
+[files]
+# The vendored parser isn't ours to spell-check, as clippy and rustfmt skip it too
+extend-exclude = ["vendor/*"]
+
+[default.extend-identifiers]
+# "PNGs", which typos splits into PN and Gs
+PNGs = "PNGs"
+
+[default.extend-words]
+# TF2's PASS Time game mode, in its weapons' and conditions' names
+PASSTIME = "PASSTIME"
+# The Spy-cicle, a TF2 knife, in the kill icons' names
+cicle = "cicle"
+# A TF2 bot's name, in tests of the search
+Gentlemanne = "Gentlemanne"
+# Relm4, the GTK framework the app doesn't use
+Relm = "Relm"
+# "player" mistyped, in a test of how near a mistyped field is to its name
+palyer = "palyer"
+# "badwater ba", a phrase still being typed, in tests of the lexer
+ba = "ba"

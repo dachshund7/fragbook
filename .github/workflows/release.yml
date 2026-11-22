@@ -4,7 +4,7 @@ name: Release
 # tag builds it and puts it in a draft release, with the version's section of the change log as
 # its notes, which is checked and published by hand: a published release can be immutable, and
 # files can't be added to it then. Run by hand, it only builds the tarball, in the artifacts of the
-# run, to try it before a release
+# run, to try it before a release: on the release commit, before its tag (RELEASING.md)
 on:
   push:
     tags: ['[0-9]*']
@@ -41,13 +41,14 @@ jobs:
       - name: Install blueprint-compiler
         run: |
           version=0.22.2
-          curl -sSfL -o blueprint-compiler.tar.gz \
-            "https://gitlab.gnome.org/GNOME/blueprint-compiler/-/archive/v$version/blueprint-compiler-v$version.tar.gz"
-          echo "ba4dddeb22a1929ed5987e74cb69c592e22bc74f0c04cfdb9028b907cf688af6  blueprint-compiler.tar.gz" \
-            | sha256sum --check
+          commit=ed35ac74de0c1bb1f5e852410b97edd1f08904c9
           dir="$RUNNER_TEMP/blueprint-compiler"
-          mkdir -p "$dir"
-          tar xzf blueprint-compiler.tar.gz --strip-components=1 -C "$dir"
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v$version" \
+            https://gitlab.gnome.org/GNOME/blueprint-compiler.git "$dir"
+          if [ "$(git -C "$dir" rev-parse HEAD)" != "$commit" ]; then
+            echo "::error::blueprint-compiler's v$version tag doesn't name $commit"
+            exit 1
+          fi
           printf 'VERSION = "%s"\nDATADIR = ""\n' "$version" > "$dir/blueprintcompiler/config.py"
           echo "BLUEPRINT_COMPILER=$dir/blueprint-compiler.py" >> "$GITHUB_ENV"
 
@@ -60,6 +61,31 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
 
+      # Before the build, so that a mistake shows at once: the version is the workspace's (read
+      # --locked, which leaves a Cargo.lock that doesn't follow it for the build to fail on), a tag
+      # pushed for another one stops here, and the change log needs a section for it, which the
+      # draft takes its notes from. A run by hand, which may only try a build, warns of a missing
+      # section instead
+      - name: Check the version and the change log
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo pkgid --locked -p fragbook-gtk | sed 's/.*@//')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$TAG" != "$version" ]; then
+            echo "::error::The tag $TAG isn't the version in Cargo.toml, $version"
+            exit 1
+          fi
+          heading="## [${version%%-*}]"
+          if ! awk -v h="$heading" 'index($0, h) == 1 { found = 1 } END { exit !found }' CHANGES.md; then
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::CHANGES.md has no section for ${version%%-*}"
+              exit 1
+            fi
+            echo "::warning::CHANGES.md has no section for ${version%%-*} yet, which its tag needs"
+          fi
+
       # Optimized across crates, which makes the binary smaller, and without a symbol table. Local
       # release builds leave both out, to build quickly and keep the function names for profiling
       - name: Build
@@ -69,17 +95,10 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: symbols
         run: cargo build --release --locked -p fragbook-gtk
 
-      # The version is the workspace's; a tag pushed for another one stops here
       - name: Build the tarball
         env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version=$(cargo pkgid -p fragbook-gtk | sed 's/.*@//')
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$TAG" != "$version" ]; then
-            echo "::error::The tag $TAG isn't the version in Cargo.toml, $version"
-            exit 1
-          fi
-          crates/gtk/packaging/make-tarball.sh target/release/fragbook "$version" dist
+          VERSION: ${{ steps.version.outputs.version }}
+        run: crates/gtk/packaging/make-tarball.sh target/release/fragbook "$VERSION" dist
 
       - name: Upload the tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -108,11 +127,13 @@ jobs:
           merge-multiple: true
 
       # The notes are the change log's section for the version (an rc's are its version's), read
-      # from the tagged commit through the API, which runs none of the repository's code
+      # through the API, which runs none of the repository's code, from the commit the tag named
+      # when the workflow started ($GITHUB_SHA), so that neither a branch of the tag's name nor a
+      # tag moved since can give other notes
       - name: Take the notes from the change log
         run: |
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GH_REPO/contents/CHANGES.md?ref=$TAG" > changes.md
+          gh api -X GET -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GH_REPO/contents/CHANGES.md" -f ref="$GITHUB_SHA" > changes.md
           awk -v v="${TAG%%-*}" '
             /^## \[/ { if (found) exit; found = index($0, "## [" v "]") == 1; next }
             !found { next }
@@ -124,19 +145,26 @@ jobs:
             exit 1
           fi
 
-      # A re-run puts the files in the draft it made before, and stops at a release that was
-      # published
+      # A re-run puts the files and the notes in the draft it made before, and stops at a release
+      # that was published, or one it can't look up for another reason than that there's none. A
+      # tag with a suffix, as 2.3.0-rc1, makes a pre-release
       - name: Make the draft release
         run: |
           shopt -s failglob
           files=(dist/*.tar.gz)
-          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>&1); then
             if [ "$draft" != true ]; then
               echo "::error::The release $TAG is published already"
               exit 1
             fi
             gh release upload "$TAG" --clobber "${files[@]}"
-          else
-            gh release create "$TAG" --draft --verify-tag --notes-file notes.md \
+            gh release edit "$TAG" --notes-file notes.md
+          elif [[ $draft == *"release not found"* ]]; then
+            prerelease=()
+            [[ $TAG == *-* ]] && prerelease=(--prerelease)
+            gh release create "$TAG" --draft "${prerelease[@]}" --verify-tag --notes-file notes.md \
               --title "Fragbook $TAG" "${files[@]}"
+          else
+            echo "::error::Could not look up the release $TAG: $draft"
+            exit 1
           fi

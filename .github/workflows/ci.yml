@@ -59,18 +59,21 @@ jobs:
             gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-girepository-2.0 python3-gi \
             desktop-file-utils libxml2-utils
 
-      # The release crates/gtk/build.rs pins; Ubuntu 24.04 packages 0.12.0. It runs from its
-      # source tree, with the config.py its meson build would generate
+      # The release crates/gtk/build.rs pins; Ubuntu 24.04 packages 0.12.0. Cloned at its tag,
+      # which must name the commit given here, rather than downloaded as an archive, whose bytes
+      # GitLab may change as it makes them anew. It runs from its source tree, with the config.py
+      # its meson build would generate
       - name: Install blueprint-compiler
         run: |
           version=0.22.2
-          curl -sSfL -o blueprint-compiler.tar.gz \
-            "https://gitlab.gnome.org/GNOME/blueprint-compiler/-/archive/v$version/blueprint-compiler-v$version.tar.gz"
-          echo "ba4dddeb22a1929ed5987e74cb69c592e22bc74f0c04cfdb9028b907cf688af6  blueprint-compiler.tar.gz" \
-            | sha256sum --check
+          commit=ed35ac74de0c1bb1f5e852410b97edd1f08904c9
           dir="$RUNNER_TEMP/blueprint-compiler"
-          mkdir -p "$dir"
-          tar xzf blueprint-compiler.tar.gz --strip-components=1 -C "$dir"
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v$version" \
+            https://gitlab.gnome.org/GNOME/blueprint-compiler.git "$dir"
+          if [ "$(git -C "$dir" rev-parse HEAD)" != "$commit" ]; then
+            echo "::error::blueprint-compiler's v$version tag doesn't name $commit"
+            exit 1
+          fi
           printf 'VERSION = "%s"\nDATADIR = ""\n' "$version" > "$dir/blueprintcompiler/config.py"
           echo "BLUEPRINT_COMPILER=$dir/blueprint-compiler.py" >> "$GITHUB_ENV"
 
@@ -87,9 +90,10 @@ jobs:
 
       # --locked everywhere, so that a Cargo.toml change committed without its Cargo.lock fails
       # rather than building from a lockfile that isn't the committed one, which the advisories
-      # check doesn't see
+      # check doesn't see. Every target, so that the app's binary is linted as it ships, outside
+      # cfg(test), and its tests too
       - name: Clippy
-        run: cargo clippy --locked --all-features --tests -- -D warnings
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
 
       - name: Tests
         run: cargo test --locked --all-features

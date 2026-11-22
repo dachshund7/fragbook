@@ -5,6 +5,10 @@
 # A crate no longer maintained only fails the check if Fragbook depends on it itself; for the
 # crates of its dependencies, it's up to them, as for proc-macro-error, which rcon's err-derive uses
 unmaintained = "workspace"
+# An unsound crate fails it wherever it is, as a release of glib, which gtk4 brings in, would
+# (RUSTSEC-2024-0429 was one). The default is "workspace", as for the unmaintained ones, which
+# would miss it
+unsound = "all"
 # An advisory that doesn't apply to Fragbook goes here, with the reason
 ignore = []
 

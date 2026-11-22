@@ -6,9 +6,11 @@ Release
 
 Versions are `major.minor.patch`, in `version` under `[workspace.package]` in the root
 [`Cargo.toml`](./Cargo.toml), which every crate inherits. The tag is the version itself, such as
-`2.3.0`, without a `v`.
+`2.3.0`, without a `v`. The release commit goes up and passes CI before the tag does, so that a
+mistake is found while it can still be fixed without moving a signed tag.
 
-- [ ] Set the version in `Cargo.toml`, and build once so that `Cargo.lock` follows
+- [ ] Set the version in `Cargo.toml`, and build once so that `Cargo.lock` follows (the release
+  builds with `--locked`, and fails on a `Cargo.lock` that didn't)
 - [ ] Update the [change log](./CHANGES.md): rename its `[unreleased]` section to the version, with
   the date of the tag, as `## [2.3.0] - 2026-12-01`, and add a new `[unreleased]` above it. Its
   sections, each left out when empty:
@@ -16,19 +18,25 @@ Versions are `major.minor.patch`, in `version` under `[workspace.package]` in th
   - [ ] **Changed**: changes to what was there, UI updates and improvements
   - [ ] **Fixed**: bug fixes
   - [ ] **Removed**: features, settings and UI taken out
-- [ ] Run the Release workflow by hand on the branch to release, and try the tarball from the run's
-  artifacts. CI doesn't build with the release's optimizations (LTO), so this is the only build
-  like the release's before the tag
-- [ ] `git commit -m 'Release Fragbook $VERSION'`
-- [ ] `git tag -s $VERSION -m "Fragbook $VERSION"`
-- [ ] `git push origin HEAD && git push origin $VERSION`; the tag makes the Release workflow build
-  the tarball and put it in a draft release, `fragbook-$VERSION-x86_64-linux.tar.gz`, with the
-  version's section of the change log as its notes. A tag that isn't the version in `Cargo.toml`,
-  or a change log without a section for it, stops the workflow
-- [ ] Check the draft's file and notes, wait until the CI workflow has passed on the release commit
-  and the last run of the Advisories workflow on main has passed too, and publish the draft. Once
-  published, a release's tag and files can't be changed if releases are immutable (Settings →
-  General → Releases), so a mistake found afterwards needs a new version
+- [ ] `git commit -m "Release Fragbook $VERSION"`, and push it, without the tag
+- [ ] Wait until the CI workflow has passed on the release commit
+- [ ] Run the Release workflow by hand on that commit (`gh workflow run release.yml --ref main`),
+  and try the tarball from the run's artifacts. It checks the version and the change log as the
+  tag's run will, though a missing section is only a warning here, and CI doesn't build with the
+  release's optimizations (LTO), so this is the only build like the release's before the tag
+- [ ] `git tag -s "$VERSION" -m "Fragbook $VERSION"` on that commit, and `git push origin
+  "$VERSION"`; the tag makes the Release workflow build the tarball again and put it in a draft
+  release, `fragbook-$VERSION-x86_64-linux.tar.gz`, with the version's section of the change log
+  as its notes. A tag that isn't the version in `Cargo.toml`, or a change log without a section
+  for it, stops the workflow before the build
+- [ ] Check the draft's file and notes, wait until the last run of the Advisories workflow on main
+  has passed too, and publish the draft. Once published, a release's tag and files can't be
+  changed if releases are immutable (Settings → General → Releases), so a mistake found afterwards
+  needs a new version
+
+A release candidate has a suffix: set the version to `2.3.0-rc1` in `Cargo.toml` and tag it so.
+Its notes are the section of the version it's a candidate for, `## [2.3.0] - …`, so that section
+is there from the first candidate on, and the draft is marked as a pre-release.
 
 Dependencies
 ------------

@@ -22,7 +22,13 @@ mod imp {
     #[template(resource = "/io/github/dachshund7/Fragbook/ui/timeline.ui")]
     pub struct TimelineTab {
         #[template_child]
+        pub filters: gtk::TemplateChild<gtk::Box>,
+        #[template_child]
         pub categories: gtk::TemplateChild<gtk::FlowBox>,
+        #[template_child]
+        pub categories_button: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub categories_popover: gtk::TemplateChild<gtk::Popover>,
         #[template_child]
         pub chat_search: gtk::TemplateChild<gtk::SearchEntry>,
         #[template_child]
@@ -57,6 +63,32 @@ glib::wrapper! {
     pub struct TimelineTab(ObjectSubclass<imp::TimelineTab>)
         @extends gtk::Box, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
+impl TimelineTab {
+    /// Puts the categories in the Show button's popover, one a line, for a narrow page, which
+    /// they would otherwise take several rows of; or back above the chat search
+    pub fn set_narrow(&self, narrow: bool) {
+        let imp = self.imp();
+        let categories = &*imp.categories;
+        // Not by the parent: a popover holds its child inside a widget of its own
+        let in_popover = imp.categories_popover.child().as_ref() == Some(categories.upcast_ref());
+        if narrow == in_popover {
+            return;
+        }
+        if narrow {
+            imp.filters.remove(categories);
+            categories.set_max_children_per_line(1);
+            categories.set_min_children_per_line(1);
+            imp.categories_popover.set_child(Some(categories));
+        } else {
+            imp.categories_popover.set_child(None::<&gtk::Widget>);
+            categories.set_min_children_per_line(2);
+            categories.set_max_children_per_line(8);
+            imp.filters.prepend(categories);
+        }
+        imp.categories_button.set_visible(narrow);
+    }
 }
 
 /// The tab and what it shows
@@ -138,6 +170,10 @@ impl Timeline {
 
     pub fn widget(&self) -> &gtk::Widget {
         self.tab.upcast_ref()
+    }
+
+    pub const fn tab(&self) -> &TimelineTab {
+        &self.tab
     }
 
     pub fn render(

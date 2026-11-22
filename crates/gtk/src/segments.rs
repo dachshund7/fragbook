@@ -28,7 +28,12 @@ pub fn render(content: &gtk::Box, row: &Row, images: &Images) {
 
     for segment in &row.segments {
         let widget: gtk::Widget = match segment {
-            Segment::Text(text) => label(text, &[]).upcast(),
+            Segment::Text(text) => {
+                let text_label = label(text, &[]);
+                // Shortened in a narrow window, as a long chat message is
+                text_label.set_tooltip_text(Some(text));
+                text_label.upcast()
+            }
             Segment::Player { name, team } => label(name, &[team_class(*team)]).upcast(),
             Segment::Team(team) => label(describe::team_name(*team), &[team_class(*team)]).upcast(),
             Segment::KillIcon(name) => {
@@ -68,10 +73,14 @@ pub fn render(content: &gtk::Box, row: &Row, images: &Images) {
     }
 }
 
+/// Ellipsized, so that the longest chat message doesn't set the list's width, and the
+/// window's with it. Not wrapping: a horizontal box of wrapping labels measures a natural height
+/// below its minimum, which GTK warns of.
 fn label(text: &str, css_classes: &[&str]) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
         .use_markup(false)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
         .css_classes(css_classes)
         .build()
 }

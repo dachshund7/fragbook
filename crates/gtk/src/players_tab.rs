@@ -14,6 +14,8 @@ use gtk::{glib, prelude::*};
 use crate::{class_bar::ClassBar, images::Images, rendering::Rendering, segments::team_class};
 
 mod imp {
+    use std::cell::{Cell, RefCell};
+
     use adw::subclass::prelude::*;
     use gtk::{CompositeTemplate, glib};
 
@@ -24,6 +26,12 @@ mod imp {
         pub blue_score: gtk::TemplateChild<gtk::Label>,
         #[template_child]
         pub red_score: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub teams: gtk::TemplateChild<gtk::Box>,
+        /// Whether the details page has its narrow layout
+        pub narrow: Cell<bool>,
+        /// The scoreboard's cells, with their rows and columns in `SCOREBOARD_STATS`
+        pub cells: RefCell<Vec<(gtk::Widget, i32, i32)>>,
         #[template_child]
         pub blue_list: gtk::TemplateChild<gtk::ListBox>,
         #[template_child]
@@ -121,6 +129,10 @@ impl Players {
 
     pub fn widget(&self) -> &gtk::Widget {
         self.stack.upcast_ref()
+    }
+
+    pub const fn tab(&self) -> &PlayersTab {
+        &self.tab
     }
 
     pub fn render(
@@ -283,6 +295,8 @@ impl Players {
         while let Some(child) = imp.scoreboard.first_child() {
             imp.scoreboard.remove(&child);
         }
+        let mut cells = imp.cells.borrow_mut();
+        cells.clear();
         for (row, stats) in (0..).zip(SCOREBOARD_STATS) {
             for (column, (label, value)) in (0..).zip(stats) {
                 let value = value(scoreboard);
@@ -300,9 +314,46 @@ impl Players {
                     value_label.add_css_class("stat-nonzero");
                 }
                 cell.append(&value_label);
-                imp.scoreboard.attach(&cell, column, row, 1, 1);
+                let (x, y) = cell_position(row, column, imp.narrow.get());
+                imp.scoreboard.attach(&cell, x, y, 1, 1);
+                cells.push((cell.upcast(), row, column));
             }
         }
+    }
+}
+
+impl PlayersTab {
+    /// Lays the tab out for the details page's narrow layout, or back: the teams' tables one
+    /// above the other, and the scoreboard in two columns
+    pub fn set_narrow(&self, narrow: bool) {
+        let imp = self.imp();
+        if imp.narrow.replace(narrow) == narrow {
+            return;
+        }
+        imp.teams.set_orientation(if narrow {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+        for (cell, row, column) in imp.cells.borrow().iter() {
+            imp.scoreboard.remove(cell);
+            let (x, y) = cell_position(*row, *column, narrow);
+            imp.scoreboard.attach(cell, x, y, 1, 1);
+        }
+    }
+}
+
+/// Where the scoreboard's stat at `row` and `column` of `SCOREBOARD_STATS` goes: there, or in
+/// a narrow layout in two columns, the right half under the left, so that each column of related
+/// stats stays together
+fn cell_position(row: i32, column: i32, narrow: bool) -> (i32, i32) {
+    // 4, from the type
+    let rows = i32::try_from(SCOREBOARD_STATS.len()).unwrap_or(i32::MAX);
+
+    if narrow {
+        (column % 2, row + rows * (column / 2))
+    } else {
+        (column, row)
     }
 }
 

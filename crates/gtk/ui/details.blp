@@ -2,317 +2,365 @@ using Gtk 4.0;
 using Adw 1;
 
 template $FragbookDetailsPage: Adw.NavigationPage {
-  child: Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {
-      title-widget: Gtk.Box {
-        spacing: 6;
+  // Its minimum is its own rather than its content's: below a width, a breakpoint gives the page
+  // a narrow layout (`details.rs`), within which the content fits. Less than the window's
+  // 360×480, which adds its border to it.
+  child: Adw.BreakpointBin breakpoint_bin {
+    width-request: 340;
+    height-request: 300;
 
-        Adw.WindowTitle title {}
+    child: Adw.ToolbarView {
+      [top]
+      Adw.HeaderBar {
+        title-widget: Gtk.Box {
+          spacing: 6;
 
-        Gtk.Button rename {
-          icon-name: "document-edit-symbolic";
-          tooltip-text: "Rename Demo";
-          valign: center;
-          action-name: "details.rename";
+          Adw.WindowTitle title {}
 
-          styles [
-            "flat",
-          ]
-        }
-      };
-
-      [end]
-      $FragbookHeaderEnd header_end {}
-
-      [end]
-      Gtk.MenuButton tags_button {
-        tooltip-text: "Tags";
-
-        child: Gtk.Box {
-          spacing: 4;
-
-          Gtk.Image {
-            icon-name: "tag-symbolic";
-          }
-
-          Gtk.Label tag_count {}
-        };
-
-        popover: Gtk.Popover tags_popover {
-          child: Gtk.Box {
-            orientation: vertical;
-            spacing: 6;
-            width-request: 250;
-
-            Gtk.SearchEntry tag_search {
-              placeholder-text: "Search or create tag";
-            }
-
-            Gtk.ScrolledWindow {
-              hscrollbar-policy: never;
-              propagate-natural-height: true;
-              max-content-height: 300;
-
-              child: Gtk.ListBox tag_list {
-                selection-mode: none;
-
-                styles [
-                  "navigation-sidebar",
-                ]
-              };
-            }
-          };
-        };
-      }
-
-      [end]
-      Gtk.Button {
-        icon-name: "folder-open-symbolic";
-        tooltip-text: "Show in Folder";
-        action-name: "details.show-in-folder";
-      }
-
-      [end]
-      Gtk.Button {
-        icon-name: "user-trash-symbolic";
-        tooltip-text: "Delete Demo";
-        action-name: "details.delete";
-      }
-    }
-
-    content: Gtk.Stack stack {
-      Gtk.StackPage {
-        name: "loading";
-
-        child: Gtk.Spinner {
-          spinning: true;
-          halign: center;
-          valign: center;
-          width-request: 32;
-          height-request: 32;
-        };
-      }
-
-      Gtk.StackPage {
-        name: "error";
-
-        child: Adw.StatusPage demo_error {
-          icon-name: "dialog-error-symbolic";
-          title: "Could Not Read the Demo";
-
-          child: Gtk.Button {
-            label: "_Try Again";
-            use-underline: true;
-            halign: center;
-            action-name: "details.retry";
+          Gtk.Button rename {
+            icon-name: "document-edit-symbolic";
+            tooltip-text: "Rename Demo";
+            valign: center;
+            action-name: "details.rename";
 
             styles [
-              "pill",
+              "flat",
             ]
-          };
+          }
         };
+
+        [end]
+        $FragbookHeaderEnd header_end {}
+
+        [end]
+        Gtk.MenuButton tags_button {
+          tooltip-text: "Tags";
+
+          child: Gtk.Box {
+            spacing: 4;
+
+            Gtk.Image {
+              icon-name: "tag-symbolic";
+            }
+
+            Gtk.Label tag_count {}
+          };
+
+          popover: Gtk.Popover tags_popover {
+            child: Gtk.Box {
+              orientation: vertical;
+              spacing: 6;
+              width-request: 250;
+
+              Gtk.SearchEntry tag_search {
+                placeholder-text: "Search or create tag";
+              }
+
+              Gtk.ScrolledWindow {
+                hscrollbar-policy: never;
+                propagate-natural-height: true;
+                max-content-height: 300;
+
+                child: Gtk.ListBox tag_list {
+                  selection-mode: none;
+
+                  styles [
+                    "navigation-sidebar",
+                  ]
+                };
+              }
+            };
+          };
+        }
+
+        [end]
+        Gtk.Button show_in_folder {
+          icon-name: "folder-open-symbolic";
+          tooltip-text: "Show in Folder";
+          action-name: "details.show-in-folder";
+        }
+
+        [end]
+        Gtk.Button delete {
+          icon-name: "user-trash-symbolic";
+          tooltip-text: "Delete Demo";
+          action-name: "details.delete";
+        }
       }
 
-      Gtk.StackPage {
-        name: "demo";
+      content: Gtk.Stack stack {
+        Gtk.StackPage {
+          name: "loading";
 
-        child: Gtk.Box {
-          orientation: vertical;
+          child: Gtk.Spinner {
+            spinning: true;
+            halign: center;
+            valign: center;
+            width-request: 32;
+            height-request: 32;
+          };
+        }
 
-          // Beside the thumbnail, the info lines up with its top and the play button with its
-          // bottom; the map's name is below it
-          Gtk.Grid {
-            column-spacing: 24;
-            row-spacing: 4;
-            margin-top: 12;
-            margin-bottom: 12;
-            margin-start: 12;
-            margin-end: 12;
+        Gtk.StackPage {
+          name: "error";
 
-            Gtk.Stack thumbnail_stack {
-              width-request: 320;
-              height-request: 180;
-              valign: start;
+          child: Adw.StatusPage demo_error {
+            icon-name: "dialog-error-symbolic";
+            title: "Could Not Read the Demo";
 
-              layout {
-                column: 0;
-                row: 0;
-              }
-
-              Gtk.StackPage {
-                name: "thumbnail";
-
-                child: Gtk.Picture thumbnail {
-                  content-fit: cover;
-
-                  styles [
-                    "thumbnail",
-                  ]
-                };
-              }
-
-              Gtk.StackPage {
-                name: "none";
-
-                child: Gtk.Box {
-                  orientation: vertical;
-                  spacing: 6;
-                  valign: center;
-
-                  styles [
-                    "no-thumbnail",
-                  ]
-
-                  Gtk.Label {
-                    label: "No thumbnail available.";
-
-                    styles [
-                      "dim-label",
-                    ]
-                  }
-
-                  Gtk.Button {
-                    label: "Contribute";
-                    halign: center;
-                    action-name: "details.contribute-thumbnail";
-
-                    styles [
-                      "flat",
-                    ]
-                  }
-                };
-              }
-            }
-
-            Gtk.Label map {
-              selectable: true;
-
-              layout {
-                column: 0;
-                row: 1;
-              }
+            child: Gtk.Button {
+              label: "_Try Again";
+              use-underline: true;
+              halign: center;
+              action-name: "details.retry";
 
               styles [
-                "heading",
+                "pill",
               ]
-            }
+            };
+          };
+        }
 
-            // The info expands to push the button down; set here, `vexpand` keeps it from making
-            // the whole header expand. (A `CenterBox` would ask for twice the info's height.)
-            Gtk.Box {
-              orientation: vertical;
-              hexpand: true;
-              vexpand: false;
+        Gtk.StackPage {
+          name: "demo";
 
-              layout {
-                column: 1;
-                row: 0;
-              }
+          child: Gtk.Box {
+            orientation: vertical;
 
-              Gtk.Grid info {
-                row-spacing: 6;
-                column-spacing: 12;
-                vexpand: true;
+            // Beside the thumbnail, the info lines up with its top and the play button with its
+            // bottom; the map's name is below it
+            Gtk.Grid {
+              column-spacing: 24;
+              row-spacing: 4;
+              margin-top: 12;
+              margin-bottom: 12;
+              margin-start: 12;
+              margin-end: 12;
+
+              Gtk.Stack thumbnail_stack {
+                width-request: 320;
+                height-request: 180;
                 valign: start;
-              }
 
-              Gtk.Box {
-                halign: start;
-
-                styles [
-                  "linked",
-                ]
-
-                Gtk.Button play {
-                  child: Adw.ButtonContent play_content {};
-
-                  styles [
-                    "suggested-action",
-                  ]
+                layout {
+                  column: 0;
+                  row: 0;
                 }
 
-                Gtk.MenuButton play_menu {
-                  tooltip-text: "Play Options";
+                Gtk.StackPage {
+                  name: "thumbnail";
 
-                  styles [
-                    "suggested-action",
-                  ]
+                  child: Gtk.Picture thumbnail {
+                    content-fit: cover;
+
+                    styles [
+                      "thumbnail",
+                    ]
+                  };
                 }
-              }
-            }
-          }
 
-          Adw.ViewSwitcher {
-            stack: tabs;
-            policy: wide;
-          }
-
-          Gtk.Separator {}
-
-          // Only the tab shown counts towards the window's minimum size, so that the window fits
-          // a smaller tile under a tiling window manager, which sizes it whatever its minimum
-          Adw.ViewStack tabs {
-            vexpand: true;
-            hhomogeneous: false;
-            vhomogeneous: false;
-
-            Adw.ViewStackPage {
-              name: "players";
-              title: "Players";
-              icon-name: "system-users-symbolic";
-
-              child: Gtk.Stack players_stack {};
-            }
-
-            Adw.ViewStackPage {
-              name: "bookmarks";
-              title: "Bookmarks";
-              icon-name: "bookmark-new-symbolic";
-
-              child: Gtk.ScrolledWindow {
-                hscrollbar-policy: never;
-
-                child: Adw.Clamp {
-                  maximum-size: 800;
+                Gtk.StackPage {
+                  name: "none";
 
                   child: Gtk.Box {
                     orientation: vertical;
-                    spacing: 12;
-                    margin-top: 12;
-                    margin-bottom: 12;
-                    margin-start: 12;
-                    margin-end: 12;
+                    spacing: 6;
+                    valign: center;
 
-                    Gtk.Button {
-                      label: "_Add Bookmark…";
-                      use-underline: true;
-                      halign: start;
-                      action-name: "details.add-bookmark";
-                    }
+                    styles [
+                      "no-thumbnail",
+                    ]
 
-                    Gtk.ListBox bookmark_list {
-                      selection-mode: none;
+                    Gtk.Label {
+                      label: "No thumbnail available.";
 
                       styles [
-                        "boxed-list",
+                        "dim-label",
+                      ]
+                    }
+
+                    Gtk.Button {
+                      label: "Contribute";
+                      halign: center;
+                      action-name: "details.contribute-thumbnail";
+
+                      styles [
+                        "flat",
                       ]
                     }
                   };
+                }
+              }
+
+              Gtk.Label map {
+                selectable: true;
+
+                layout {
+                  column: 0;
+                  row: 1;
+                }
+
+                styles [
+                  "heading",
+                ]
+              }
+
+              // The info expands to push the button down; set here, `vexpand` keeps it from making
+              // the whole header expand. (A `CenterBox` would ask for twice the info's height.)
+              Gtk.Box info_column {
+                orientation: vertical;
+                hexpand: true;
+                vexpand: false;
+
+                layout {
+                  column: 1;
+                  row: 0;
+                }
+
+                Gtk.Grid info {
+                  row-spacing: 6;
+                  column-spacing: 12;
+                  vexpand: true;
+                  valign: start;
+                }
+
+                Gtk.Box {
+                  halign: start;
+
+                  styles [
+                    "linked",
+                  ]
+
+                  Gtk.Button play {
+                    child: Adw.ButtonContent play_content {};
+
+                    styles [
+                      "suggested-action",
+                    ]
+                  }
+
+                  Gtk.MenuButton play_menu {
+                    tooltip-text: "Play Options";
+
+                    styles [
+                      "suggested-action",
+                    ]
+                  }
+                }
+
+                // In a narrow window, the header bar's actions on the demo, which don't fit there
+                Gtk.Box narrow_actions {
+                  visible: false;
+                  spacing: 6;
+                  halign: start;
+                  margin-top: 6;
+
+                  Gtk.Button {
+                    icon-name: "document-edit-symbolic";
+                    tooltip-text: "Rename Demo";
+                    action-name: "details.rename";
+                  }
+
+                  Gtk.MenuButton narrow_tags_button {
+                    tooltip-text: "Tags";
+
+                    child: Gtk.Box {
+                      spacing: 4;
+
+                      Gtk.Image {
+                        icon-name: "tag-symbolic";
+                      }
+
+                      Gtk.Label narrow_tag_count {}
+                    };
+                  }
+
+                  Gtk.Button {
+                    icon-name: "folder-open-symbolic";
+                    tooltip-text: "Show in Folder";
+                    action-name: "details.show-in-folder";
+                  }
+
+                  Gtk.Button {
+                    icon-name: "user-trash-symbolic";
+                    tooltip-text: "Delete Demo";
+                    action-name: "details.delete";
+                  }
+                }
+              }
+            }
+
+            Adw.ViewSwitcher switcher {
+              stack: tabs;
+              policy: wide;
+            }
+
+            Gtk.Separator {}
+
+            // Only the tab shown counts towards the window's minimum size, so that the window fits
+            // a smaller tile under a tiling window manager, which sizes it whatever its minimum
+            Adw.ViewStack tabs {
+              vexpand: true;
+              hhomogeneous: false;
+              vhomogeneous: false;
+
+              Adw.ViewStackPage {
+                name: "players";
+                title: "Players";
+                icon-name: "system-users-symbolic";
+
+                child: Gtk.Stack players_stack {};
+              }
+
+              Adw.ViewStackPage {
+                name: "bookmarks";
+                title: "Bookmarks";
+                icon-name: "bookmark-new-symbolic";
+
+                child: Gtk.ScrolledWindow {
+                  hscrollbar-policy: never;
+
+                  child: Adw.Clamp {
+                    maximum-size: 800;
+
+                    child: Gtk.Box {
+                      orientation: vertical;
+                      spacing: 12;
+                      margin-top: 12;
+                      margin-bottom: 12;
+                      margin-start: 12;
+                      margin-end: 12;
+
+                      Gtk.Button {
+                        label: "_Add Bookmark…";
+                        use-underline: true;
+                        halign: start;
+                        action-name: "details.add-bookmark";
+                      }
+
+                      Gtk.ListBox bookmark_list {
+                        selection-mode: none;
+
+                        styles [
+                          "boxed-list",
+                        ]
+                      }
+                    };
+                  };
                 };
-              };
-            }
+              }
 
-            Adw.ViewStackPage {
-              name: "timeline";
-              title: "Timeline";
-              icon-name: "view-list-symbolic";
+              Adw.ViewStackPage {
+                name: "timeline";
+                title: "Timeline";
+                icon-name: "view-list-symbolic";
 
-              child: Gtk.Stack timeline_stack {};
+                child: Gtk.Stack timeline_stack {};
+              }
             }
-          }
-        };
-      }
+          };
+        }
+      };
     };
   };
 }

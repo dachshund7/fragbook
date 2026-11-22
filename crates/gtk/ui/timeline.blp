@@ -4,7 +4,7 @@ using Gtk 4.0;
 template $FragbookTimelineTab: Gtk.Box {
   orientation: vertical;
 
-  Gtk.Box {
+  Gtk.Box filters {
     orientation: vertical;
     spacing: 6;
     margin-top: 12;
@@ -13,7 +13,8 @@ template $FragbookTimelineTab: Gtk.Box {
     margin-end: 12;
 
     // In one row when they fit, each as wide as its label, which keeps the window's minimum
-    // height within a tiling window manager's shorter tiles; they wrap in a narrower window
+    // height within a tiling window manager's shorter tiles; they wrap in a narrower window,
+    // and go into the Show button's popover in the details page's narrow layout
     Gtk.FlowBox categories {
       selection-mode: none;
       min-children-per-line: 2;
@@ -27,6 +28,14 @@ template $FragbookTimelineTab: Gtk.Box {
       Gtk.SearchEntry chat_search {
         placeholder-text: "Filter chat messages";
         hexpand: true;
+      }
+
+      Gtk.MenuButton categories_button {
+        label: "Show";
+        tooltip-text: "Categories";
+        visible: false;
+
+        popover: Gtk.Popover categories_popover {};
       }
 
       Gtk.MenuButton players_button {

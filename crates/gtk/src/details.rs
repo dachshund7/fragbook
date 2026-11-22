@@ -28,9 +28,9 @@ use crate::{
     alert::{Alert, Appearance},
     dialogs::{self, DemoDialog},
     images::Images,
-    players_tab::Players,
+    players_tab::{Players, PlayersTab},
     rendering::Rendering,
-    timeline_tab::Timeline,
+    timeline_tab::{Timeline, TimelineTab},
 };
 
 mod imp {
@@ -48,6 +48,22 @@ mod imp {
         pub header_end: gtk::TemplateChild<crate::header::HeaderEnd>,
         #[template_child]
         pub tags_button: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub show_in_folder: gtk::TemplateChild<gtk::Button>,
+        #[template_child]
+        pub delete: gtk::TemplateChild<gtk::Button>,
+        #[template_child]
+        pub breakpoint_bin: gtk::TemplateChild<adw::BreakpointBin>,
+        #[template_child]
+        pub switcher: gtk::TemplateChild<adw::ViewSwitcher>,
+        #[template_child]
+        pub info_column: gtk::TemplateChild<gtk::Box>,
+        #[template_child]
+        pub narrow_actions: gtk::TemplateChild<gtk::Box>,
+        #[template_child]
+        pub narrow_tags_button: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub narrow_tag_count: gtk::TemplateChild<gtk::Label>,
         #[template_child]
         pub tag_count: gtk::TemplateChild<gtk::Label>,
         #[template_child]
@@ -258,6 +274,7 @@ impl DetailsView {
         let timeline = Timeline::new(&send, images);
         let timeline_halves = Halves::add_to(&imp.timeline_stack, timeline.widget());
 
+        add_breakpoint(&page, players.tab(), timeline.tab());
         imp.tabs.connect_visible_child_name_notify({
             let send = Rc::clone(&send);
             let rendering = rendering.clone();
@@ -356,6 +373,7 @@ impl DetailsView {
         }
         let loaded = matches!(details.demo(), Some(Ok(_)));
         imp.tags_button.set_sensitive(loaded);
+        imp.narrow_tags_button.set_sensitive(loaded);
         // The Rename button and the Delete menu item follow their actions
         for name in ["rename", "delete"] {
             if let Some(action) = self
@@ -436,6 +454,7 @@ impl DetailsView {
                 .xalign(0.0)
                 .selectable(true)
                 .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
                 .build();
             if monospace {
                 value.add_css_class("monospace");
@@ -445,7 +464,7 @@ impl DetailsView {
         imp.info.attach(&self.played_name, 0, played_row, 1, 1);
         imp.info.attach(&self.played_value, 1, played_row, 1, 1);
 
-        imp.tag_count.set_label(&demo.tags.len().to_string());
+        set_tag_count(imp, demo.tags.len());
         self.render_bookmarks(demo);
     }
 
@@ -629,7 +648,7 @@ impl DetailsView {
         if imp.tag_search.text() != details.tag_search() {
             imp.tag_search.set_text(details.tag_search());
         }
-        imp.tag_count.set_label(&details.tags().len().to_string());
+        set_tag_count(imp, details.tags().len());
         self.shown_tags = Some(shown);
     }
 
@@ -788,6 +807,84 @@ fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32,
 }
 
 /// Installs the page's `details.*` actions, and returns them
+/// Below this width the page has its narrow layout. The wide one needs about 635 pixels at the
+/// default text size, for its thumbnail beside the info; `sp` grows with the text.
+const NARROW_PAGE: &str = "max-width: 720sp";
+
+/// Gives the page its narrow layout below [`NARROW_PAGE`]: no thumbnail, which would leave the
+/// tabs no height, the header bar's actions on the demo below the play button, where they fit,
+/// the tabs' narrow switcher, and the tabs' own narrow layouts
+fn add_breakpoint(page: &DetailsPage, players: &PlayersTab, timeline: &TimelineTab) {
+    let imp = page.imp();
+    let condition = match adw::BreakpointCondition::parse(NARROW_PAGE) {
+        Ok(condition) => condition,
+        Err(error) => {
+            log::error!("Bad breakpoint condition {NARROW_PAGE:?}: {error}");
+            return;
+        }
+    };
+    let breakpoint = adw::Breakpoint::new(condition);
+    let hidden = false.to_value();
+    for widget in [
+        imp.thumbnail_stack.upcast_ref::<gtk::Widget>(),
+        imp.map.upcast_ref(),
+        imp.rename.upcast_ref(),
+        imp.tags_button.upcast_ref(),
+        imp.show_in_folder.upcast_ref(),
+        imp.delete.upcast_ref(),
+    ] {
+        breakpoint.add_setter(widget, "visible", Some(&hidden));
+    }
+    breakpoint.add_setter(&*imp.narrow_actions, "visible", Some(&true.to_value()));
+    // The play button lines up with the thumbnail's bottom in the wide layout, and has nothing
+    // to line up with here
+    breakpoint.add_setter(&*imp.info_column, "spacing", Some(&12.to_value()));
+    breakpoint.add_setter(
+        &*imp.switcher,
+        "policy",
+        Some(&adw::ViewSwitcherPolicy::Narrow.to_value()),
+    );
+
+    for narrow in [true, false] {
+        let page = page.downgrade();
+        let players = players.downgrade();
+        let timeline = timeline.downgrade();
+        let follow = move |_breakpoint: &adw::Breakpoint| {
+            if let Some(players) = players.upgrade() {
+                players.set_narrow(narrow);
+            }
+            if let Some(timeline) = timeline.upgrade() {
+                timeline.set_narrow(narrow);
+            }
+            // The tag picker goes with the button that shows
+            let Some(page) = page.upgrade() else {
+                return;
+            };
+            let imp = page.imp();
+            let (from, to) = if narrow {
+                (&imp.tags_button, &imp.narrow_tags_button)
+            } else {
+                (&imp.narrow_tags_button, &imp.tags_button)
+            };
+            from.set_popover(None::<&gtk::Popover>);
+            to.set_popover(Some(&*imp.tags_popover));
+        };
+        if narrow {
+            breakpoint.connect_apply(follow);
+        } else {
+            breakpoint.connect_unapply(follow);
+        }
+    }
+    imp.breakpoint_bin.add_breakpoint(breakpoint);
+}
+
+/// The number of the demo's tags, on the tag button of either layout
+fn set_tag_count(imp: &imp::DetailsPage, count: usize) {
+    let count = count.to_string();
+    imp.tag_count.set_label(&count);
+    imp.narrow_tag_count.set_label(&count);
+}
+
 fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) -> gio::SimpleActionGroup {
     let actions = gio::SimpleActionGroup::new();
 

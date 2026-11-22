@@ -48,11 +48,16 @@ pub fn demo_dir_label(label: &str, demo_dirs: &[DemoDir]) -> Result<(), &'static
 
 /// Checks the path of a folder to add to `demo_dirs`. Whether the folder exists isn't checked.
 ///
+/// The path must be absolute: a relative one would name another folder for each directory the app
+/// is started from, and TF2 would look for the demos `playdemo` names in its own.
+///
 /// # Errors
-/// The message to show if the path is empty, or already a demo folder
+/// The message to show if the path is empty, relative, or already a demo folder
 pub fn demo_dir_path(path: &str, demo_dirs: &[DemoDir]) -> Result<(), &'static str> {
     if path.is_empty() {
         Err("Path cannot be empty")
+    } else if !Path::new(path).is_absolute() {
+        Err("Enter the folder's full path")
     } else if settings::has_folder(demo_dirs, path) {
         Err("A demo folder with this path already exists")
     } else {
@@ -63,7 +68,7 @@ pub fn demo_dir_path(path: &str, demo_dirs: &[DemoDir]) -> Result<(), &'static s
 #[cfg(test)]
 mod tests {
     use super::{demo_dir_label, demo_dir_path, demo_name, renamed_path};
-    use crate::settings::DemoDir;
+    use crate::{settings::DemoDir, tests::absolute};
 
     #[test]
     fn test_demo_name() {
@@ -88,17 +93,24 @@ mod tests {
     #[test]
     fn test_demo_dir() {
         let dirs = [DemoDir {
-            path: "/tf/demos".into(),
+            path: absolute("/tf/demos"),
             label: "My demos".into(),
         }];
 
         assert!(demo_dir_label("My demos", &dirs).is_err());
         assert!(demo_dir_label("", &dirs).is_err());
         assert_eq!(demo_dir_label("my demos", &dirs), Ok(()));
-        assert!(demo_dir_path("/tf/demos", &dirs).is_err());
+        assert!(demo_dir_path(&absolute("/tf/demos"), &dirs).is_err());
         assert!(demo_dir_path("", &dirs).is_err());
-        // The same folder, spelled with a slash at the end
-        assert!(demo_dir_path("/tf/demos/", &dirs).is_err());
-        assert_eq!(demo_dir_path("/tf/demos2", &dirs), Ok(()));
+        // The same folder, spelled with a separator at the end
+        assert!(demo_dir_path(&absolute("/tf/demos/"), &dirs).is_err());
+        assert_eq!(demo_dir_path(&absolute("/tf/demos2"), &dirs), Ok(()));
+        // Relative to wherever the app was started
+        for relative in ["demos", "tf/demos2", "~/demos"] {
+            assert_eq!(
+                demo_dir_path(relative, &dirs),
+                Err("Enter the folder's full path")
+            );
+        }
     }
 }

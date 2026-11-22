@@ -114,11 +114,11 @@ impl Default for AddFolder {
 #[cfg(test)]
 mod tests {
     use super::{AddFolder, Msg, Update};
-    use crate::settings::DemoDir;
+    use crate::{settings::DemoDir, tests::absolute};
 
     fn listed() -> Vec<DemoDir> {
         vec![DemoDir {
-            path: "/tf/demos".into(),
+            path: absolute("/tf/demos"),
             label: "TF2 demos".into(),
         }]
     }
@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(dialog.label(), "My demos");
         assert_eq!(dialog.path_error(&listed), None);
 
-        dialog.update(Msg::Path("/tf/demos".into()), &listed);
+        dialog.update(Msg::Path(absolute("/tf/demos")), &listed);
         assert_eq!(dialog.label_error(&listed), None);
         assert_eq!(
             dialog.path_error(&listed),
@@ -153,11 +153,19 @@ mod tests {
         assert_eq!(dialog.update(Msg::Browse, &listed), Update::Pick);
         dialog.update(Msg::Picked(None), &listed);
         assert_eq!(dialog.path(), "");
-        dialog.update(Msg::Picked(Some("/home/me/demos".into())), &listed);
+        // Relative to wherever the app was started
+        dialog.update(Msg::Path("demos".into()), &listed);
+        assert_eq!(dialog.update(Msg::Add, &listed), Update::Stay);
+        assert_eq!(
+            dialog.path_error(&listed),
+            Some("Enter the folder's full path")
+        );
+
+        dialog.update(Msg::Picked(Some(absolute("/home/me/demos"))), &listed);
         assert_eq!(
             dialog.update(Msg::Add, &listed),
             Update::Close(Some(DemoDir {
-                path: "/home/me/demos".into(),
+                path: absolute("/home/me/demos"),
                 label: "My demos".into(),
             }))
         );

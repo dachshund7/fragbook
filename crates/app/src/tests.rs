@@ -20,3 +20,13 @@ pub fn random_text(count: usize) -> Vec<String> {
         })
         .collect()
 }
+
+/// The Unix path `path` (as `/tf/demos`) as an absolute path of this platform: on Windows, on
+/// drive C: with backslashes
+pub fn absolute(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{}", path.replace('/', "\\"))
+    } else {
+        path.to_owned()
+    }
+}

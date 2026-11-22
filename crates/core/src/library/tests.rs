@@ -549,14 +549,43 @@ fn test_a_second_instance_sees_the_first_ones_writes() {
 }
 
 #[test]
-fn test_a_library_that_cant_be_opened_is_temporary() {
+fn test_a_library_that_cant_be_opened_falls_back_to_one_file() {
     let dir = tempfile::tempdir().unwrap();
     // A file where its folder should be
     let file = dir.path().join("file");
     fs::write(&file, "").unwrap();
-    let library = Library::open(&file.join("library.db"), dir.path()).unwrap();
-    let temporary: PathBuf = library.path.clone();
-    assert_eq!(temporary.parent(), Some(dir.path()));
+    let library = Library::open(&file.join("library-dev.db"), dir.path()).unwrap();
+    let fallback: PathBuf = dir.path().join("library-dev-fallback.db");
+    assert_eq!(library.path, fallback);
+    // Every session that falls back shares it, so they don't pile up
+    let second = Library::open(&file.join("library-dev.db"), dir.path()).unwrap();
+    assert_eq!(second.path, fallback);
+}
+
+#[test]
+fn test_a_search_with_an_error_says_the_library_cant_be_read() {
+    let fixture = Fixture::new();
+    fixture.demo("a.dem");
+    fixture.scan();
+    assert_eq!(fixture.find("").len(), 1);
+    assert_eq!(fixture.find("recorded:abc map:x"), Vec::<String>::new());
+
+    // As another program might
+    let connection = rusqlite::Connection::open(fixture.dir.path().join("library.db")).unwrap();
+    connection
+        .execute_batch("DROP TABLE players; DROP TABLE demos;")
+        .unwrap();
+    for query in ["", "recorded:abc map:x"] {
+        let result = fixture.library.search(
+            &Query::parse(query),
+            &fixture.folders(),
+            SortKey::Name,
+            false,
+            0,
+            None,
+        );
+        assert!(result.is_err(), "{query}");
+    }
 }
 
 #[test]

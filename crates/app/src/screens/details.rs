@@ -580,6 +580,10 @@ impl Details {
             Reply::EventsSet { path, result } if path == self.path => {
                 return self.events_set(result);
             }
+            // Of the preferred play option, which the play menu sets
+            Reply::Settings(Err(error)) => {
+                return vec![Command::Ui(super::settings_not_saved(&error))];
+            }
             Reply::PlayStats { generation, result } if self.plays.is_current(generation) => {
                 if let Err(error) = &result {
                     log::error!("Could not read the plays of {}: {error}", self.path);
@@ -1245,6 +1249,18 @@ mod tests {
         assert_eq!(
             details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now),
             []
+        );
+    }
+
+    #[test]
+    fn test_a_preferred_option_not_saved_is_told() {
+        let mut details = loaded(Vec::new());
+        let commands = details.reply(Reply::Settings(Err("disk full".into())), Instant::now());
+        assert_eq!(
+            commands,
+            [Command::Ui(UiEffect::Notify(
+                "Could not save the settings: disk full".into()
+            ))]
         );
     }
 

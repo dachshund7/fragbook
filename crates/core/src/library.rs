@@ -23,6 +23,7 @@ mod tests;
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     time::SystemTime,
@@ -109,8 +110,12 @@ pub(crate) struct Library {
 }
 
 impl Library {
-    /// Opens the library at `path`, or, if it can't be opened, one in a new file in
-    /// `fallback_dir` for this session, and starts its writer
+    /// Opens the library at `path`, or, if it can't be opened, the fallback in `fallback_dir`
+    /// (`library-fallback.db` for `library.db`), and starts its writer
+    ///
+    /// Every instance that can't open its library shares the fallback, as instances share the
+    /// library, so that sessions don't each leave a database behind: it can't be deleted when
+    /// the app quits, which doesn't wait for a parse that holds the library.
     ///
     /// # Errors
     /// If neither database can be opened, or the writer's thread can't be spawned
@@ -118,15 +123,17 @@ impl Library {
         let (path, connection) = match open_at(path) {
             Ok(connection) => (path.to_owned(), connection),
             Err(error) => {
+                let stem = path.file_stem().unwrap_or(OsStr::new("library"));
+                let mut name = stem.to_owned();
+                name.push("-fallback.db");
+                let fallback = fallback_dir.join(name);
                 log::error!(
-                    "Could not open the library at {}, using a temporary one: {error}",
-                    path.display()
+                    "Could not open the library at {}, using {}: {error}",
+                    path.display(),
+                    fallback.display()
                 );
-                let temporary = fallback_dir.join(format!("library-{}.db", std::process::id()));
-                // A file of an earlier process with the same ID
-                db::remove_files(&temporary);
-                let connection = open_at(&temporary)?;
-                (temporary, connection)
+                let connection = open_at(&fallback)?;
+                (fallback, connection)
             }
         };
         let (revision, _) = watch::channel(0);
@@ -240,10 +247,6 @@ impl Library {
         now: i64,
         plays: Option<&HashMap<Fingerprint, PlayStats>>,
     ) -> Result<SearchResult> {
-        // It matches nothing, nor is anything unknown to it
-        if query.has_errors() {
-            return Ok(SearchResult::default());
-        }
         let query = query.at(now);
         let unavailable = self.unavailable().clone();
         let folder_index: HashMap<&str, usize> = folders
@@ -253,16 +256,23 @@ impl Library {
             .map(|(index, folder)| (folder.path.as_str(), index))
             .collect();
         let needs = query.needs();
+        let errors = query.has_errors();
 
         let (rows, mut players) = self.read(|connection| {
             let rows = demo_rows(connection)?;
-            let players = if needs.players {
+            let players = if needs.players && !errors {
                 player_rows(connection)?
             } else {
                 HashMap::new()
             };
             Ok((rows, players))
         })?;
+        // A search with an error matches nothing, nor is anything unknown to it. The demos are
+        // read all the same, so that it fails while the library can't be read as any search
+        // does, rather than hide that for as long as the error is in the search.
+        if errors {
+            return Ok(SearchResult::default());
+        }
 
         let folded_folders: Vec<(String, String)> = folders
             .iter()
@@ -335,7 +345,7 @@ impl Library {
     }
 
     /// The ones of `folders` that the last scan of each didn't find unavailable
-    fn available<'a>(&self, folders: &'a [String]) -> Vec<&'a str> {
+    pub(crate) fn available<'a>(&self, folders: &'a [String]) -> Vec<&'a str> {
         let unavailable = self.unavailable();
         folders
             .iter()
@@ -755,9 +765,13 @@ fn known_values(connection: &mut Connection, folders: &[&str]) -> rusqlite::Resu
         }
     }
 
-    // Each player by the name they had in the most demos, and the players in the most demos first
+    // Each player by the name they had in the most demos, and the players in the most demos first.
+    // Players of the same name and count go by SteamID, so that the list read again after each
+    // change of the library keeps its order, rather than the map's.
     let mut by_count: Vec<((i64, String), usize)> = players.into_iter().collect();
-    by_count.sort_by(|((_, a), a_count), ((_, b), b_count)| b_count.cmp(a_count).then(a.cmp(b)));
+    by_count.sort_by(|((a_id, a), a_count), ((b_id, b), b_count)| {
+        b_count.cmp(a_count).then(a.cmp(b)).then(a_id.cmp(b_id))
+    });
     let mut seen = HashSet::new();
     let mut known_players = Vec::new();
     for ((steam_id, name), _count) in by_count {

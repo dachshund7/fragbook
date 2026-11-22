@@ -86,8 +86,11 @@ pub(super) fn connect(path: &Path) -> rusqlite::Result<Connection> {
 ///
 /// It deletes the database's files only when SQLite says the database is damaged or isn't one:
 /// an error such as `SQLITE_BUSY` or an I/O error may come from another instance using it.
+/// Opening reads only the first page, so it checks the rest with `quick_check` (about 0.2 s for a
+/// library of 10,000 demos): one damaged further in would otherwise fail every search, and every
+/// start after.
 pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
-    match open_at(path) {
+    match open_at(path).and_then(check) {
         Err(error)
             if matches!(
                 error.sqlite_error_code(),
@@ -104,7 +107,7 @@ pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
 
 /// Deletes the database at `path`, with its write-ahead log and shared memory, as far as they
 /// exist
-pub(super) fn remove_files(path: &Path) {
+fn remove_files(path: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let mut file = path.as_os_str().to_owned();
         file.push(suffix);
@@ -118,6 +121,19 @@ pub(super) fn remove_files(path: &Path) {
 
 fn open_at(path: &Path) -> rusqlite::Result<Connection> {
     prepare(Connection::open(path)?)
+}
+
+/// The connection, if its database's pages and b-trees are sound, or else `SQLITE_CORRUPT`
+fn check(connection: Connection) -> rusqlite::Result<Connection> {
+    let check: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    if check == "ok" {
+        Ok(connection)
+    } else {
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some(check),
+        ))
+    }
 }
 
 /// Sets a connection up
@@ -224,6 +240,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.db");
         std::fs::write(&path, vec![0x55; 8192]).unwrap();
+
+        let connection = open(&path).unwrap();
+        let demos: i64 = connection
+            .query_row("SELECT count(*) FROM demos", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(demos, 0);
+    }
+
+    #[test]
+    fn test_a_database_damaged_past_its_first_page_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let connection = open(&path).unwrap();
+        connection
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                INSERT INTO demos (path, folder, mtime_ns, size, fingerprint, name, server,
+                    client, map, playback_time, num_ticks, is_stv, events, tags)
+                SELECT 'demo ' || i, 'f', 0, 0, x'00', 'a', '', '', '', 0, 0, 0, '[]', '[]'
+                FROM n;",
+            )
+            .unwrap();
+        // Closing the last connection writes the log into the file
+        drop(connection);
+        // The header and schema on the first page stay, so the version still reads
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 4 * 4096);
+        bytes[4096..].fill(0x55);
+        std::fs::write(&path, bytes).unwrap();
 
         let connection = open(&path).unwrap();
         let demos: i64 = connection

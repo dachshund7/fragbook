@@ -2,7 +2,7 @@
 
 #![expect(clippy::indexing_slicing, reason = "tests index what they just built")]
 
-use super::{Candidate, Player, ProblemKind, Query, fold};
+use super::{Candidate, Player, ProblemKind, Query, Truth, fold};
 
 /// A demo to match, with what tests set
 #[derive(Clone, Default)]
@@ -124,6 +124,11 @@ fn unparsed() -> Demo {
 }
 
 fn matches(query: &str, demo: &Demo) -> bool {
+    truth(query, demo) == Truth::True
+}
+
+/// Whether `query` matches `demo`, or can't tell
+fn truth(query: &str, demo: &Demo) -> Truth {
     let players: Option<Vec<Player>> = demo.players.as_ref().map(|players| {
         players
             .iter()
@@ -153,9 +158,7 @@ fn matches(query: &str, demo: &Demo) -> bool {
         played: demo.played,
         players: players.as_deref(),
     };
-    Query::parse(query)
-        .matches(&candidate, 1_793_600_000)
-        .is_true()
+    Query::parse(query).matches(&candidate, 1_793_600_000)
 }
 
 /// Whether `query` is unknown for the demo that hasn't been analysed
@@ -172,7 +175,7 @@ fn unknown_unparsed(query: &str) -> bool {
         size: demo.size,
         ..Candidate::default()
     };
-    Query::parse(query).matches(&candidate, 1_793_600_000) == super::Truth::Unknown
+    Query::parse(query).matches(&candidate, 1_793_600_000) == Truth::Unknown
 }
 
 /// Which of the three demos match: the POV one, the SourceTV one, the unparsed one
@@ -270,6 +273,15 @@ fn test_server_looks_at_the_header_and_the_hostname() {
     assert_eq!(which("server:uncletopia"), [true, true, false]);
     assert_eq!(which("server:108.181"), [true, false, false]);
     assert_eq!(which("server:74.91"), [false, false, true]);
+    // A SourceTV demo's header has the name, before it's analysed too
+    let stv = Demo {
+        hostname: None,
+        players: None,
+        ..stv()
+    };
+    assert_eq!(truth("server:uncletopia", &stv), Truth::True);
+    assert_eq!(truth("server:london", &stv), Truth::False);
+    assert_eq!(truth("-server:london", &stv), Truth::True);
     assert!(Query::parse("server:x").needs().hostname);
     assert!(!Query::parse("server:x").needs().players);
     // Play history isn't analysis

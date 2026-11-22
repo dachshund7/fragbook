@@ -2,7 +2,8 @@
 //!
 //! Unlike the Tauri app's listing, an error reading an entry fails the whole listing: a share
 //! that drops entries would otherwise look like a folder with fewer demos, and the scan would
-//! remove the rest.
+//! remove the rest. An entry gone by the time its metadata is read isn't an error: it's looked up
+//! in the folder that was opened, so it was deleted or renamed meanwhile.
 
 use std::{collections::HashMap, ffi::OsStr, fs, io, path::Path};
 
@@ -32,8 +33,13 @@ pub(super) fn list(folder: &str) -> io::Result<Listing> {
             _ => continue,
         };
         // The entry's own metadata, which doesn't follow a link, and costs no system call on
-        // Windows
-        let metadata = entry.metadata()?;
+        // Windows. One deleted since the folder was read is left out, or the folder would go
+        // unavailable whenever a scan runs while demos are deleted.
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         if !metadata.is_file() {
             continue;
         }

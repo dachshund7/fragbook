@@ -30,7 +30,9 @@ use std::ops::Range;
 
 pub use eval::{Candidate, Player};
 pub use fold::fold;
-pub use parser::{TypedTerm, group_at, names, starts_with_operator, typed_term};
+pub use parser::{
+    TypedTerm, group_at, is_syntax_in_group, names, starts_with_operator, typed_term,
+};
 pub use steam_id::steam3_text;
 use values::{DateRange, NumberRange};
 
@@ -125,7 +127,7 @@ impl Query {
     /// The query with its relative dates worked out at `now`, so that matching many demos doesn't
     /// work them out for each; [`Self::matches_resolved`] then answers as [`Self::matches`] would
     #[must_use]
-    pub fn at(&self, now: i64) -> Self {
+    pub(crate) fn at(&self, now: i64) -> Self {
         let zone = jiff::tz::TimeZone::system();
         let mut query = self.clone();
         query.root.resolve_dates(now, &zone);
@@ -134,7 +136,7 @@ impl Query {
 
     /// Whether `demo` matches a query returned by [`Self::at`]
     #[must_use]
-    pub fn matches_resolved(&self, demo: &Candidate) -> Truth {
+    pub(crate) fn matches_resolved(&self, demo: &Candidate) -> Truth {
         if self.has_errors() {
             Truth::False
         } else {
@@ -154,12 +156,6 @@ pub enum Truth {
 }
 
 impl Truth {
-    /// Whether the demo is one of the results
-    #[must_use]
-    pub fn is_true(self) -> bool {
-        self == Self::True
-    }
-
     /// Kleene's OR of `truths`: True if one is, else Unknown if one is. Stops at the first True.
     pub(crate) fn any(truths: impl IntoIterator<Item = Self>) -> Self {
         let mut any = Self::False;

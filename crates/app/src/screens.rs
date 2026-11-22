@@ -176,7 +176,8 @@ pub enum Msg {
     PlaysChanged,
     /// Something changed in one of the library's folders: a scan follows once they've settled
     FolderChanged,
-    /// Scans the library's folders now, as when the window comes back into focus
+    /// Scans the library's folders now, as when the window comes back into focus; nothing while
+    /// the scan the app starts with runs
     Refresh,
     /// The answer to the first launch's question: whether to import DemoMan's settings
     FirstLaunch {
@@ -195,6 +196,10 @@ pub struct FirstLaunch {
 
 /// The app's screens and state
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent: two dialogs that may be open, and two facts about the scans"
+)]
 pub struct App {
     context: Context,
     pages: Vec<(PageId, Page)>,
@@ -208,6 +213,9 @@ pub struct App {
     first_change: Option<Instant>,
     /// Whether to scan again once the scan running ends
     scan_again: bool,
+    /// Whether the scan the app starts with is running. The window comes into focus as it first
+    /// shows, and a refresh then would only list the folders again.
+    starting: bool,
     /// DemoMan's settings, while the first launch asks whether to import them
     first_launch: Option<FirstLaunch>,
 }
@@ -233,6 +241,7 @@ impl App {
             scan_due: None,
             first_change: None,
             scan_again: false,
+            starting: true,
             first_launch: None,
         };
         let mut effects = Vec::new();
@@ -334,10 +343,9 @@ impl App {
             }
             Msg::Reply(Target::App, reply) => match reply {
                 Reply::Settings(Err(error)) => {
-                    log::error!("Could not save the settings: {error}");
                     effects.push(Effect::Ui {
                         target: Target::App,
-                        effect: UiEffect::Notify(format!("Could not save the settings: {error}")),
+                        effect: settings_not_saved(&error),
                     });
                 }
                 Reply::Scanned(result) => {
@@ -345,6 +353,7 @@ impl App {
                         log::error!("Could not scan the library's folders: {error}");
                     }
                     self.context.scanning = false;
+                    self.starting = false;
                     if std::mem::take(&mut self.scan_again) {
                         self.scan(&mut effects);
                     }
@@ -397,6 +406,7 @@ impl App {
                 let first = *self.first_change.get_or_insert(now);
                 self.scan_due = Some((now + FOLDER_SETTLE).min(first + FOLDER_MAX_WAIT));
             }
+            Msg::Refresh if self.starting => {}
             Msg::Refresh => self.scan(&mut effects),
             Msg::FirstLaunch { import } => {
                 if let Some(found) = self.first_launch.take() {
@@ -625,6 +635,12 @@ fn change_settings(change: SettingsChange) -> Effect {
     }
 }
 
+/// Logs that a change of the settings couldn't be saved, and returns the message saying so
+pub(crate) fn settings_not_saved(error: &str) -> UiEffect {
+    log::error!("Could not save the settings: {error}");
+    UiEffect::Notify(format!("Could not save the settings: {error}"))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::time::Instant;
@@ -736,6 +752,22 @@ pub(crate) mod tests {
         );
         let effects = app.update(Msg::Reply(Target::App, Reply::Scanned(Ok(()))), now);
         assert_eq!(app_effects(&effects), [&SCAN]);
+    }
+
+    #[test]
+    fn test_the_window_showing_doesnt_scan_again() {
+        let now = Instant::now();
+        let (mut app, effects) = App::new(context(), None, None, now);
+        assert_eq!(app_effects(&effects), [&SCAN]);
+        // As the window comes into focus for the first time
+        assert_eq!(
+            app_effects(&app.update(Msg::Refresh, now)),
+            Vec::<&Effect>::new()
+        );
+        let effects = app.update(Msg::Reply(Target::App, Reply::Scanned(Ok(()))), now);
+        assert_eq!(app_effects(&effects), Vec::<&Effect>::new());
+        // Coming back into focus later does
+        assert_eq!(app_effects(&app.update(Msg::Refresh, now)), [&SCAN]);
     }
 
     #[test]

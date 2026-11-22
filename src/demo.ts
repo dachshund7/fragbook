@@ -193,6 +193,8 @@ type ScoreboardMap = {
 
 export type PlayerSummary = {
   name: string;
+  /** Every name they had, in the order they first had it, `name` among them; at most 16 */
+  names: string[];
   steam_id: SteamID;
   user_id: UserId;
 
@@ -231,6 +233,10 @@ export type UserIdAliases = Record<number, number>;
 
 export type GameSummary = {
   local_user_id: UserId;
+  /** Whether SourceTV recorded the demo, as its server info says */
+  is_stv: boolean;
+  /** The server's name as it gave it, which a POV demo's header doesn't have */
+  server_name: string;
   highlights: HighlightEvent[];
   red_team_score: number;
   blue_team_score: number;

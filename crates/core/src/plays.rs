@@ -492,13 +492,18 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The first path `name` makes from a counter that's free
-fn unused(name: impl Fn(u64) -> PathBuf) -> PathBuf {
+///
+/// # Errors
+/// If whether a path is free can't be told, which would otherwise be asked forever
+fn unused(name: impl Fn(u64) -> PathBuf) -> io::Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     loop {
         let path = name(COUNTER.fetch_add(1, Ordering::Relaxed));
-        if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
-            return path;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -522,7 +527,7 @@ fn back_up(connection: &Connection, path: &Path) -> Result<()> {
                     .unwrap_or_default()
                     .as_secs();
                 let pid = std::process::id();
-                let aside = unused(|n| with_suffix(path, &format!(".bak-{since}-{pid}-{n}")));
+                let aside = unused(|n| with_suffix(path, &format!(".bak-{since}-{pid}-{n}")))?;
                 fs::rename(&backup, &aside)?;
                 let why = earlier.map_or_else(|error| error.to_string(), |_| "rows differ".into());
                 log::warn!(
@@ -535,7 +540,7 @@ fn back_up(connection: &Connection, path: &Path) -> Result<()> {
     }
 
     let pid = std::process::id();
-    let temporary = unused(|n| with_suffix(path, &format!(".bak-{pid}-{n}.tmp")));
+    let temporary = unused(|n| with_suffix(path, &format!(".bak-{pid}-{n}.tmp")))?;
     let copied = copy_to(connection, &temporary, &backup);
     if copied.is_err() {
         let _ = fs::remove_file(&temporary);

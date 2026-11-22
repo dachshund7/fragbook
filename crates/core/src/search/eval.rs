@@ -119,8 +119,8 @@ fn eval_term(term: &Term, demo: &Candidate, player: Option<&Player>) -> Truth {
         Field::Server => {
             let found = text_matches(&term.test, [demo.server].into_iter().chain(demo.hostname));
             // A POV demo's header only has the server's address, and its name is only known once
-            // the demo is analysed
-            if !found && demo.hostname.is_none() && demo.players.is_none() {
+            // the demo is analysed. A SourceTV demo's header has the name.
+            if !found && !demo.is_stv && demo.hostname.is_none() && demo.players.is_none() {
                 return Truth::Unknown;
             }
             found

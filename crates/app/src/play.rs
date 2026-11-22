@@ -201,7 +201,7 @@ pub(crate) fn play_failure(
 
 /// What to say of a [`crate::request::Reply::Marked`] that didn't mark every demo, if it didn't
 #[must_use]
-pub fn mark_failure(
+pub(crate) fn mark_failure(
     played: bool,
     result: &Result<Vec<crate::batch::Failure>, String>,
 ) -> Option<String> {

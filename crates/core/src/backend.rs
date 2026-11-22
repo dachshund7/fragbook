@@ -5,12 +5,11 @@
 //! on its blocking pool.
 
 use std::{
+    cmp::Reverse,
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -48,14 +47,26 @@ pub struct Backend {
 struct LibraryState {
     library: Arc<Library>,
     plays: Arc<Plays>,
-    /// Counts the scans asked for, so that one asked for while another runs is made once, after
-    scans_asked: AtomicU64,
-    /// The number of scans asked for when the last one started, held while a scan runs, and
-    /// while a folder is removed
-    scans_started: Mutex<u64>,
-    /// Whether a scan has queued every demo for background analysis this session, which the
-    /// first one does
-    warmed: std::sync::atomic::AtomicBool,
+    /// The scans asked for, so that those asked for while another runs are made once, after
+    asked: std::sync::Mutex<ScansAsked>,
+    /// What the scans did, held while one runs, and while a folder is removed
+    scans: Mutex<Scans>,
+}
+
+#[derive(Default)]
+struct ScansAsked {
+    count: u64,
+    /// The folders the last one asked for
+    folders: Vec<String>,
+}
+
+#[derive(Default)]
+struct Scans {
+    /// The number of scans asked for when the last scan that succeeded started
+    done: u64,
+    /// The folders whose every demo a scan has queued for background analysis this session,
+    /// which the first one to find each available does
+    warmed: HashSet<String>,
 }
 
 impl Backend {
@@ -129,9 +140,8 @@ impl Backend {
             library: library.map(|(library, plays)| LibraryState {
                 library,
                 plays,
-                scans_asked: AtomicU64::new(0),
-                scans_started: Mutex::new(0),
-                warmed: std::sync::atomic::AtomicBool::new(false),
+                asked: std::sync::Mutex::default(),
+                scans: Mutex::default(),
             }),
         })
     }
@@ -281,37 +291,63 @@ impl Backend {
     }
 
     /// Lists the library's `folders` and brings the library up to date with them, then queues
-    /// the demos that need analysing, or on the first scan of the session every demo, so that
-    /// those the parsed-demo cache lost are parsed again. A scan asked for while another runs is
-    /// made once that one ends, and several asked for meanwhile are made as one.
+    /// the demos that need analysing, and the first time a scan finds a folder available this
+    /// session, every demo of it, so that those the parsed-demo cache lost are parsed again.
+    ///
+    /// A scan asked for while another runs is made once that one ends, with the folders asked
+    /// for last, and several asked for meanwhile are made as one. When that one fails, the others
+    /// scan again.
     ///
     /// # Errors
     /// If there's no library, or it can't be read
     pub async fn scan(&self, folders: Vec<String>) -> Result<()> {
         let state = self.library()?;
-        let asked = state.scans_asked.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut started = state.scans_started.lock().await;
-        // A scan that started since this one was asked for has seen what this one would
-        if *started >= asked {
+        let asked = {
+            let mut asked = state.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            asked.count += 1;
+            asked.folders = folders;
+            asked.count
+        };
+        let mut scans = state.scans.lock().await;
+        // A scan that started since this one was asked for, and succeeded, did what it would
+        if scans.done >= asked {
             return Ok(());
         }
-        *started = state.scans_asked.load(Ordering::Relaxed);
+        let (count, folders) = {
+            let asked = state.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            (asked.count, asked.folders.clone())
+        };
 
-        let warm = !state.warmed.swap(true, Ordering::Relaxed);
+        let (warmed, cold): (Vec<String>, Vec<String>) = folders
+            .iter()
+            .cloned()
+            .partition(|folder| scans.warmed.contains(folder));
         let library = Arc::clone(&state.library);
-        let to_analyse = tokio::task::spawn_blocking(move || {
+        let (to_analyse, now_warmed) = tokio::task::spawn_blocking(move || -> Result<_> {
             library.scan(&folders)?;
             let version = ParsedDemoCache::version();
-            if warm {
-                library.to_warm(&folders, &version)
-            } else {
-                library.to_analyse(&folders, &version)
+            let mut demos = Vec::new();
+            if !cold.is_empty() {
+                demos.extend(library.to_warm(&cold, &version)?);
             }
+            if !warmed.is_empty() {
+                demos.extend(library.to_analyse(&warmed, &version)?);
+            }
+            demos.sort_unstable_by_key(|&(_, modified)| Reverse(modified));
+            let now_warmed: Vec<String> = library
+                .available(&cold)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            Ok((demos, now_warmed))
         })
         .await??;
-        drop(started);
+        scans.done = count;
+        scans.warmed.extend(now_warmed);
 
+        // Before a folder removed meanwhile drops its demos from the queue
         self.background_analysis.enqueue_library(to_analyse);
+        drop(scans);
         Ok(())
     }
 
@@ -448,7 +484,7 @@ impl Backend {
         let Some(state) = &self.library else {
             return;
         };
-        let _scan = state.scans_started.lock().await;
+        let _scans = state.scans.lock().await;
         state.library.remove_folder(path);
         self.background_analysis.forget_folder(Path::new(path));
     }

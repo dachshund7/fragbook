@@ -26,10 +26,27 @@ pub fn quote_value(value: &str) -> String {
             .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '"'))
         || value.starts_with(':')
         || fragbook_core::search::starts_with_operator(value);
-    if !needs_quotes {
-        return value.to_owned();
+    if needs_quotes {
+        quote(value)
+    } else {
+        value.to_owned()
     }
+}
 
+/// `value` written so that it reads back as it is in a field's parentheses, as in
+/// `player:(a OR b)`, where no field's name comes before it: as [`quote_value`] writes it, and in
+/// quotes too where it would be read as syntax there, as `-x`, `OR` and `map:x` would
+#[must_use]
+pub fn quote_group_value(value: &str) -> String {
+    if fragbook_core::search::is_syntax_in_group(value) {
+        quote(value)
+    } else {
+        quote_value(value)
+    }
+}
+
+/// `value` in quotes, with `\` before a quote or a backslash in it
+fn quote(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('"');
     for c in value.chars() {
@@ -46,7 +63,7 @@ pub fn quote_value(value: &str) -> String {
 mod tests {
     use fragbook_core::search::{Candidate, Player, Query, Truth, fold};
 
-    use super::{problem, quote_value};
+    use super::{problem, quote_group_value, quote_value};
     use crate::tests::random_text;
 
     #[test]
@@ -70,8 +87,8 @@ mod tests {
         assert_eq!(quote_value(""), "\"\"");
     }
 
-    /// Whether `player:=` and `value` written by [`quote_value`] finds a player named `value`
-    fn finds_player(value: &str) -> bool {
+    /// Whether the search `query` finds a player named `value`
+    fn finds_player(query: &str, value: &str) -> bool {
         let names = [fold(value)];
         let players = [Player {
             names: &names,
@@ -81,8 +98,14 @@ mod tests {
             players: Some(&players),
             ..Candidate::default()
         };
-        let query = Query::parse(&format!("player:={}", quote_value(value)));
-        query.matches(&candidate, 0) == Truth::True
+        Query::parse(query).matches(&candidate, 0) == Truth::True
+    }
+
+    /// Whether `value` written by [`quote_value`] after `player:=`, and by [`quote_group_value`]
+    /// alone in `player:( … )`, finds a player named `value`
+    fn reads_back(value: &str) -> bool {
+        finds_player(&format!("player:={}", quote_value(value)), value)
+            && finds_player(&format!("player:({})", quote_group_value(value)), value)
     }
 
     #[test]
@@ -96,15 +119,34 @@ mod tests {
             "a\\\"b",
             "NOT",
             "OR x",
+            "OR",
+            "-kirby-",
+            "map:x",
+            "Has:tags",
+            "x:y",
         ] {
-            assert!(finds_player(value), "{value}");
+            assert!(reads_back(value), "{value}");
         }
         for value in random_text(2000) {
             // A value that's a SteamID looks for one, and one that folds to nothing is empty
             if fragbook_core::search::fold(&value).is_empty() {
                 continue;
             }
-            assert!(finds_player(&value), "{value:?}");
+            assert!(reads_back(&value), "{value:?}");
         }
+    }
+
+    #[test]
+    fn test_quote_group_value() {
+        assert_eq!(quote_group_value("pl_upward"), "pl_upward");
+        assert_eq!(quote_group_value("a b"), "\"a b\"");
+        // Syntax at the start of a term
+        assert_eq!(quote_group_value("-kirby-"), "\"-kirby-\"");
+        assert_eq!(quote_group_value("OR"), "\"OR\"");
+        assert_eq!(quote_group_value("map:x"), "\"map:x\"");
+        // Not syntax: a keyword only in capitals, a `-` only at the start, an unknown name
+        assert_eq!(quote_group_value("or"), "or");
+        assert_eq!(quote_group_value("x-y"), "x-y");
+        assert_eq!(quote_group_value("x:y"), "x:y");
     }
 }

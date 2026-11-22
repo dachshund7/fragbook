@@ -5,7 +5,8 @@
 //! folded as the search reads it (see [`typed_term`] and [`fold`]), as `name:value ` with the
 //! operator typed kept and the value quoted if it must be (see [`query::quote_value`]). In a
 //! field's parentheses, as in `class:(scout OR s`, every word is a value of that field (see
-//! [`group_at`]), and completes without the field's name. A player whose SteamID starts with the
+//! [`group_at`]), and completes without the field's name, also quoted where it would be read as
+//! syntax there (see [`query::quote_group_value`]). A player whose SteamID starts with the
 //! digits typed is offered by it, and not again by their name.
 //!
 //! A completion replaces the whole word the caret is in, the part after the caret too. After a
@@ -243,7 +244,8 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
 
     // The field, what's written before its value, and the value as typed so far. In a field's
     // parentheses, a bare value takes the field, so its name isn't written again.
-    let (name, written, operator, value) = if let Some(field) = group_at(query, start) {
+    let group = group_at(query, start);
+    let (name, written, operator, value) = if let Some(field) = group {
         let name = field.name();
         let Some(TypedTerm {
             operator, value, ..
@@ -283,7 +285,13 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
     values
         .into_iter()
         .map(|(inserted, player)| {
-            let completion = format!("{written}{operator}{} ", query::quote_value(&inserted));
+            // Without a name or an operator before it, a value starts a term
+            let quoted = if group.is_some() && operator.is_empty() {
+                query::quote_group_value(&inserted)
+            } else {
+                query::quote_value(&inserted)
+            };
+            let completion = format!("{written}{operator}{quoted} ");
             let (query, caret) = complete(&completion, after);
             Suggestion {
                 label: player.map_or_else(|| inserted.into_owned(), player_label),
@@ -418,6 +426,28 @@ mod tests {
         assert_eq!(suggestion.caret, 13);
         // Once they're closed, a name again
         assert_eq!(labels("map:(x) pla", None), ["player:"]);
+
+        // Quoted where a value without the field's name would be read as syntax
+        let known = KnownValues::new(
+            library::KnownValues {
+                tags: vec!["OR".into(), "-x".into(), "map:x".into()],
+                ..library::KnownValues::default()
+            },
+            Vec::new(),
+        );
+        let queries = |query| -> Vec<String> {
+            suggest(query, None, &known)
+                .into_iter()
+                .map(|suggestion| suggestion.query)
+                .collect()
+        };
+        assert_eq!(
+            queries("tag:("),
+            ["tag:(\"-x\" ", "tag:(\"map:x\" ", "tag:(\"OR\" "]
+        );
+        // After an operator, or the field's name, it's a value as it is
+        assert_eq!(queries("tag:(=-"), ["tag:(=-x "]);
+        assert_eq!(queries("tag:-"), ["tag:-x "]);
     }
 
     #[test]

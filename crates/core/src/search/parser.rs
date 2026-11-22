@@ -16,7 +16,7 @@ use super::{
     Class, DemoType, Field, Has, Highlight, HighlightKind, Kind, MAX_DEPTH, Needs, Node, Op,
     Problem, ProblemKind, Query, Term, Test, bind,
     fold::fold,
-    lexer::{Spanned, Token, Word, tokens},
+    lexer::{Spanned, Token, Word, keyword, tokens},
     steam_id::{self, Shape},
     values,
 };
@@ -82,6 +82,19 @@ fn operator(start: &str) -> Option<(&'static str, Op)> {
 #[must_use]
 pub fn starts_with_operator(value: &str) -> bool {
     operator(value).is_some()
+}
+
+/// Whether a value written as `value`, without quotes, would be read as something else in a
+/// field's parentheses, where it has no field's name before it and starts a term: as a `-` that
+/// leaves the term out, a keyword, or a field's name, which is an error there. For completions,
+/// which quote such a value.
+#[must_use]
+pub fn is_syntax_in_group(value: &str) -> bool {
+    value.starts_with('-')
+        || keyword(value).is_some()
+        || value
+            .split_once(':')
+            .is_some_and(|(name, _value)| Name::parse(name).is_some())
 }
 
 /// A field's term as it's typed, as the search reads it, for completions

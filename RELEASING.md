@@ -9,17 +9,22 @@ Versions are `major.minor.patch`, in `version` under `[workspace.package]` in th
 `2.3.0`, without a `v`.
 
 - [ ] Set the version in `Cargo.toml`, and build once so that `Cargo.lock` follows
-- [ ] Label the pull requests since the last release, as the release notes are GitHub's, grouped by
-  label ([`.github/release.yml`](./.github/release.yml)): `changelog:highlight`,
-  `changelog:feature`, `changelog:fix`, or `changelog:hidden` for one to leave out
+- [ ] Update the [change log](./CHANGES.md): rename its `[unreleased]` section to the version, with
+  the date of the tag, as `## [2.3.0] - 2026-12-01`, and add a new `[unreleased]` above it. Its
+  sections, each left out when empty:
+  - [ ] **Added**: new features, settings and UI
+  - [ ] **Changed**: changes to what was there, UI updates and improvements
+  - [ ] **Fixed**: bug fixes
+  - [ ] **Removed**: features, settings and UI taken out
 - [ ] Run the Release workflow by hand on the branch to release, and try the tarball from the run's
   artifacts. CI doesn't build with the release's optimizations (LTO), so this is the only build
   like the release's before the tag
 - [ ] `git commit -m 'Release Fragbook $VERSION'`
 - [ ] `git tag -s $VERSION -m "Fragbook $VERSION"`
 - [ ] `git push origin HEAD && git push origin $VERSION`; the tag makes the Release workflow build
-  the tarball and put it in a draft release, `fragbook-$VERSION-x86_64-linux.tar.gz`. A tag that
-  isn't the version in `Cargo.toml` stops the build
+  the tarball and put it in a draft release, `fragbook-$VERSION-x86_64-linux.tar.gz`, with the
+  version's section of the change log as its notes. A tag that isn't the version in `Cargo.toml`,
+  or a change log without a section for it, stops the workflow
 - [ ] Check the draft's file and notes, wait until the CI workflow has passed on the release commit
   and the last run of the Advisories workflow on main has passed too, and publish the draft. Once
   published, a release's tag and files can't be changed if releases are immutable (Settings →

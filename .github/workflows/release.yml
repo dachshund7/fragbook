@@ -1,10 +1,10 @@
 name: Release
 
 # A prebuilt tarball of the GTK app, fragbook-<version>-x86_64-linux.tar.gz. Pushing a version's
-# tag builds it and puts it in a draft release, with notes GitHub writes from the merged pull
-# requests, grouped by their labels (.github/release.yml), which is checked and published by hand:
-# a published release can be immutable, and files can't be added to it then. Run by hand, it only
-# builds the tarball, in the artifacts of the run, to try it before a release
+# tag builds it and puts it in a draft release, with the version's section of the change log as
+# its notes, which is checked and published by hand: a published release can be immutable, and
+# files can't be added to it then. Run by hand, it only builds the tarball, in the artifacts of the
+# run, to try it before a release
 on:
   push:
     tags: ['[0-9]*']
@@ -107,6 +107,23 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # The notes are the change log's section for the version (an rc's are its version's), read
+      # from the tagged commit through the API, which runs none of the repository's code
+      - name: Take the notes from the change log
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GH_REPO/contents/CHANGES.md?ref=$TAG" > changes.md
+          awk -v v="${TAG%%-*}" '
+            /^## \[/ { if (found) exit; found = index($0, "## [" v "]") == 1; next }
+            !found { next }
+            /^[[:space:]]*$/ { if (started) blank++; next }
+            { while (blank) { print ""; blank-- }; started = 1; print }
+          ' changes.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGES.md has no section for ${TAG%%-*}"
+            exit 1
+          fi
+
       # A re-run puts the files in the draft it made before, and stops at a release that was
       # published
       - name: Make the draft release
@@ -120,6 +137,6 @@ jobs:
             fi
             gh release upload "$TAG" --clobber "${files[@]}"
           else
-            gh release create "$TAG" --draft --verify-tag --generate-notes \
+            gh release create "$TAG" --draft --verify-tag --notes-file notes.md \
               --title "Fragbook $TAG" "${files[@]}"
           fi

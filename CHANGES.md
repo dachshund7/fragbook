@@ -1,0 +1,84 @@
+# Changes
+
+All notable changes to this project will be documented in this file.
+
+## [unreleased]
+
+Fragbook's first release, a fork of DemoMan 2.2.0 that replaces its app with a native one for
+Linux and GNOME.
+
+### Added
+
+- A library of every demo folder you add, searched and sorted as one list, rather than one folder
+  at a time. It follows the demos as they're recorded, renamed or deleted, by TF2 or a file
+  manager too, and a folder on a drive that isn't plugged in keeps its demos, hidden until the
+  drive is back. Each row says how long ago its demo was recorded, and which folder it's in when
+  there's more than one
+- A new search language: words side by side all match, `OR` takes either, `-` or `NOT` leaves
+  out, and parentheses group, as in `map:upward OR map:badwater -tag:scrim`. Its fields are
+  `name:`, `map:`, `server:`, `client:`, `player:` (anyone in the demo, by any name they had or by
+  SteamID), `class:` (with a `player:`, the class that player played), `tag:`, `event:`,
+  `folder:`, `recorded:` (`recorded:2026`, `recorded:-30d`, `recorded:<2026-06`), `length:`
+  (`length:>20min`), `size:`, `type:` and `has:`. The search field completes names and values,
+  colours what it reads as syntax, says what's wrong with a search, with "did you mean" for a
+  mistyped field, and Search Syntax explains it all
+- Background analysis: demos are parsed ahead of time, at a low priority, so that their details
+  open at once and the players in them can be searched for. It pauses while TF2 is running, and
+  can be turned off in the settings
+- A history of the demos you play from Fragbook, over RCON or with a copied command. The details
+  page says how often and when each was played, `has:played` finds them, and demos can be marked
+  as played or unplayed, one at a time or a selection at once. A demo keeps its history when it's
+  renamed or moved
+- Light and dark styles, following the system's or chosen in the settings
+- On the first launch, Fragbook offers to import DemoMan's settings (its folders, RCON password
+  and preferences), or else adds TF2's demo folder
+- A button to copy a player's SteamID, in the players tab
+- Layouts for narrow windows, as on tiling window managers
+- A tarball for Linux, `fragbook-<version>-x86_64-linux.tar.gz`, which runs from wherever it's
+  unpacked, and, unpacked into `~/.local`, adds Fragbook to the menu and opens `.dem` files with
+  it
+
+### Changed
+
+- Fragbook is a native GTK 4 and libadwaita app, rather than DemoMan's web view. It needs GTK 4.14
+  and libadwaita 1.5 or later, as in GNOME 46. It keeps its settings, library and caches apart
+  from DemoMan's, in `~/.config/fragbook`, `~/.local/share/fragbook` and `~/.cache/fragbook`, so
+  that the two can be used side by side
+- Scoreboards are rebuilt from every source a demo has, following the game's own counting rules.
+  SourceTV demos, which showed zeros, have every stat, and in POV demos the other players' stats
+  are current rather than as of when they were last in view. Late joiners get their own stats
+  rather than those of whoever left their slot, pushing the payload counts as captures, sudden
+  death is part of its round, warm-ups aren't rounds, arena rounds count, and class and team
+  playtime count the lives spent out of view. Checked against the server's own values for the
+  recording player in 50 POV demos, every stat matches but one damage value
+- Drops are judged as the game judges them, only for medics with a full charge or a Vaccinator
+  chunk, and most of those DemoMan missed are found. Dead Ringer feign deaths are marked in the
+  timeline, and don't end the spy's life
+- Demos parse about twice as fast; POV demos take half the time they did
+- Tag and bookmark changes are made to the demo's `.json` as it is when they're saved, so that
+  bookmarks TF2 or another window added in the meantime stay
+- A play over RCON is recorded only once TF2 says it started the demo
+- The settings, which hold the RCON password, can be read by your account only
+
+### Fixed
+
+- Tagging a demo, or editing its bookmarks, could delete the bookmarks TF2 wrote while recording
+  it
+- Renaming a demo to the name of another replaced that demo. The rename fails now, and one whose
+  `.json` can't follow the demo is undone
+- Demos with a dot in their names, such as `match v1.2.dem`, were left out of the list or showed
+  another demo
+- A folder with letters beyond Latin-1 in its path, such as `/home/иван/demos`, crashed the
+  folder list
+- Clearing the tags of a demo without a `.json` failed
+- A demo's last round, still running when the recording ended, had no tab
+- A `.json` half written, as when the app crashed while saving it, blocked every later change of
+  the demo's tags and bookmarks; it's written in full or not at all now
+- A path too long for TF2's console, which TF2 ignored, is refused with a message
+
+### Removed
+
+- DemoMan's packages, the Debian package, the AppImage and the Windows installer: Fragbook comes
+  as a tarball for Linux, and a native Windows app is planned
+- DemoMan's search language, such as `!tag:scrim`, which the new one replaces (`-tag:scrim`)
+- Automatic updates

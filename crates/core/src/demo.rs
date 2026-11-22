@@ -479,7 +479,7 @@ pub(crate) fn write_events_and_tags(
     new_content.serialize(&mut serializer)?;
 
     // A partly written file would be invalid, and an invalid file blocks any further change to the
-    // demo's events and tags (`DemoMetadataCache::update_sidecar`)
+    // demo's events and tags (`DemoMetadataCache::edit_sidecar`)
     write_atomically(json_path, &serializer.into_inner())?;
     Ok(())
 }

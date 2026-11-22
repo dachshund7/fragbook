@@ -181,13 +181,11 @@ impl Backend {
         demo_path: String,
         new_events: Vec<DemoEvent>,
     ) -> Result<()> {
-        let path = demo_path.clone();
-        self.with_demo_cache(move |demo_cache| demo_cache.set_events(&demo_path, new_events))
-            .await?;
-        if let Some(state) = &self.library {
-            written(state.library.refresh(&path)).await;
-        }
-        Ok(())
+        self.edit_demo_sidecar(demo_path, |events, _tags| {
+            *events = new_events;
+            Ok(())
+        })
+        .await
     }
 
     /// Replaces the tags in the sidecar file of the demo at `demo_path`
@@ -195,10 +193,31 @@ impl Backend {
     /// # Errors
     /// If the sidecar can't be read, isn't valid JSON, or can't be written
     pub async fn set_demo_tags(&self, demo_path: String, new_tags: Vec<String>) -> Result<()> {
+        self.edit_demo_sidecar(demo_path, |_events, tags| {
+            *tags = new_tags;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Changes the events and tags in the sidecar file of the demo at `demo_path` with `edit`,
+    /// which gets them as the file has them when it runs, so that changes made since the demo was
+    /// read stay (`DemoMetadataCache::edit_sidecar`)
+    ///
+    /// # Errors
+    /// If the sidecar can't be read, isn't valid JSON, or can't be written, or `edit` fails
+    pub async fn edit_demo_sidecar(
+        &self,
+        demo_path: String,
+        edit: impl FnOnce(&mut Vec<DemoEvent>, &mut Vec<String>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         let path = demo_path.clone();
-        self.with_demo_cache(move |demo_cache| demo_cache.set_tags(&demo_path, new_tags))
+        let changed = self
+            .with_demo_cache(move |demo_cache| demo_cache.edit_sidecar(&demo_path, edit))
             .await?;
-        if let Some(state) = &self.library {
+        // A sidecar left as it was leaves the library's row as it was, as a demo of a batch whose
+        // tags already were what the batch sets
+        if changed && let Some(state) = &self.library {
             written(state.library.refresh(&path)).await;
         }
         Ok(())

@@ -22,6 +22,7 @@ use std::{
 
 use fragbook_core::{
     Backend, Progress,
+    demo::{DemoEvent, Error},
     library::{Folder, normalize_folder},
     plays::PlayMethod,
     rcon,
@@ -35,12 +36,14 @@ use tokio::{
 use crate::{
     autocomplete::KnownValues,
     batch::Failure,
+    bookmarks,
     list::{Listed, ListedDemo},
     play,
     progress::AnalysisPause,
     rcon_monitor::{self, RconStatus},
     request::{Reply, Request},
     settings::{self, Settings, SettingsChange, SettingsFile},
+    tags::{self, TagChange},
 };
 
 /// Why [`Services::start`] failed
@@ -49,7 +52,7 @@ pub enum StartError {
     #[error("could not start the runtime or the backend's threads: {0}")]
     Threads(io::Error),
     #[error("could not open the library: {0}")]
-    Library(fragbook_core::demo::Error),
+    Library(Error),
     #[error("could not read the settings in {}: {error}", path.display())]
     Settings { path: PathBuf, error: io::Error },
 }
@@ -453,9 +456,21 @@ impl Services {
     }
 }
 
+/// The edit of a demo's sidecar that makes `changes` to its tags as the file has them
+fn edit_tags(
+    changes: Vec<TagChange>,
+) -> impl FnOnce(&mut Vec<DemoEvent>, &mut Vec<String>) -> Result<(), Error> + Send + 'static {
+    move |_events, tags| {
+        if let Some(new_tags) = tags::apply(tags, &changes) {
+            *tags = new_tags;
+        }
+        Ok(())
+    }
+}
+
 /// Runs a request that only needs the backend
 async fn run(backend: Arc<Backend>, request: Request) -> Reply {
-    let message = |error: fragbook_core::demo::error::Error| error.to_string();
+    let message = |error: Error| error.to_string();
 
     match request {
         Request::Demo { generation, path } => Reply::Demo {
@@ -466,16 +481,20 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
             generation,
             result: backend.get_demo_details(&path).await.map_err(message),
         },
-        Request::SetTags { path, tags } => Reply::TagsSet {
+        Request::EditTags { path, changes } => Reply::TagsSet {
             result: backend
-                .set_demo_tags(path.clone(), tags)
+                .edit_demo_sidecar(path.clone(), edit_tags(changes))
                 .await
                 .map_err(message),
             path,
         },
-        Request::SetEvents { path, events } => Reply::EventsSet {
+        Request::EditEvents { path, edit } => Reply::EventsSet {
             result: backend
-                .set_demo_events(path.clone(), events)
+                .edit_demo_sidecar(path.clone(), move |events, _tags| {
+                    *events = bookmarks::apply(events, &edit)
+                        .map_err(|error| Error::Changed(error.to_owned()))?;
+                    Ok(())
+                })
                 .await
                 .map_err(message),
             path,
@@ -489,10 +508,14 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
             result: backend.delete_demo(&path, trash).await.map_err(message),
             path,
         },
-        Request::SetTagsOfEach(changes) => Reply::Batch(
-            each(&backend, changes, |backend, path, tags| async move {
-                backend.set_demo_tags(path, tags).await
-            })
+        Request::EditTagsOfEach { paths, changes } => Reply::Batch(
+            each(
+                &backend,
+                paths.into_iter().map(|path| (path, changes.clone())),
+                |backend, path, changes| async move {
+                    backend.edit_demo_sidecar(path, edit_tags(changes)).await
+                },
+            )
             .await,
         ),
         Request::RecordPlay { path, method } => Reply::PlayRecorded {
@@ -549,7 +572,7 @@ async fn each<T, F, Fut>(
 ) -> Vec<Failure>
 where
     F: Fn(Arc<Backend>, String, T) -> Fut,
-    Fut: Future<Output = Result<(), fragbook_core::demo::error::Error>> + Send + 'static,
+    Fut: Future<Output = Result<(), Error>> + Send + 'static,
 {
     let tasks = items
         .into_iter()
@@ -563,12 +586,7 @@ where
 }
 
 /// Waits for every task, and lists the demos they failed for, logging why
-async fn failures(
-    tasks: Vec<(
-        String,
-        JoinHandle<Result<(), fragbook_core::demo::error::Error>>,
-    )>,
-) -> Vec<Failure> {
+async fn failures(tasks: Vec<(String, JoinHandle<Result<(), Error>>)>) -> Vec<Failure> {
     let mut failures = Vec::new();
     for (path, task) in tasks {
         let error = match task.await {
@@ -884,6 +902,102 @@ mod tests {
             .collect();
         assert_eq!(names, ["missing"]);
         assert_eq!(count(&run), 0);
+    }
+
+    /// Tag and bookmark edits apply to the sidecar as it is when they run, so that what another
+    /// window or TF2 wrote since the page read the demo stays
+    #[test]
+    fn test_edits_keep_what_changed_meanwhile() {
+        use std::io::Read;
+
+        use fragbook_core::demo::{DemoEvent, DemoEventType};
+
+        use crate::bookmarks::{CHANGED_MEANWHILE, EventEdit};
+
+        let (services, dir) = services();
+        let mut header = vec![0; 4096];
+        std::fs::File::open("../core/src/tests/data/demos/test_demo.dem")
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        let path = dir.path().join("a.dem").to_str().unwrap().to_owned();
+        std::fs::write(&path, header).unwrap();
+        let json = dir.path().join("a.json");
+        let run = |request| block_on(services.run(request)).unwrap();
+        let bookmark = |value: &str, tick| DemoEvent {
+            name: DemoEventType::Bookmark,
+            value: value.into(),
+            tick,
+        };
+        let sidecar = || {
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+            (value.get("events").cloned(), value.get("tags").cloned())
+        };
+
+        // Read by the page, then changed by another window
+        assert!(matches!(
+            run(Request::Demo {
+                generation: 1,
+                path: path.clone()
+            }),
+            Reply::Demo { result: Ok(_), .. }
+        ));
+        std::fs::write(
+            &json,
+            r#"{"events": [{"name": "Bookmark", "value": "theirs", "tick": 50}], "tags": ["pub"]}"#,
+        )
+        .unwrap();
+
+        let reply = run(Request::EditEvents {
+            path: path.clone(),
+            edit: EventEdit::Add(bookmark("mine", 100)),
+        });
+        assert!(
+            matches!(reply, Reply::EventsSet { result: Ok(()), .. }),
+            "{reply:?}"
+        );
+        let reply = run(Request::EditTags {
+            path: path.clone(),
+            changes: vec![("scrim".into(), true)],
+        });
+        assert!(
+            matches!(reply, Reply::TagsSet { result: Ok(()), .. }),
+            "{reply:?}"
+        );
+        let reply = run(Request::EditTagsOfEach {
+            paths: vec![path.clone(), "/nowhere/missing.dem".into()],
+            changes: vec![("pub".into(), false)],
+        });
+        let Reply::Batch(failures) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            sidecar(),
+            (
+                Some(serde_json::json!([
+                    { "name": "Bookmark", "value": "theirs", "tick": 50 },
+                    { "name": "Bookmark", "value": "mine", "tick": 100 },
+                ])),
+                Some(serde_json::json!(["scrim"])),
+            )
+        );
+
+        // An edit of a bookmark gone meanwhile changes nothing
+        let before = std::fs::read(&json).unwrap();
+        let reply = run(Request::EditEvents {
+            path: path.clone(),
+            edit: EventEdit::Delete(bookmark("gone", 1)),
+        });
+        let Reply::EventsSet {
+            result: Err(error), ..
+        } = reply
+        else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(error, CHANGED_MEANWHILE);
+        assert_eq!(std::fs::read(&json).unwrap(), before);
     }
 
     #[test]

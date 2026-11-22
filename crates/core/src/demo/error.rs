@@ -40,6 +40,10 @@ pub enum Error {
     /// A background parse was stopped, because background analysis was turned off or paused
     #[error("parse cancelled")]
     Cancelled,
+    /// A change to a demo's sidecar that no longer applies to what the file holds, as an edit of
+    /// a bookmark deleted meanwhile, with what to tell the user
+    #[error("{0}")]
+    Changed(String),
     #[error("library database error: {0}")]
     Database(#[from] rusqlite::Error),
     /// The library's writer thread is gone, as while the app quits

@@ -5,9 +5,11 @@
 //! anything; tag and bookmark edits reload the header data, and a rename or delete changes the
 //! page itself: a renamed demo keeps its page under the new path, a deleted one closes it.
 //!
-//! A tag or bookmark change is written from the demo's tags or events as shown, so only one
-//! runs at a time, and the next waits until the demo has been read again after it. An edit or
-//! delete checks that the event is still the one the dialog opened on.
+//! A tag or bookmark change is an edit (a tag on or off, a bookmark added, replaced or deleted),
+//! which the backend makes to the sidecar as it is then, so that what TF2 or another window
+//! changed meanwhile stays. One runs at a time, and the next waits until the demo has been read
+//! again after it, which shows what it did, or what the file holds if it failed: an edit or
+//! delete fails if its event is gone from the file.
 
 use std::{sync::Arc, time::Instant};
 
@@ -24,17 +26,14 @@ use super::{
     dialogs::{self, Dialog, Done},
 };
 use crate::{
-    bookmarks,
+    bookmarks::{self, CHANGED_MEANWHILE, EventEdit},
     play::{self, PlayButton, PlayOption},
     players::{self, ScoreboardTab},
     request::{Reply, Request},
     settings::SettingsChange,
-    tags::TagPicker,
+    tags::{TagChange, TagPicker},
     timeline::{Category, TimelineFilter},
 };
-
-/// Why a bookmark edit or delete didn't run: the event moved since the dialog opened
-const CHANGED_MEANWHILE: &str = "The bookmarks changed meanwhile. Close this and try again.";
 
 /// The link the thumbnail's placeholder offers, to contribute one
 pub const CONTRIBUTE_THUMBNAIL_URL: &str =
@@ -97,9 +96,9 @@ pub enum Msg {
 /// The add or edit bookmark dialog
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BookmarkDialog {
-    /// The index of the event edited, and the event as it was when the dialog opened, to check
-    /// it's still there; `None` for a new one
-    editing: Option<(usize, DemoEvent)>,
+    /// The event edited, as it was when the dialog opened, which the edit replaces wherever it is
+    /// in the file then; `None` for a new one
+    editing: Option<DemoEvent>,
     tick: String,
     text: String,
     /// The backend's, if saving failed
@@ -108,9 +107,10 @@ pub struct BookmarkDialog {
 }
 
 impl BookmarkDialog {
-    fn new(index: Option<usize>, event: &DemoEvent) -> Self {
+    /// The dialog that starts with `event`, and edits it if `editing`
+    fn new(event: &DemoEvent, editing: bool) -> Self {
         Self {
-            editing: index.map(|index| (index, event.clone())),
+            editing: editing.then(|| event.clone()),
             tick: event.tick.to_string(),
             text: event.value.clone(),
             error: None,
@@ -177,9 +177,8 @@ pub enum DetailsDialog {
     /// Rename or delete the demo
     Demo(Dialog),
     Bookmark(BookmarkDialog),
-    /// Delete `event`, at `index`, after asking this
+    /// Delete `event` after asking this
     DeleteBookmark {
-        index: usize,
         event: DemoEvent,
         question: String,
         deleting: bool,
@@ -433,13 +432,12 @@ impl Details {
             }
             Msg::TagSearch(search) => self.tag_search = search,
             Msg::ToggleTag(tag) => {
-                let tags = TagPicker::toggle(self.tags(), &tag);
-                return self.save_tags(tags);
+                let change = TagPicker::toggle(self.tags(), &tag);
+                return self.save_tags(change);
             }
             Msg::CreateTag(tag) => {
-                let tags = self.tags().to_vec();
-                let tags = self.tag_picker.create(&tags, &tag);
-                return self.save_tags(tags);
+                let change = self.tag_picker.create(&tag);
+                return self.save_tags(change);
             }
             Msg::ShowInFolder => {
                 return vec![Command::Ui(UiEffect::ShowInFolder(self.path.clone()))];
@@ -491,7 +489,7 @@ impl Details {
         match msg {
             Msg::AddBookmark => {
                 if self.dialog.is_none() && self.loaded_demo().is_some() {
-                    let dialog = BookmarkDialog::new(None, &bookmarks::new_bookmark());
+                    let dialog = BookmarkDialog::new(&bookmarks::new_bookmark(), false);
                     self.dialog = Some(DetailsDialog::Bookmark(dialog));
                 }
             }
@@ -503,7 +501,7 @@ impl Details {
                 if self.dialog.is_none()
                     && let Some(event) = event
                 {
-                    let dialog = BookmarkDialog::new(Some(index), event);
+                    let dialog = BookmarkDialog::new(event, true);
                     self.dialog = Some(DetailsDialog::Bookmark(dialog));
                 }
             }
@@ -516,7 +514,6 @@ impl Details {
                     && let Some(event) = event
                 {
                     self.dialog = Some(DetailsDialog::DeleteBookmark {
-                        index,
                         question: bookmarks::delete_question(&event),
                         event,
                         deleting: false,
@@ -567,15 +564,13 @@ impl Details {
             }
             Reply::KnownTags(known) => self.tag_picker.set_known_tags(known),
             Reply::TagsSet { path, result } if path == self.path => {
-                return match result {
-                    Ok(()) => self.written(),
-                    Err(error) => {
-                        self.write = Write::Idle;
-                        vec![Command::Ui(UiEffect::Notify(format!(
-                            "Could not save the tags: {error}"
-                        )))]
-                    }
-                };
+                let mut commands = self.written();
+                if let Err(error) = result {
+                    commands.push(Command::Ui(UiEffect::Notify(format!(
+                        "Could not save the tags: {error}"
+                    ))));
+                }
+                return commands;
             }
             Reply::EventsSet { path, result } if path == self.path => {
                 return self.events_set(result);
@@ -682,19 +677,16 @@ impl Details {
         })]
     }
 
-    /// A tag or bookmark change was saved: the next waits until the demo is read again
+    /// A tag or bookmark change was saved, or failed: the next waits until the demo is read again,
+    /// which shows what the change did, or what the file holds if it failed
     fn written(&mut self) -> Vec<Command> {
         self.write = Write::Reloading;
         self.load_demo()
     }
 
-    /// The events to change, if a change can start: the demo is loaded and no other change runs
-    fn writable_events(&self) -> Option<Vec<DemoEvent>> {
-        if self.write != Write::Idle {
-            return None;
-        }
-
-        self.loaded_demo().map(|demo| demo.events.clone())
+    /// Whether a change can start: the demo is loaded and no other change runs
+    fn can_write(&self) -> bool {
+        self.write == Write::Idle && self.loaded_demo().is_some()
     }
 
     fn filter_highlights(&mut self) {
@@ -746,15 +738,15 @@ impl Details {
         commands
     }
 
-    fn save_tags(&mut self, tags: Vec<String>) -> Vec<Command> {
-        if self.write != Write::Idle || self.loaded_demo().is_none() {
+    fn save_tags(&mut self, change: TagChange) -> Vec<Command> {
+        if !self.can_write() {
             return Vec::new();
         }
         self.write = Write::Saving;
 
-        vec![Command::Request(Request::SetTags {
+        vec![Command::Request(Request::EditTags {
             path: self.path.clone(),
-            tags,
+            changes: vec![change],
         })]
     }
 
@@ -769,7 +761,7 @@ impl Details {
 
     fn update_dialog(&mut self, msg: dialogs::Msg, context: &Context) -> Vec<Command> {
         let num_ticks = self.loaded_demo().map_or(0, |demo| demo.num_ticks);
-        let events = self.writable_events();
+        let can_write = self.can_write();
 
         match &mut self.dialog {
             Some(DetailsDialog::Demo(dialog)) => {
@@ -785,56 +777,43 @@ impl Details {
                     Vec::new()
                 }
                 dialogs::Msg::Confirm if dialog.can_save(num_ticks) => {
-                    let (Some(events), Ok(tick)) = (events, dialog.parsed_tick(num_ticks)) else {
+                    let (true, Ok(tick)) = (can_write, dialog.parsed_tick(num_ticks)) else {
                         return Vec::new();
                     };
-                    if let Some((index, original)) = &dialog.editing
-                        && events.get(*index) != Some(original)
-                    {
-                        dialog.error = Some(CHANGED_MEANWHILE.into());
-                        return Vec::new();
-                    }
                     let event = DemoEvent {
                         tick,
                         value: dialog.text.clone(),
                         ..bookmarks::new_bookmark()
                     };
+                    let edit = match &dialog.editing {
+                        Some(old) => EventEdit::Replace {
+                            old: old.clone(),
+                            new: event,
+                        },
+                        None => EventEdit::Add(event),
+                    };
                     dialog.saving = true;
                     self.write = Write::Saving;
-                    vec![Command::Request(Request::SetEvents {
+                    vec![Command::Request(Request::EditEvents {
                         path: self.path.clone(),
-                        events: bookmarks::saved(
-                            &events,
-                            dialog.editing.as_ref().map(|(index, _event)| *index),
-                            event,
-                        ),
+                        edit,
                     })]
                 }
                 _ => Vec::new(),
             },
             Some(DetailsDialog::DeleteBookmark {
-                index,
-                event,
-                deleting,
-                ..
+                event, deleting, ..
             }) => match msg {
                 dialogs::Msg::Close if !*deleting => {
                     self.dialog = None;
                     Vec::new()
                 }
-                dialogs::Msg::Confirm if !*deleting => {
-                    let Some(events) = events else {
-                        return Vec::new();
-                    };
-                    if events.get(*index) != Some(event) {
-                        self.dialog = None;
-                        return vec![Command::Ui(UiEffect::Notify(CHANGED_MEANWHILE.into()))];
-                    }
+                dialogs::Msg::Confirm if !*deleting && can_write => {
                     *deleting = true;
                     self.write = Write::Saving;
-                    vec![Command::Request(Request::SetEvents {
+                    vec![Command::Request(Request::EditEvents {
                         path: self.path.clone(),
-                        events: bookmarks::deleted(&events, *index),
+                        edit: EventEdit::Delete(event.clone()),
                     })]
                 }
                 _ => Vec::new(),
@@ -844,30 +823,32 @@ impl Details {
     }
 
     fn events_set(&mut self, result: Result<(), String>) -> Vec<Command> {
-        if result.is_err() {
-            self.write = Write::Idle;
-        }
+        let mut commands = self.written();
+        let notify = |text: String| Command::Ui(UiEffect::Notify(text));
 
         match (&mut self.dialog, result) {
             (Some(DetailsDialog::Bookmark(dialog)), Err(error)) => {
                 dialog.saving = false;
                 dialog.error = Some(error);
-                Vec::new()
+            }
+            // The bookmark is gone already
+            (Some(DetailsDialog::DeleteBookmark { .. }), Err(error))
+                if error == CHANGED_MEANWHILE =>
+            {
+                self.dialog = None;
+                commands.push(notify(error));
             }
             (Some(DetailsDialog::DeleteBookmark { deleting, .. }), Err(error)) => {
                 *deleting = false;
-                vec![Command::Ui(UiEffect::Notify(format!(
-                    "Could not delete the bookmark: {error}"
-                )))]
+                commands.push(notify(format!("Could not delete the bookmark: {error}")));
             }
-            (_, Err(error)) => vec![Command::Ui(UiEffect::Notify(format!(
-                "Could not save the bookmarks: {error}"
-            )))],
-            (_, Ok(())) => {
-                self.dialog = None;
-                self.written()
+            (_, Err(error)) => {
+                commands.push(notify(format!("Could not save the bookmarks: {error}")));
             }
+            (_, Ok(())) => self.dialog = None,
         }
+
+        commands
     }
 }
 
@@ -885,6 +866,7 @@ mod tests {
 
     use super::{Details, DetailsDialog, Msg};
     use crate::{
+        bookmarks::{CHANGED_MEANWHILE, EventEdit},
         play::{PlayOption, PlayState},
         rcon_monitor::RconStatus,
         request::{Reply, Request},
@@ -1062,9 +1044,9 @@ mod tests {
         let commands = details.update(Msg::ToggleTag("scrim".into()), &context(), Instant::now());
         assert_eq!(
             commands,
-            [Command::Request(Request::SetTags {
+            [Command::Request(Request::EditTags {
                 path: PATH.into(),
-                tags: vec!["pub".into(), "scrim".into()],
+                changes: vec![("scrim".into(), true)],
             })]
         );
         assert!(details.is_writing());
@@ -1197,37 +1179,105 @@ mod tests {
         assert!(!details.is_writing());
         assert_eq!(
             details.update(Msg::ToggleTag("fun".into()), &context(), now),
-            [Command::Request(Request::SetTags {
+            [Command::Request(Request::EditTags {
                 path: PATH.into(),
-                tags: vec!["pub".into(), "scrim".into(), "fun".into()],
+                changes: vec![("fun".into(), true)],
             })]
         );
     }
 
+    /// An edit names the event it replaces, which the backend finds wherever it is in the file
+    /// then. One whose event is gone fails, and the demo is read again.
     #[test]
-    fn test_an_edit_checks_the_event_is_still_there() {
+    fn test_an_edit_replaces_its_event() {
         let now = Instant::now();
         let mut details = loaded(vec![bookmark(100, "first"), bookmark(200, "second")]);
 
         details.update(Msg::EditBookmark(1), &context(), now);
-        // Another page removed the first bookmark meanwhile
-        let commands = details.demos_changed();
-        details.reply(
-            Reply::Demo {
-                generation: generation_of(&commands),
-                result: Ok(match_demo(vec![bookmark(200, "second")])),
-            },
-            now,
-        );
-
+        details.update(Msg::BookmarkText("renamed".into()), &context(), now);
         assert_eq!(
             details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now),
-            []
+            [Command::Request(Request::EditEvents {
+                path: PATH.into(),
+                edit: EventEdit::Replace {
+                    old: bookmark(200, "second"),
+                    new: bookmark(200, "renamed"),
+                },
+            })]
+        );
+
+        // Another window deleted it meanwhile
+        let commands = details.reply(
+            Reply::EventsSet {
+                path: PATH.into(),
+                result: Err(CHANGED_MEANWHILE.into()),
+            },
+            now,
         );
         let Some(DetailsDialog::Bookmark(dialog)) = details.dialog() else {
             panic!("no bookmark dialog")
         };
-        assert!(dialog.error().is_some());
+        assert_eq!(dialog.error(), Some(CHANGED_MEANWHILE));
+        assert!(matches!(
+            commands[..],
+            [Command::Request(Request::Demo { .. })]
+        ));
+    }
+
+    /// A delete of a bookmark that's gone already closes its dialog, saying so
+    #[test]
+    fn test_a_delete_of_a_bookmark_gone_meanwhile() {
+        let now = Instant::now();
+        let mut details = loaded(vec![bookmark(100, "first")]);
+
+        details.update(Msg::DeleteBookmark(0), &context(), now);
+        assert_eq!(
+            details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now),
+            [Command::Request(Request::EditEvents {
+                path: PATH.into(),
+                edit: EventEdit::Delete(bookmark(100, "first")),
+            })]
+        );
+        let commands = details.reply(
+            Reply::EventsSet {
+                path: PATH.into(),
+                result: Err(CHANGED_MEANWHILE.into()),
+            },
+            now,
+        );
+
+        assert!(details.dialog().is_none());
+        assert!(matches!(
+            &commands[..],
+            [
+                Command::Request(Request::Demo { .. }),
+                Command::Ui(UiEffect::Notify(text)),
+            ] if text == CHANGED_MEANWHILE
+        ));
+    }
+
+    /// A tag change that failed reads the demo again, so that the next starts from the file
+    #[test]
+    fn test_a_failed_tag_change_reloads() {
+        let now = Instant::now();
+        let mut details = loaded(Vec::new());
+        details.update(Msg::ToggleTag("pub".into()), &context(), now);
+
+        let commands = details.reply(
+            Reply::TagsSet {
+                path: PATH.into(),
+                result: Err("invalid JSON".into()),
+            },
+            now,
+        );
+        assert!(matches!(
+            &commands[..],
+            [
+                Command::Request(Request::Demo { .. }),
+                Command::Ui(UiEffect::Notify(text)),
+            ] if text == "Could not save the tags: invalid JSON"
+        ));
+        assert!(details.is_writing());
     }
 
     #[test]
@@ -1323,9 +1373,9 @@ mod tests {
         let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
         assert_eq!(
             commands,
-            [Command::Request(Request::SetEvents {
+            [Command::Request(Request::EditEvents {
                 path: PATH.into(),
-                events: vec![bookmark(100, "General"), bookmark(500, "late")],
+                edit: EventEdit::Add(bookmark(100, "General")),
             })]
         );
 
@@ -1350,7 +1400,7 @@ mod tests {
             value: "5".into(),
             tick: 10,
         };
-        let mut details = loaded(vec![killstreak]);
+        let mut details = loaded(vec![killstreak.clone()]);
         let now = Instant::now();
 
         details.update(Msg::EditBookmark(0), &context(), now);
@@ -1360,9 +1410,9 @@ mod tests {
         let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
         assert_eq!(
             commands,
-            [Command::Request(Request::SetEvents {
+            [Command::Request(Request::EditEvents {
                 path: PATH.into(),
-                events: Vec::new(),
+                edit: EventEdit::Delete(killstreak),
             })]
         );
         let commands = details.reply(

@@ -11,7 +11,7 @@ use crate::{
     TriState,
     batch::{self, Failure},
     request::{Reply, Request},
-    tags::BatchTagger,
+    tags::{self, BatchTagger},
     validate,
 };
 
@@ -438,12 +438,20 @@ impl TagEach {
             Msg::Toggle(tag) => tagger.toggle(&tag),
             Msg::Create(tag) => tagger.create(&tag),
             Msg::Confirm => {
-                let changes = tagger.changed_demos(&self.demos);
-                if changes.is_empty() {
+                let changes = tagger.changes();
+                // Every demo is edited, as its sidecar is then, if any is changed as it shows
+                if !self
+                    .demos
+                    .iter()
+                    .any(|demo| tags::apply(&demo.tags, changes).is_some())
+                {
                     return Outcome::close();
                 }
                 self.saving = true;
-                return Outcome::request(Request::SetTagsOfEach(changes));
+                return Outcome::request(Request::EditTagsOfEach {
+                    paths: self.demos.iter().map(|demo| demo.path.clone()).collect(),
+                    changes: changes.to_vec(),
+                });
             }
         }
 
@@ -638,12 +646,14 @@ pub(crate) mod tests {
         );
 
         dialog.update(Msg::Toggle("pub".into()), false);
-        let Some(Request::SetTagsOfEach(changes)) = dialog.update(Msg::Confirm, false).request
-        else {
-            unreachable!()
-        };
-        // Only the demo whose tags change
-        assert_eq!(changes.len(), 1);
+        // Each demo, as its sidecar is then: one may have lost the tag since it was read
+        assert_eq!(
+            dialog.update(Msg::Confirm, false).request,
+            Some(Request::EditTagsOfEach {
+                paths: vec!["/demos/a.dem".into(), "/demos/b.dem".into()],
+                changes: vec![("pub".into(), true)],
+            })
+        );
 
         assert_eq!(
             dialog.reply(&Reply::Batch(Vec::new())),

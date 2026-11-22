@@ -10,7 +10,7 @@
 use std::{fmt, sync::Arc};
 
 use fragbook_core::{
-    demo::{Demo, DemoEvent, analyser::GameSummary},
+    demo::{Demo, analyser::GameSummary},
     plays::{PlayMethod, PlayStats},
     search::Query,
 };
@@ -18,8 +18,10 @@ use fragbook_core::{
 use crate::{
     autocomplete::KnownValues,
     batch::Failure,
+    bookmarks::EventEdit,
     list::{Listed, Sort},
     settings::SettingsChange,
+    tags::TagChange,
 };
 
 /// A backend operation
@@ -49,13 +51,15 @@ pub enum Request {
     },
     /// The tags of the library's demos
     KnownTags,
-    SetTags {
+    /// Turns tags of the demo on or off, as its sidecar has them then
+    EditTags {
         path: String,
-        tags: Vec<String>,
+        changes: Vec<TagChange>,
     },
-    SetEvents {
+    /// Changes the demo's events, as its sidecar has them then
+    EditEvents {
         path: String,
-        events: Vec<DemoEvent>,
+        edit: EventEdit,
     },
     Rename {
         path: String,
@@ -66,8 +70,11 @@ pub enum Request {
         path: String,
         trash: bool,
     },
-    /// Gives each demo its tags, all at once
-    SetTagsOfEach(Vec<(String, Vec<String>)>),
+    /// Turns the tags of each demo on or off, all at once
+    EditTagsOfEach {
+        paths: Vec<String>,
+        changes: Vec<TagChange>,
+    },
     /// Deletes each demo, all at once
     DeleteEach {
         paths: Vec<String>,
@@ -141,7 +148,7 @@ pub enum Reply {
         path: String,
         result: Result<(), String>,
     },
-    /// The demos a [`Request::SetTagsOfEach`] or [`Request::DeleteEach`] failed for
+    /// The demos a [`Request::EditTagsOfEach`] or [`Request::DeleteEach`] failed for
     Batch(Vec<Failure>),
     Rcon {
         command: String,
@@ -359,11 +366,11 @@ impl Request {
                 result: Err(error),
             },
             Self::KnownTags => Reply::KnownTags(Vec::new()),
-            Self::SetTags { path, .. } => Reply::TagsSet {
+            Self::EditTags { path, .. } => Reply::TagsSet {
                 path,
                 result: Err(error),
             },
-            Self::SetEvents { path, .. } => Reply::EventsSet {
+            Self::EditEvents { path, .. } => Reply::EventsSet {
                 path,
                 result: Err(error),
             },
@@ -376,13 +383,7 @@ impl Request {
                 path,
                 result: Err(error),
             },
-            Self::SetTagsOfEach(changes) => Reply::Batch(
-                changes
-                    .into_iter()
-                    .map(|(path, _tags)| Failure::of(&path, error.clone()))
-                    .collect(),
-            ),
-            Self::DeleteEach { paths, .. } => Reply::Batch(
+            Self::EditTagsOfEach { paths, .. } | Self::DeleteEach { paths, .. } => Reply::Batch(
                 paths
                     .iter()
                     .map(|path| Failure::of(path, error.clone()))

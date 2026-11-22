@@ -1,7 +1,8 @@
 //! Editing a demo's events: bookmarks can be added, edited and deleted, killstreaks only deleted
 //!
-//! Each change gives the demo's new list of events, sorted by tick, for
-//! `Backend::set_demo_events`.
+//! A change is an [`EventEdit`], which [`apply`] makes to the events as the demo's sidecar has
+//! them when it's saved (`Backend::edit_demo_sidecar`), so that bookmarks TF2 or another window
+//! added meanwhile stay.
 
 use fragbook_core::demo::{DemoEvent, DemoEventType};
 
@@ -45,30 +46,51 @@ pub const fn validate_text(text: &str) -> Result<(), &'static str> {
     }
 }
 
-/// `events` with `event` added, or put in place of the event at `index`, sorted by tick. Events
-/// with the same tick keep their order.
-#[must_use]
-pub fn saved(events: &[DemoEvent], index: Option<usize>, event: DemoEvent) -> Vec<DemoEvent> {
+/// Why an edit or delete didn't apply: the event isn't among the demo's any more
+pub const CHANGED_MEANWHILE: &str = "The bookmarks changed meanwhile. Close this and try again.";
+
+/// A change to a demo's events
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventEdit {
+    Add(DemoEvent),
+    /// Puts `new` in place of `old`
+    Replace {
+        old: DemoEvent,
+        new: DemoEvent,
+    },
+    Delete(DemoEvent),
+}
+
+/// `events` with `edit` made. An event added or put in place of another is sorted in by tick,
+/// after those with the same tick. The event replaced or deleted is found by value, so that it's
+/// found wherever events added meanwhile moved it.
+///
+/// # Errors
+/// [`CHANGED_MEANWHILE`], if the event to replace or delete isn't in `events`
+pub fn apply(events: &[DemoEvent], edit: &EventEdit) -> Result<Vec<DemoEvent>, &'static str> {
+    let position = |old: &DemoEvent| {
+        events
+            .iter()
+            .position(|event| event == old)
+            .ok_or(CHANGED_MEANWHILE)
+    };
     let mut events = events.to_vec();
 
-    match index.and_then(|index| events.get_mut(index)) {
-        Some(old) => *old = event,
-        None => events.push(event),
+    match edit {
+        EventEdit::Add(event) => events.push(event.clone()),
+        EventEdit::Replace { old, new } => {
+            let index = position(old)?;
+            events.remove(index);
+            events.insert(index, new.clone());
+        }
+        EventEdit::Delete(old) => {
+            events.remove(position(old)?);
+            return Ok(events);
+        }
     }
     events.sort_by_key(|event| event.tick);
 
-    events
-}
-
-/// `events` without the event at `index`
-#[must_use]
-pub fn deleted(events: &[DemoEvent], index: usize) -> Vec<DemoEvent> {
-    events
-        .iter()
-        .enumerate()
-        .filter(|&(other, _event)| other != index)
-        .map(|(_index, event)| event.clone())
-        .collect()
+    Ok(events)
 }
 
 /// What the delete dialog asks
@@ -89,7 +111,10 @@ pub fn delete_question(event: &DemoEvent) -> String {
 mod tests {
     use fragbook_core::demo::{DemoEvent, DemoEventType};
 
-    use super::{can_edit, delete_question, deleted, saved, validate_text, validate_tick};
+    use super::{
+        CHANGED_MEANWHILE, EventEdit, apply, can_edit, delete_question, validate_text,
+        validate_tick,
+    };
 
     fn event(name: DemoEventType, value: &str, tick: u64) -> DemoEvent {
         DemoEvent {
@@ -119,21 +144,28 @@ mod tests {
     }
 
     #[test]
-    fn test_saved_sorts_by_tick() {
+    fn test_added_and_replaced_events_sort_by_tick() {
         let events = [bookmark("a", 10), bookmark("b", 20)];
+        let add = |event| apply(&events, &EventEdit::Add(event)).unwrap();
 
         assert_eq!(
-            saved(&events, None, bookmark("new", 15)),
+            add(bookmark("new", 15)),
             [bookmark("a", 10), bookmark("new", 15), bookmark("b", 20)]
-        );
-        assert_eq!(
-            saved(&events, Some(0), bookmark("moved", 30)),
-            [bookmark("b", 20), bookmark("moved", 30)]
         );
         // Stable for equal ticks
         assert_eq!(
-            saved(&events, None, bookmark("same", 10)),
+            add(bookmark("same", 10)),
             [bookmark("a", 10), bookmark("same", 10), bookmark("b", 20)]
+        );
+        assert_eq!(
+            apply(
+                &events,
+                &EventEdit::Replace {
+                    old: bookmark("a", 10),
+                    new: bookmark("moved", 30)
+                }
+            ),
+            Ok(vec![bookmark("b", 20), bookmark("moved", 30)])
         );
     }
 
@@ -141,8 +173,49 @@ mod tests {
     fn test_deleted() {
         let events = [bookmark("a", 1), bookmark("b", 2), bookmark("c", 3)];
 
-        assert_eq!(deleted(&events, 1), [bookmark("a", 1), bookmark("c", 3)]);
-        assert_eq!(deleted(&events, 5), events);
+        assert_eq!(
+            apply(&events, &EventEdit::Delete(bookmark("b", 2))),
+            Ok(vec![bookmark("a", 1), bookmark("c", 3)])
+        );
+        // The order is kept, sorted or not
+        let unsorted = [bookmark("c", 3), bookmark("a", 1), bookmark("b", 2)];
+        assert_eq!(
+            apply(&unsorted, &EventEdit::Delete(bookmark("a", 1))),
+            Ok(vec![bookmark("c", 3), bookmark("b", 2)])
+        );
+    }
+
+    /// The event is found by value, wherever it is now, and an edit of one that's gone fails
+    #[test]
+    fn test_an_edit_finds_its_event() {
+        // A bookmark was added before the one edited since the dialog opened
+        let events = [bookmark("added", 5), bookmark("a", 10)];
+        assert_eq!(
+            apply(
+                &events,
+                &EventEdit::Replace {
+                    old: bookmark("a", 10),
+                    new: bookmark("renamed", 10)
+                }
+            ),
+            Ok(vec![bookmark("added", 5), bookmark("renamed", 10)])
+        );
+
+        let gone = bookmark("gone", 1);
+        assert_eq!(
+            apply(&events, &EventEdit::Delete(gone.clone())),
+            Err(CHANGED_MEANWHILE)
+        );
+        assert_eq!(
+            apply(
+                &events,
+                &EventEdit::Replace {
+                    old: gone,
+                    new: bookmark("new", 1)
+                }
+            ),
+            Err(CHANGED_MEANWHILE)
+        );
     }
 
     #[test]

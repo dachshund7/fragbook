@@ -3,12 +3,44 @@
 //! Both offer to create the tag being searched for when no tag is called exactly that. The
 //! search matches tags that contain it, ignoring case and the spaces around it, but the tag
 //! created is the search as typed.
+//!
+//! Both save changes as tags turned on or off, which [`apply`] makes to a demo's tags as its
+//! sidecar has them when it's saved (`Backend::edit_demo_sidecar`), so that tags another window
+//! changed meanwhile stay.
 
 use std::{collections::HashSet, sync::Arc};
 
 use fragbook_core::demo::Demo;
 
 use crate::{TriState, autocomplete::sort_ignoring_case};
+
+/// A tag turned on (`true`) or off
+pub type TagChange = (String, bool);
+
+/// `tags` with `changes` made in order: a tag turned on goes at the end unless it's there, one
+/// turned off goes wherever it's listed. `None` if that leaves the same set of tags, so that a
+/// sidecar whose tags don't change is kept as it is; one edited by hand can list a tag twice,
+/// which a change writes once.
+#[must_use]
+pub fn apply(tags: &[String], changes: &[TagChange]) -> Option<Vec<String>> {
+    let mut new_tags: Vec<String> = Vec::new();
+    for tag in tags {
+        if !new_tags.contains(tag) {
+            new_tags.push(tag.clone());
+        }
+    }
+    for (tag, on) in changes {
+        if !on {
+            new_tags.retain(|new_tag| new_tag != tag);
+        } else if !new_tags.contains(tag) {
+            new_tags.push(tag.clone());
+        }
+    }
+
+    let old: HashSet<&String> = tags.iter().collect();
+    let new: HashSet<&String> = new_tags.iter().collect();
+    (old != new).then_some(new_tags)
+}
 
 /// Whether `tag` matches the search `search`
 fn matches(tag: &str, search: &str) -> bool {
@@ -27,7 +59,7 @@ pub struct BatchTagger {
     /// Every tag on offer, sorted ignoring case, with the state it started in
     initial: Vec<(String, TriState)>,
     /// The tags the user set on or off, in the order they first did
-    changes: Vec<(String, bool)>,
+    changes: Vec<TagChange>,
 }
 
 impl BatchTagger {
@@ -137,34 +169,10 @@ impl BatchTagger {
             .chain(created.map(|(tag, _on)| tag.as_str()))
     }
 
-    /// The new tags of each of `demos` whose tags the changes change, by the demo's path
-    ///
-    /// Tags are compared as sets, since a sidecar edited by hand can list one twice, so that a
-    /// demo whose tags don't change keeps its sidecar as it is.
+    /// The tags the user set on or off, for [`apply`]
     #[must_use]
-    pub fn changed_demos(&self, demos: &[Arc<Demo>]) -> Vec<(String, Vec<String>)> {
-        demos
-            .iter()
-            .filter_map(|demo| {
-                let mut new_tags: Vec<String> = Vec::new();
-                for tag in &demo.tags {
-                    if !new_tags.contains(tag) {
-                        new_tags.push(tag.clone());
-                    }
-                }
-                for (tag, on) in &self.changes {
-                    if !on {
-                        new_tags.retain(|new_tag| new_tag != tag);
-                    } else if !new_tags.contains(tag) {
-                        new_tags.push(tag.clone());
-                    }
-                }
-
-                let old: HashSet<&String> = demo.tags.iter().collect();
-                let new: HashSet<&String> = new_tags.iter().collect();
-                (old != new).then(|| (demo.path.clone(), new_tags))
-            })
-            .collect()
+    pub fn changes(&self) -> &[TagChange] {
+        &self.changes
     }
 }
 
@@ -209,24 +217,17 @@ impl TagPicker {
         create_option(self.all_tags(tags).iter().map(String::as_str), search)
     }
 
-    /// The demo's new tags after a click on `tag`, when it has `tags`
+    /// The change a click on `tag` makes, when the demo has `tags`: off if it has it, else on
     #[must_use]
-    pub fn toggle(tags: &[String], tag: &str) -> Vec<String> {
-        if tags.iter().any(|existing| existing == tag) {
-            tags.iter()
-                .filter(|existing| *existing != tag)
-                .cloned()
-                .collect()
-        } else {
-            tags.iter().cloned().chain([tag.to_owned()]).collect()
-        }
+    pub fn toggle(tags: &[String], tag: &str) -> TagChange {
+        (tag.to_owned(), !tags.iter().any(|existing| existing == tag))
     }
 
-    /// The demo's new tags after creating `tag`, which stays on offer
-    pub fn create(&mut self, tags: &[String], tag: &str) -> Vec<String> {
+    /// The change creating `tag` makes, which stays on offer
+    pub fn create(&mut self, tag: &str) -> TagChange {
         self.created.push(tag.to_owned());
 
-        Self::toggle(tags, tag)
+        (tag.to_owned(), true)
     }
 
     /// The known tags, then the demo's own and the created ones that aren't known
@@ -244,7 +245,7 @@ impl TagPicker {
 
 #[cfg(test)]
 mod tests {
-    use super::{BatchTagger, TagPicker};
+    use super::{BatchTagger, TagPicker, apply};
     use crate::{TriState, selection::tests::demo};
 
     fn strings(tags: &[&str]) -> Vec<String> {
@@ -301,29 +302,30 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_writes_only_changed_demos() {
+    fn test_changes_apply_to_each_demo() {
         let demos = [
-            demo("a", 0, &["x", "keep"]),
-            demo("b", 0, &["keep"]),
-            // Listed twice by hand
-            demo("c", 0, &["y", "y"]),
+            demo("a", 0, &["x"]),
+            demo("b", 0, &["y"]),
+            demo("c", 0, &[]),
         ];
+        // Both mixed: x turns on, y on then off
         let mut tagger = BatchTagger::new(&demos, &[]);
         tagger.toggle("x");
         tagger.toggle("y");
         tagger.toggle("y");
+        let changes = tagger.changes();
+        assert_eq!(changes, [("x".into(), true), ("y".into(), false)]);
 
-        let changed = tagger.changed_demos(&demos);
-
+        // Unchanged as a set
+        assert_eq!(apply(&strings(&["x", "keep"]), changes), None);
         assert_eq!(
-            changed,
-            [
-                ("/demos/b.dem".into(), strings(&["keep", "x"])),
-                // On for every demo, and y off
-                ("/demos/c.dem".into(), strings(&["x"])),
-            ]
+            apply(&strings(&["keep"]), changes),
+            Some(strings(&["keep", "x"]))
         );
-        assert_eq!(BatchTagger::new(&demos, &[]).changed_demos(&demos), []);
+        // Listed twice by hand: on for every demo, and y off
+        assert_eq!(apply(&strings(&["y", "y"]), changes), Some(strings(&["x"])));
+        // A tag listed twice, which no change touches, keeps the sidecar as it is
+        assert_eq!(apply(&strings(&["z", "z"]), &[]), None);
     }
 
     #[test]
@@ -354,13 +356,11 @@ mod tests {
         let mut picker = TagPicker::default();
         let tags = strings(&["a", "b"]);
 
-        assert_eq!(TagPicker::toggle(&tags, "a"), strings(&["b"]));
-        assert_eq!(TagPicker::toggle(&tags, "c"), strings(&["a", "b", "c"]));
+        assert_eq!(TagPicker::toggle(&tags, "a"), ("a".into(), false));
+        assert_eq!(TagPicker::toggle(&tags, "c"), ("c".into(), true));
 
-        let tags = picker.create(&tags, "new");
-        assert_eq!(tags, strings(&["a", "b", "new"]));
-        // Still on offer once removed
-        let tags = TagPicker::toggle(&tags, "new");
+        assert_eq!(picker.create("new"), ("new".into(), true));
+        // Still on offer, though the demo doesn't have it
         assert_eq!(picker.options(&tags, "new"), [("new".into(), false)]);
     }
 }

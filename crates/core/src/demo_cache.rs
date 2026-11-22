@@ -94,38 +94,38 @@ impl DemoMetadataCache {
         self.current_entry(path).map(Arc::make_mut)
     }
 
-    pub fn set_events(&mut self, path: &str, events: Vec<DemoEvent>) -> Result<()> {
-        self.update_sidecar(path, Some(events), None)
-    }
-
-    pub fn set_tags(&mut self, path: &str, tags: Vec<String>) -> Result<()> {
-        self.update_sidecar(path, None, Some(tags))
-    }
-
-    /// Replaces the events or the tags in the demo's JSON file, keeping the other as the file has
-    /// it
+    /// Changes the events and tags in the demo's JSON file with `edit`, which gets them as the
+    /// file has them now, and returns whether it wrote them. An edit that leaves both as they
+    /// were writes nothing, and one that fails fails the change.
     ///
     /// The file is read again rather than taken from the cache, which may predate TF2 writing
     /// bookmarks to it, or another instance of the app changing it. An invalid file fails the
-    /// change, rather than being replaced along with whatever it holds.
-    fn update_sidecar(
+    /// change, rather than being replaced along with whatever it holds. The cache keeps what was
+    /// read even if the edit fails, so that reading the demo again shows what the edit was
+    /// refused against, even where the file's stamp didn't change (as with the coarse times of
+    /// FAT drives).
+    pub fn edit_sidecar(
         &mut self,
         path: &str,
-        events: Option<Vec<DemoEvent>>,
-        tags: Option<Vec<String>>,
-    ) -> Result<()> {
+        edit: impl FnOnce(&mut Vec<DemoEvent>, &mut Vec<String>) -> Result<()>,
+    ) -> Result<bool> {
         let demo = self.get_demo_mut(path)?;
         let json_path = demo.json_path();
 
-        let (current_events, current_tags) = read_sidecar(&json_path)?;
-        let events = events.unwrap_or(current_events);
-        let tags = tags.unwrap_or(current_tags);
+        let (old_events, old_tags) = read_sidecar(&json_path)?;
+        demo.events.clone_from(&old_events);
+        demo.tags.clone_from(&old_tags);
+        let (mut events, mut tags) = (old_events, old_tags);
+        edit(&mut events, &mut tags)?;
 
-        write_events_and_tags(&json_path, &events, &tags)?;
-        demo.events = events;
-        demo.tags = tags;
+        let changed = events != demo.events || tags != demo.tags;
+        if changed {
+            write_events_and_tags(&json_path, &events, &tags)?;
+            demo.events = events;
+            demo.tags = tags;
+        }
 
-        Ok(())
+        Ok(changed)
     }
 
     pub fn get_known_events(&self) -> Vec<String> {
@@ -342,6 +342,18 @@ mod tests {
         tests::{TEST_DEMO, make_old, set_modified},
     };
 
+    /// Replaces the demo's tags, as the Tauri app's `set_demo_tags` does
+    fn set_tags(
+        cache: &mut DemoMetadataCache,
+        path: &str,
+        tags: Vec<String>,
+    ) -> crate::demo::error::Result<bool> {
+        cache.edit_sidecar(path, |_events, current| {
+            *current = tags;
+            Ok(())
+        })
+    }
+
     /// A demo of only the test demo's header, which is all the cache reads
     fn demo(dir: &TempDir, name: &str) -> String {
         let mut header = Vec::new();
@@ -398,7 +410,7 @@ mod tests {
         cache.get_demo(&path).unwrap();
 
         write_events_and_tags(&json_path(&path), &vec![bookmark()], &Vec::new()).unwrap();
-        cache.set_tags(&path, vec!["good".into()]).unwrap();
+        set_tags(&mut cache, &path, vec!["good".into()]).unwrap();
 
         let (events, tags) = read_events_and_tags(&json_path(&path));
         assert_eq!(events, [bookmark()]);
@@ -413,8 +425,58 @@ mod tests {
         let path = demo(&dir, "a.dem");
         fs::write(json_path(&path), "{ not json").unwrap();
 
-        assert!(cache.set_tags(&path, vec!["good".into()]).is_err());
+        assert!(set_tags(&mut cache, &path, vec!["good".into()]).is_err());
         assert_eq!(fs::read(json_path(&path)).unwrap(), b"{ not json");
+    }
+
+    /// An edit that fails, or changes nothing, leaves the file as it is
+    #[test]
+    fn test_an_edit_writes_only_what_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = DemoMetadataCache::new();
+        let path = demo(&dir, "a.dem");
+        // Not as `write_events_and_tags` would format it
+        let by_hand = br#"{"tags": ["good"]}"#;
+        fs::write(json_path(&path), by_hand).unwrap();
+
+        let failed = cache.edit_sidecar(&path, |events, _tags| {
+            events.clear();
+            Err(Error::Changed("gone".into()))
+        });
+        assert!(matches!(failed, Err(Error::Changed(_))));
+        assert!(!cache.edit_sidecar(&path, |_events, _tags| Ok(())).unwrap());
+        assert_eq!(fs::read(json_path(&path)).unwrap(), by_hand);
+
+        let written = cache
+            .edit_sidecar(&path, |_events, tags| {
+                tags.push("fun".into());
+                Ok(())
+            })
+            .unwrap();
+        assert!(written);
+        assert_eq!(read_events_and_tags(&json_path(&path)).1, ["good", "fun"]);
+        assert_eq!(cache.get_demo(&path).unwrap().tags, ["good", "fun"]);
+    }
+
+    /// A failed edit leaves the cache with what the file holds, even if its stamp is the same as
+    /// when the cache read it
+    #[test]
+    fn test_a_failed_edit_keeps_what_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = DemoMetadataCache::new();
+        let path = demo(&dir, "a.dem");
+        let json = json_path(&path);
+        fs::write(&json, r#"{"tags": ["aa"]}"#).unwrap();
+        let modified = fs::metadata(&json).unwrap().modified().unwrap();
+        assert_eq!(cache.get_demo(&path).unwrap().tags, ["aa"]);
+
+        // Changed by another window, with the same size and time
+        fs::write(&json, r#"{"tags": ["bb"]}"#).unwrap();
+        set_modified(&json, modified);
+        let failed = cache.edit_sidecar(&path, |_events, _tags| Err(Error::Changed("no".into())));
+
+        assert!(failed.is_err());
+        assert_eq!(cache.get_demo(&path).unwrap().tags, ["bb"]);
     }
 
     #[test]
@@ -423,7 +485,7 @@ mod tests {
         let mut cache = DemoMetadataCache::new();
         let path = demo(&dir, "a.dem");
 
-        cache.set_tags(&path, Vec::new()).unwrap();
+        set_tags(&mut cache, &path, Vec::new()).unwrap();
         assert!(!json_path(&path).exists());
     }
 
@@ -432,7 +494,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cache = DemoMetadataCache::new();
         let path = demo(&dir, "a.dem");
-        cache.set_tags(&path, vec!["good".into()]).unwrap();
+        set_tags(&mut cache, &path, vec!["good".into()]).unwrap();
         let new_path = dir
             .path()
             .join("b.dem")
@@ -452,7 +514,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cache = DemoMetadataCache::new();
         let path = demo(&dir, "a.dem");
-        cache.set_tags(&path, vec!["good".into()]).unwrap();
+        set_tags(&mut cache, &path, vec!["good".into()]).unwrap();
 
         cache.rename(&path, &path).unwrap();
 

@@ -59,7 +59,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyser's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYSER_VERSION: u32 = 6;
+pub(crate) const ANALYSER_VERSION: u32 = 7;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -508,6 +508,15 @@ impl<T> IndexMut<Team> for Teams<T> {
     }
 }
 
+/// A player's stats at the end of a round they took part in
+#[derive(Debug)]
+struct RoundEnd {
+    round: u32,
+    /// When the round ended
+    tick: u32,
+    stats: StatTracker,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PlayerState {
     name: String,
@@ -520,8 +529,8 @@ pub(crate) struct PlayerState {
     /// Scoreboard stats from every source, accumulated over the demo
     stats: StatTracker,
 
-    /// `stats` as they were at the end of each round the player took part in
-    round_end_stats: Vec<(u32, StatTracker)>,
+    /// `stats` as they were at the end of each round the player took part in, in order
+    round_end_stats: Vec<RoundEnd>,
 
     /// Whether the player is currently connected
     connected: bool,
@@ -646,11 +655,33 @@ impl PlayerState {
         self.round_end_stats.clear();
     }
 
-    fn handle_round_end(&mut self, round: u32) {
+    fn handle_round_end(&mut self, round: u32, tick: u32) {
         if self.present_this_round {
-            self.round_end_stats.push((round, self.stats.clone()));
+            self.round_end_stats.push(RoundEnd {
+                round,
+                tick,
+                stats: self.stats.clone(),
+            });
         }
         self.present_this_round = self.connected;
+    }
+
+    /// Records the server's value of `stat` as of `tick`, from an `m_ScoreData` snapshot compared
+    /// [`SCORE_DATA_DELAY_TICKS`] late. A round that ended since had that value too, so its stats
+    /// are corrected with it, or what the events missed (such as the payload pushed in a round's
+    /// last second) would count in the round after.
+    fn observe_score_data(&mut self, tick: u32, stat: EventStat, value: u32) {
+        self.stats.observe_score_data(stat, value);
+        for round_end in self
+            .round_end_stats
+            .iter_mut()
+            .rev()
+            .take_while(|round_end| round_end.tick >= tick)
+        {
+            round_end
+                .stats
+                .observe_score_data_after_the_end(stat, value);
+        }
     }
 
     /// Gives the player a new name, keeping the one they had among the earlier ones
@@ -682,7 +713,12 @@ impl PlayerState {
         // not the time after the last round's end, such as the humiliation after a match's win.
         let mut round_scoreboards = HashMap::new();
         let mut previous_totals = Scoreboard::default();
-        for (round, round_stats) in round_end_stats {
+        for RoundEnd {
+            round,
+            stats: round_stats,
+            ..
+        } in round_end_stats
+        {
             let totals = round_stats.scoreboard(sources);
             round_scoreboards.insert(round, totals.since(&previous_totals));
             previous_totals = totals;
@@ -815,9 +851,10 @@ impl Players {
         (player_summaries, aliases)
     }
 
-    pub fn handle_round_end(&mut self, round: u32) {
+    /// The round `round` ended at `tick`
+    pub fn handle_round_end(&mut self, round: u32, tick: u32) {
         for player in self.by_user_id.values_mut() {
-            player.handle_round_end(round);
+            player.handle_round_end(round, tick);
         }
     }
 
@@ -1778,15 +1815,15 @@ impl GameDetailsAnalyser {
                 break;
             }
             let PendingScoreData {
+                tick,
                 user_id,
                 stat,
                 value,
-                ..
             } = *snapshot;
             self.pending_score_data.pop_front();
 
             if let Some(player) = self.players.get_mut(user_id) {
-                player.stats.observe_score_data(stat, value);
+                player.observe_score_data(tick, stat, value);
             }
         }
     }
@@ -2399,7 +2436,8 @@ impl GameDetailsAnalyser {
 
     fn handle_round_end(&mut self) {
         self.match_state.round = RoundState::NotRunning;
-        self.players.handle_round_end(self.current_round);
+        self.players
+            .handle_round_end(self.current_round, u32::from(self.demo_tick));
         self.current_round += 1;
         self.players.end_lives(self.teams_switched, self.demo_tick);
     }
@@ -2867,6 +2905,93 @@ fn test_only_a_round_in_progress_gets_a_scoreboard() {
 
     assert!(summary(Some(2)).round_scoreboards.contains_key(&2));
     assert!(summary(None).round_scoreboards.is_empty());
+}
+
+/// An `m_ScoreData` snapshot is compared about a second late, so one from a round's last second
+/// is compared after the round ended: it counts in that round, not the next
+#[test]
+fn test_a_late_snapshot_counts_in_its_round() {
+    let user_id = UserId::from(1u16);
+    let mut analyser = GameDetailsAnalyser::default();
+    analyser.players.by_user_id.insert(
+        user_id,
+        PlayerState {
+            connected: true,
+            present_this_round: true,
+            ..Default::default()
+        },
+    );
+    let tick = DemoTick::from;
+
+    // The last push of the payload, which only the server's value says
+    analyser.demo_tick = tick(980);
+    analyser.pending_score_data.push_back(PendingScoreData {
+        tick: 980,
+        user_id,
+        stat: EventStat::Captures,
+        value: 1,
+    });
+    analyser.demo_tick = tick(1000);
+    analyser.handle_round_end();
+    analyser.apply_pending_score_data(Some(tick(1100)));
+
+    let (players, _aliases) = std::mem::take(&mut analyser.players).finish(
+        false,
+        tick(1200),
+        StatSources::default(),
+        Some(1),
+    );
+    let [player] = &players[..] else {
+        panic!("one player: {players:?}")
+    };
+    assert_eq!(player.scoreboard.captures, 1);
+    assert_eq!(player.round_scoreboards[&0].captures, 1);
+    assert_eq!(player.round_scoreboards[&1].captures, 0);
+}
+
+/// A first snapshot that's behind the events, as one taken before the round's last assist, takes
+/// nothing from the round it's compared after
+#[test]
+fn test_a_late_snapshot_behind_the_events_takes_nothing() {
+    let user_id = UserId::from(1u16);
+    let mut analyser = GameDetailsAnalyser::default();
+    analyser.players.by_user_id.insert(
+        user_id,
+        PlayerState {
+            connected: true,
+            present_this_round: true,
+            ..Default::default()
+        },
+    );
+    let tick = DemoTick::from;
+
+    analyser.demo_tick = tick(900);
+    analyser.count_stat(user_id, EventStat::Assists);
+    // The server's value before the second assist, whose own update trails the round's end
+    analyser.demo_tick = tick(990);
+    analyser.pending_score_data.push_back(PendingScoreData {
+        tick: 990,
+        user_id,
+        stat: EventStat::Assists,
+        value: 1,
+    });
+    analyser.demo_tick = tick(998);
+    analyser.count_stat(user_id, EventStat::Assists);
+    analyser.demo_tick = tick(1000);
+    analyser.handle_round_end();
+    analyser.apply_pending_score_data(Some(tick(1100)));
+
+    let (players, _aliases) = std::mem::take(&mut analyser.players).finish(
+        false,
+        tick(1200),
+        StatSources::default(),
+        Some(1),
+    );
+    let [player] = &players[..] else {
+        panic!("one player: {players:?}")
+    };
+    assert_eq!(player.round_scoreboards[&0].assists, 2);
+    assert_eq!(player.round_scoreboards[&1].assists, 0);
 }
 
 #[test]

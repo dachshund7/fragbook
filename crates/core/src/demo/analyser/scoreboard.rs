@@ -285,6 +285,18 @@ impl StatTracker {
         *slot = Some(slot.map_or(deficit, |old| old.max(deficit)));
     }
 
+    /// [`Self::observe_score_data`] for stats saved at the end of a round, with a snapshot from
+    /// before it that was compared after: it raises the correction, but never makes it negative.
+    ///
+    /// A first snapshot below the event count (one whose update trails an event of the round's
+    /// last ticks) would set a negative one, which the live stats heal with the next snapshot, but
+    /// saved stats never see another; the round would lose the event to the one after.
+    pub fn observe_score_data_after_the_end(&mut self, stat: EventStat, server_value: u32) {
+        let deficit = i64::from(server_value) - i64::from(self.events.get(stat));
+        let slot = &mut self.deficits[stat as usize];
+        *slot = Some(slot.map_or(deficit.max(0), |old| old.max(deficit)));
+    }
+
     fn resource(&self, stat: ResourceStat) -> u32 {
         self.resource[stat as usize]
             .total()

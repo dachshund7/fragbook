@@ -83,6 +83,9 @@ struct Shared {
 struct State {
     enabled: bool,
     paused: bool,
+    /// Set when the [`BackgroundAnalysis`] is dropped: the workers and the reporter end, and a
+    /// parse in progress is abandoned
+    shutdown: bool,
 
     /// Every demo queued this session. A demo that failed to parse stays here and isn't queued
     /// again, so a corrupt demo isn't retried on every listing.
@@ -158,6 +161,16 @@ enum Analysed {
     TooNew(Instant),
 }
 
+/// Ends the workers and the reporter, without waiting for them: a worker ends once the parse it
+/// runs gets to its next check, which abandons it. They let go of the [`GameSummaries`] and the
+/// library then.
+impl Drop for BackgroundAnalysis {
+    fn drop(&mut self) {
+        self.shared.update(|state| state.shutdown = true);
+        self.shared.progress_changed.notify_all();
+    }
+}
+
 impl BackgroundAnalysis {
     /// Starts the workers. They wait until [`Self::set_enabled`] turns analysis on, so that it
     /// never runs for a user who turned it off, even before the frontend has said so.
@@ -169,17 +182,20 @@ impl BackgroundAnalysis {
         library: Option<Arc<Library>>,
         on_progress: impl Fn(Progress) + Send + 'static,
     ) -> std::io::Result<Self> {
-        let shared = Arc::new(Shared {
-            summaries,
-            library,
-            state: Mutex::new(State::default()),
-            wake: Condvar::new(),
-            progress_changed: Condvar::new(),
-            running: AtomicBool::new(false),
-        });
+        // Made first, so that a thread that can't be spawned drops it, which ends those that were
+        let analysis = Self {
+            shared: Arc::new(Shared {
+                summaries,
+                library,
+                state: Mutex::new(State::default()),
+                wake: Condvar::new(),
+                progress_changed: Condvar::new(),
+                running: AtomicBool::new(false),
+            }),
+        };
 
         for worker in 0..worker_count() {
-            let shared = Arc::clone(&shared);
+            let shared = Arc::clone(&analysis.shared);
 
             thread_priority::spawn_background(
                 format!("background-analysis-{worker}"),
@@ -189,12 +205,12 @@ impl BackgroundAnalysis {
             )?;
         }
 
-        let reporter = Arc::clone(&shared);
+        let reporter = Arc::clone(&analysis.shared);
         thread::Builder::new()
             .name("background-analysis-progress".into())
             .spawn(move || reporter.report_progress(on_progress))?;
 
-        Ok(Self { shared })
+        Ok(analysis)
     }
 
     pub fn progress(&self) -> Progress {
@@ -315,9 +331,7 @@ impl Shared {
     }
 
     fn work(&self) {
-        loop {
-            let path = self.next_demo();
-
+        while let Some(path) = self.next_demo() {
             // A panic would otherwise end the worker, for the rest of the session, and leave
             // `in_progress` counting the demo. Unwinding drops the claim, if there was one.
             let analysed = panic::catch_unwind(AssertUnwindSafe(|| self.analyse(&path)))
@@ -340,8 +354,13 @@ impl Shared {
         loop {
             let state = self
                 .progress_changed
-                .wait_while(self.state(), |state| state.revision == reported)
+                .wait_while(self.state(), |state| {
+                    state.revision == reported && !state.shutdown
+                })
                 .unwrap_or_else(PoisonError::into_inner);
+            if state.shutdown {
+                return;
+            }
             reported = state.revision;
             let progress = state.progress(Instant::now());
             drop(state);
@@ -353,11 +372,15 @@ impl Shared {
         }
     }
 
-    /// Waits until analysis runs and a demo is ready, and takes it from the queue
-    fn next_demo(&self) -> PathBuf {
+    /// Waits until analysis runs and a demo is ready, and takes it from the queue. `None` once
+    /// the analysis is dropped.
+    fn next_demo(&self) -> Option<PathBuf> {
         let mut state = self.state();
 
         loop {
+            if state.shutdown {
+                return None;
+            }
             let next = if state.running() {
                 state.next(Instant::now())
             } else {
@@ -372,7 +395,7 @@ impl Shared {
                     drop(state);
                     self.progress_changed.notify_all();
 
-                    return path;
+                    return Some(path);
                 }
                 Next::WaitUntil(when) => {
                     let timeout = when.saturating_duration_since(Instant::now());
@@ -485,7 +508,7 @@ impl Shared {
 impl State {
     /// Whether analysis is enabled and not paused
     fn running(&self) -> bool {
-        self.enabled && !self.paused
+        self.enabled && !self.paused && !self.shutdown
     }
 
     /// Queues the demos that weren't queued before, and moves the folder to the front. Returns
@@ -715,6 +738,25 @@ mod tests {
         }
 
         names
+    }
+
+    /// Dropping it ends its threads, which let go of what they shared, a parse in progress too
+    #[test]
+    fn test_dropping_it_ends_its_threads() {
+        let fixture = Fixture::new();
+        let analysis = fixture.analysis();
+        analysis.set_enabled(true);
+        let demo = fixture.demo("a.dem");
+        fixture.enqueue(&analysis, &[&demo]);
+        // A worker has taken it, and parses it for a second or more
+        assert!(eventually(|| analysis.shared.state().in_progress == 1));
+        let shared = Arc::downgrade(&analysis.shared);
+
+        drop(analysis);
+
+        assert!(eventually(|| shared.strong_count() == 0));
+        // Abandoned, so nothing was cached
+        assert!(fixture.cache().get(&demo).unwrap().is_none());
     }
 
     #[test]

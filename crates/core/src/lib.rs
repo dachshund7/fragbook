@@ -26,4 +26,6 @@ mod tests;
 
 pub use backend::Backend;
 pub use background_analysis::Progress;
-pub use disk_cache::{is_temporary_of, write_atomically};
+pub use disk_cache::{
+    is_temporary_of, private_options, write_atomically, write_private_atomically,
+};

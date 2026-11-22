@@ -1,6 +1,6 @@
 use std::{
     ffi::OsStr,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     process,
@@ -23,8 +23,59 @@ const TEMPORARY_EXTENSION: &str = "tmp";
 /// # Errors
 /// If the temporary file can't be written, or renamed over the file at `path`
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary_path = temporary_path(path);
-    let result = File::create(&temporary_path)
+    write_atomically_with(path, bytes, &OpenOptions::new())
+}
+
+/// [`write_atomically`], for a file only its owner may read, as one holding a password. On Unix
+/// the file is created with mode `0600` before anything is written to it, and replacing a file
+/// makes it so. Elsewhere, as on Windows, whose user profile is private already, it's a plain
+/// [`write_atomically`].
+///
+/// # Errors
+/// If the temporary file can't be written, or renamed over the file at `path`
+pub fn write_private_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomically_with(path, bytes, &private_options())
+}
+
+/// Options that create a file only its owner may read and write, on Unix (mode `0600`).
+/// Elsewhere, as on Windows, whose user profile is private already, they're the defaults.
+#[cfg(unix)]
+#[must_use]
+pub fn private_options() -> OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = OpenOptions::new();
+    options.mode(0o600);
+    options
+}
+
+/// Options that create a file only its owner may read and write, on Unix (mode `0600`).
+/// Elsewhere, as on Windows, whose user profile is private already, they're the defaults.
+#[cfg(not(unix))]
+#[must_use]
+pub fn private_options() -> OpenOptions {
+    OpenOptions::new()
+}
+
+/// [`write_atomically`], creating the temporary file with `options`
+///
+/// The temporary file is always a new one, so that it has the permissions `options` give it. A
+/// name taken already, as by a file left by a process that crashed and whose ID is used again, is
+/// skipped for the next.
+fn write_atomically_with(path: &Path, bytes: &[u8], options: &OpenOptions) -> io::Result<()> {
+    let (temporary_path, file) = loop {
+        let temporary_path = temporary_path(path);
+        match options
+            .clone()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+        {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            file => break (temporary_path, file),
+        }
+    };
+    let result = file
         .and_then(|mut file| {
             file.write_all(bytes)?;
             file.sync_all()

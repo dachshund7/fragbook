@@ -44,7 +44,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use fragbook_core::{paths, write_atomically};
+use fragbook_core::{paths, write_private_atomically};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 
@@ -240,7 +240,8 @@ pub enum SettingsChange {
     BackgroundAnalysis(bool),
     ColorScheme(ColorScheme),
     /// Ends the first launch: DemoMan's settings are imported, or else TF2's demo folder is
-    /// added if it isn't listed
+    /// added if it isn't listed. Nothing changes if it has ended already, as when another instance
+    /// asked too and was answered first: the settings may have changed since.
     EndFirstLaunch {
         import: Option<Imported>,
         tf2_demo_dir: Option<DemoDir>,
@@ -260,6 +261,7 @@ impl SettingsChange {
             Self::PreferredPlayOption(option) => settings.preferred_play_option = option,
             Self::BackgroundAnalysis(enabled) => settings.background_analysis = enabled,
             Self::ColorScheme(scheme) => settings.color_scheme = scheme,
+            Self::EndFirstLaunch { .. } if !settings.first_launch => {}
             Self::EndFirstLaunch {
                 import,
                 tf2_demo_dir,
@@ -426,6 +428,8 @@ impl SettingsFile {
         if write && let Err(error) = file.update_locked(|_settings| {}) {
             log::error!("Could not write {}: {error}", file.path.display());
         }
+        #[cfg(unix)]
+        make_private(&file.path);
         drop(lock);
 
         Ok(file)
@@ -490,7 +494,7 @@ impl SettingsFile {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        write_atomically(&self.path, &bytes)?;
+        write_private_atomically(&self.path, &bytes)?;
         self.settings = settings;
 
         Ok(())
@@ -551,8 +555,27 @@ fn remove_temporary_files(path: &Path) {
     }
 }
 
+/// Makes the settings file at `path` readable only by its owner, if others could read it, as
+/// one written before the settings were written privately, which a complete file isn't again
+/// until a setting changes. Failing is only logged.
+#[cfg(unix)]
+fn make_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(metadata) = fs::metadata(path) else {
+        return;
+    };
+    let mode = metadata.permissions().mode();
+    if mode & 0o077 != 0
+        && let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700))
+    {
+        log::warn!("Could not make {} private: {error}", path.display());
+    }
+}
+
 /// Writes `bytes`, the settings file at `path` as it was, to a new file next to it named after
-/// `kind` and the time, and returns its path. It never replaces a file.
+/// `kind` and the time, and returns its path. It never replaces a file. As the settings file, the
+/// copy holds the password, so on Unix only its owner may read it.
 fn keep_copy(path: &Path, bytes: &[u8], kind: &str) -> io::Result<PathBuf> {
     static COPIES: AtomicU64 = AtomicU64::new(0);
 
@@ -570,7 +593,11 @@ fn keep_copy(path: &Path, bytes: &[u8], kind: &str) -> io::Result<PathBuf> {
             ),
         );
 
-        match OpenOptions::new().write(true).create_new(true).open(&copy) {
+        match fragbook_core::private_options()
+            .write(true)
+            .create_new(true)
+            .open(&copy)
+        {
             Ok(mut file) => {
                 file.write_all(bytes)?;
                 file.sync_all()?;
@@ -949,6 +976,23 @@ mod tests {
         assert!(!settings.first_launch);
         assert_eq!(settings.demo_dirs, [demo_dir("/old", "Old")]);
         assert_eq!(settings.rcon_password.as_str(), "demoman");
+
+        // Another instance's answer came first, and its settings have changed since
+        let mut settings = Settings {
+            first_launch: false,
+            rcon_password: "changed".into(),
+            ..Settings::new()
+        };
+        SettingsChange::EndFirstLaunch {
+            import: Some(Imported {
+                rcon_password: Some("demoman".into()),
+                ..Imported::default()
+            }),
+            tf2_demo_dir: tf2(),
+        }
+        .apply(&mut settings);
+        assert_eq!(settings.rcon_password.as_str(), "changed");
+        assert_eq!(settings.demo_dirs, []);
     }
 
     fn write_json(path: &Path, value: &Value) {
@@ -1028,6 +1072,39 @@ mod tests {
                 .first_launch
         );
         assert_eq!(read_json(&path).get("firstLaunch"), None);
+    }
+
+    /// The file holds the password: on Unix, only its owner may read it, or a copy of it
+    #[cfg(unix)]
+    #[test]
+    fn test_only_the_owner_reads_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_json(
+            &path,
+            &json!({ "rconPassword": "secret", "skipTrash": "yes" }),
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // The invalid field is written back, after a copy is kept
+        SettingsFile::load(path.clone()).unwrap();
+
+        assert_eq!(mode(&path), 0o600);
+        let copies = files_starting_with(dir.path(), "settings.json.invalid-");
+        let [copy] = copies.as_slice() else {
+            panic!("expected one copy, found {copies:?}");
+        };
+        assert_eq!(mode(&dir.path().join(copy)), 0o600);
+
+        // A complete file isn't written at load, but is made private all the same
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fs::read(&path).unwrap();
+        SettingsFile::load(path.clone()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[test]

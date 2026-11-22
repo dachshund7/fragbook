@@ -37,7 +37,7 @@ use crate::{
 
 /// The link the thumbnail's placeholder offers, to contribute one
 pub const CONTRIBUTE_THUMBNAIL_URL: &str =
-    "https://github.com/DemomanApp/DemoMan/wiki/Contributing-a-map-thumbnail";
+    "https://github.com/dachshund7/fragbook/wiki/Contributing-a-map-thumbnail";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {

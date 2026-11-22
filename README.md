@@ -66,7 +66,9 @@ keep them, so both apps see the same ones.
 To play a demo with a click, TF2 has to accept RCON from Fragbook. Set Up RCON, in the main menu,
 gives the launch options to add to TF2 in Steam
 (`-usercon +rcon_password … +ip 0.0.0.0 +hostport 27969 +net_start`) and tests the connection.
-Without them, Fragbook can copy the `playdemo` command for TF2's console instead.
+Without them, Fragbook can copy the `playdemo` command for TF2's console instead. The wiki's
+[Playing demos over RCON](https://github.com/dachshund7/fragbook/wiki/Playing-demos-over-RCON)
+explains the options, and what to do when the connection fails.
 
 # Building
 
@@ -96,7 +98,9 @@ Bug reports and ideas are welcome in the [issues](https://github.com/dachshund7/
 
 A map without a thumbnail shows a placeholder. To add one, put a 320×180 PNG named after the map,
 such as `cp_process.png`, in `crates/assets/map_thumbnails/`; it's used for the map's versions
-too, such as `cp_process_f12`.
+too, such as `cp_process_f12`. The wiki's
+[Contributing a map thumbnail](https://github.com/dachshund7/fragbook/wiki/Contributing-a-map-thumbnail)
+has the details.
 
 # Acknowledgements
 

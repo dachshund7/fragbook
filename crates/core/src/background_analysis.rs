@@ -1,7 +1,7 @@
 //! Parsing demos ahead of time, so that their details open at once, and so that the library knows
 //! their players for searches
 //!
-//! Each scan passes the library's demos that need analysing to [`BackgroundAnalysis::enqueue`]. A
+//! Each scan passes the library's demos that need analyzing to [`BackgroundAnalysis::enqueue`]. A
 //! few worker threads at a lowered priority then load each one through [`GameSummaries`], which
 //! skips demos already in the cache and demos the details view is loading itself, and give the
 //! library what the parse found.
@@ -43,7 +43,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 /// What the library's bottom bar shows
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Progress {
-    /// Demos queued or being analysed. Demos found in the cache count as done once checked, and
+    /// Demos queued or being analyzed. Demos found in the cache count as done once checked, and
     /// demos waiting until they're [`MIN_AGE`] old don't count, so that a demo being recorded
     /// doesn't keep the count above 0.
     pub left: usize,
@@ -84,7 +84,7 @@ struct State {
     /// parse in progress is abandoned
     shutdown: bool,
 
-    /// The demos left to analyse, oldest first, since the newest is taken first
+    /// The demos left to analyze, oldest first, since the newest is taken first
     queue: Vec<Queued>,
 
     /// Demos taken by workers that haven't finished with them
@@ -116,16 +116,16 @@ impl Queued {
 /// What a worker should do next
 #[derive(Debug, PartialEq)]
 enum Next {
-    Analyse(PathBuf),
+    Analyze(PathBuf),
     /// Wait until then, when a demo that's too new now becomes old enough
     WaitUntil(Instant),
     /// Wait until something is queued
     WaitForDemos,
 }
 
-/// How analysing a demo ended
+/// How analyzing a demo ended
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Analysed {
+enum Analyzed {
     /// Parsed, or skipped because it's in the cache or the details view is loading it
     Done,
     /// Deleted or renamed since it was queued. The next scan queues what's at its path then.
@@ -195,7 +195,7 @@ impl BackgroundAnalysis {
     }
 
     /// Queues the library's demos, given newest first with their mtimes, that aren't queued or
-    /// being analysed. A demo is queued again however often it was before: the library asks only
+    /// being analyzed. A demo is queued again however often it was before: the library asks only
     /// for the demos whose analysis it still lacks, which may be because a parse finished before
     /// the scan had the demo as it is now.
     pub fn enqueue(&self, demos: Vec<(PathBuf, SystemTime)>) {
@@ -232,10 +232,10 @@ fn worker_count() -> usize {
     (thread::available_parallelism().map_or(1, NonZero::get) / 4).clamp(1, 2)
 }
 
-/// When a demo modified at `modified` is old enough to be analysed, if it isn't yet
+/// When a demo modified at `modified` is old enough to be analyzed, if it isn't yet
 fn not_before(modified: SystemTime, now: SystemTime, now_instant: Instant) -> Option<Instant> {
     // A modification time in the future comes from a skewed clock, not from TF2 writing the demo
-    // now. Waiting for it to pass could take hours, so the demo is analysed at once.
+    // now. Waiting for it to pass could take hours, so the demo is analyzed at once.
     let Ok(age) = now.duration_since(modified) else {
         return None;
     };
@@ -282,15 +282,15 @@ impl Shared {
         while let Some(path) = self.next_demo() {
             // A panic would otherwise end the worker, for the rest of the session, and leave
             // `in_progress` counting the demo. Unwinding drops the claim, if there was one.
-            let analysed = panic::catch_unwind(AssertUnwindSafe(|| self.analyse(&path)))
+            let analyzed = panic::catch_unwind(AssertUnwindSafe(|| self.analyze(&path)))
                 .unwrap_or_else(|_panic| {
-                    log::error!("Analysing {} panicked", path.display());
-                    Analysed::Failed
+                    log::error!("Analyzing {} panicked", path.display());
+                    Analyzed::Failed
                 });
 
-            log::trace!(target: "BACKGROUND", "{}: {analysed:?}", path.display());
+            log::trace!(target: "BACKGROUND", "{}: {analyzed:?}", path.display());
 
-            self.state().finish(path, analysed);
+            self.state().finish(path, analyzed);
             self.progress_changed.notify_all();
         }
     }
@@ -336,7 +336,7 @@ impl Shared {
             };
 
             state = match next {
-                Next::Analyse(path) => {
+                Next::Analyze(path) => {
                     state.in_progress += 1;
                     // A demo that was too new until now starts counting
                     state.revision += 1;
@@ -361,50 +361,50 @@ impl Shared {
         }
     }
 
-    fn analyse(&self, path: &Path) -> Analysed {
+    fn analyze(&self, path: &Path) -> Analyzed {
         // The file's own mtime, rather than the library's, which is as old as the scan that queued
         // the demo
         let stamp = match fs::metadata(path) {
             Ok(metadata) => FileStamp::of(&metadata),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Analysed::Gone,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Analyzed::Gone,
             Err(error) => {
                 log::warn!("Could not read {}: {error}", path.display());
-                return Analysed::Failed;
+                return Analyzed::Failed;
             }
         };
 
         if let Some(not_before) = not_before(stamp.modified_time, SystemTime::now(), Instant::now())
         {
-            return Analysed::TooNew(not_before);
+            return Analyzed::TooNew(not_before);
         }
 
         let version = ParsedDemoCache::version();
-        if self.library.is_analysed(path, stamp, &version) && self.summaries.cache().is_fresh(path)
+        if self.library.is_analyzed(path, stamp, &version) && self.summaries.cache().is_fresh(path)
         {
-            return Analysed::Done;
+            return Analyzed::Done;
         }
 
         match self.summaries.claim(path) {
-            Claim::Owner(owner) => self.analyse_claimed(path, owner, stamp, version),
+            Claim::Owner(owner) => self.analyze_claimed(path, owner, stamp, version),
             // The details view is loading it, and gives the library what it finds
-            Claim::Wait(_) => Analysed::Done,
+            Claim::Wait(_) => Analyzed::Done,
         }
     }
 
     /// Loads the demo at `path`, which `owner` claims, and was at `stamp` when the worker took
     /// it. A fresh cache entry is read rather than parsed again, which gives the library the
     /// players of a demo parsed before it had them.
-    fn analyse_claimed(
+    fn analyze_claimed(
         &self,
         path: &Path,
         owner: Owner,
         stamp: FileStamp,
         version: String,
-    ) -> Analysed {
+    ) -> Analyzed {
         // Stops when analysis is turned off or paused, or when the details view, waiting for the
         // demo, wants to parse it at its own priority
         let wanted = owner.wanted();
-        let cancelled = || !self.running.load(Ordering::Relaxed) || wanted.load(Ordering::Relaxed);
+        let canceled = || !self.running.load(Ordering::Relaxed) || wanted.load(Ordering::Relaxed);
 
         // The owner reads the cache again before parsing, since another parse may have finished
         // since `is_fresh`. The claim ends when it returns, before the demo goes back into the
@@ -412,11 +412,11 @@ impl Shared {
         // as done.
         // A panic in the parser is a failed parse, which the library remembers, so that the next
         // scan doesn't queue the demo again. Unwinding drops the claim.
-        let loaded = panic::catch_unwind(AssertUnwindSafe(|| owner.load_or_parse(&cancelled)));
+        let loaded = panic::catch_unwind(AssertUnwindSafe(|| owner.load_or_parse(&canceled)));
         let Ok(loaded) = loaded else {
-            log::error!("Analysing {} panicked", path.display());
+            log::error!("Analyzing {} panicked", path.display());
             let _ = self.library.set_failed(path, stamp, version).recv();
-            return Analysed::Failed;
+            return Analyzed::Failed;
         };
         match loaded {
             Ok((summary, parsed_stamp)) => {
@@ -426,14 +426,14 @@ impl Shared {
                     .library
                     .set_parsed(path, parsed_stamp, summary, version)
                     .recv();
-                Analysed::Done
+                Analyzed::Done
             }
-            Err(Error::Cancelled) if wanted.load(Ordering::Relaxed) => Analysed::TakenOver,
-            Err(Error::Cancelled) => Analysed::Abandoned,
+            Err(Error::Canceled) if wanted.load(Ordering::Relaxed) => Analyzed::TakenOver,
+            Err(Error::Canceled) => Analyzed::Abandoned,
             Err(error) => {
-                log::warn!("Could not analyse {}: {error}", path.display());
+                log::warn!("Could not analyze {}: {error}", path.display());
                 // Only what's wrong with the demo itself: a drive unplugged during the read, say,
-                // isn't, and the demo is analysed again at the next scan
+                // isn't, and the demo is analyzed again at the next scan
                 let in_the_demo = matches!(
                     error,
                     Error::DemoParsing(_) | Error::Bitbuffer(_) | Error::NotTf2
@@ -441,7 +441,7 @@ impl Shared {
                 if in_the_demo {
                     let _ = self.library.set_failed(path, stamp, version).recv();
                 }
-                Analysed::Failed
+                Analyzed::Failed
             }
         }
     }
@@ -483,7 +483,7 @@ impl State {
         if let Some(index) = self.queue.iter().rposition(|demo| demo.is_ready(now)) {
             let path = self.queue.remove(index).path;
             self.taken.insert(path.clone());
-            return Next::Analyse(path);
+            return Next::Analyze(path);
         }
 
         // Every demo left is too new
@@ -495,17 +495,17 @@ impl State {
     }
 
     /// Records that a worker finished with the demo at `path`, which it took from the queue
-    fn finish(&mut self, path: PathBuf, analysed: Analysed) {
+    fn finish(&mut self, path: PathBuf, analyzed: Analyzed) {
         self.in_progress -= 1;
         self.revision += 1;
         self.taken.remove(&path);
 
-        match analysed {
+        match analyzed {
             // A demo the details view took over isn't put back: the worker could claim it again
             // before the details view does
-            Analysed::Done | Analysed::Failed | Analysed::TakenOver | Analysed::Gone => {}
-            Analysed::Abandoned => self.put_back(path, None),
-            Analysed::TooNew(not_before) => self.put_back(path, Some(not_before)),
+            Analyzed::Done | Analyzed::Failed | Analyzed::TakenOver | Analyzed::Gone => {}
+            Analyzed::Abandoned => self.put_back(path, None),
+            Analyzed::TooNew(not_before) => self.put_back(path, Some(not_before)),
         }
     }
 
@@ -543,7 +543,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use super::{Analysed, BackgroundAnalysis, Next, Progress, State};
+    use super::{Analyzed, BackgroundAnalysis, Next, Progress, State};
     use crate::{
         demo::{Error, FileStamp, read_demo_details},
         game_summaries::Claim,
@@ -565,7 +565,7 @@ mod tests {
     fn drain(state: &mut State) -> Vec<String> {
         let mut names = Vec::new();
 
-        while let Next::Analyse(path) = state.next(Instant::now()) {
+        while let Next::Analyze(path) = state.next(Instant::now()) {
             names.push(path.file_name().unwrap().to_string_lossy().into_owned());
         }
 
@@ -673,7 +673,7 @@ mod tests {
         assert!(!enqueue(&mut state, &demo, now));
 
         state.in_progress += 1;
-        state.finish(PathBuf::from("/a/1.dem"), Analysed::Done);
+        state.finish(PathBuf::from("/a/1.dem"), Analyzed::Done);
         assert!(enqueue(&mut state, &demo, now));
     }
 
@@ -723,7 +723,7 @@ mod tests {
         assert!(when > Instant::now() + Duration::from_secs(45));
 
         // Without another scan, the demo is ready once its minute has passed
-        assert_eq!(state.next(when), Next::Analyse(PathBuf::from("/a/new.dem")));
+        assert_eq!(state.next(when), Next::Analyze(PathBuf::from("/a/new.dem")));
     }
 
     #[test]
@@ -732,13 +732,13 @@ mod tests {
         let now = SystemTime::now();
 
         enqueue(&mut state, &[("/a/1.dem", OLD), ("/a/2.dem", OLD * 2)], now);
-        let Next::Analyse(first) = state.next(Instant::now()) else {
+        let Next::Analyze(first) = state.next(Instant::now()) else {
             panic!("expected a demo");
         };
 
         state.put_back(first.clone(), None);
 
-        assert_eq!(state.next(Instant::now()), Next::Analyse(first));
+        assert_eq!(state.next(Instant::now()), Next::Analyze(first));
     }
 
     #[test]
@@ -763,36 +763,36 @@ mod tests {
         let analysis = fixture.analysis();
 
         let missing = fixture.demo_dir.path().join("missing.dem");
-        assert_eq!(analysis.shared.analyse(&missing), Analysed::Gone);
+        assert_eq!(analysis.shared.analyze(&missing), Analyzed::Gone);
     }
 
     /// How the queue takes each way a worker can finish with a demo
     #[test]
     fn test_finishing_a_demo() {
-        let finish = |analysed| {
+        let finish = |analyzed| {
             let mut state = State::default();
             enqueue(&mut state, &[("/a/1.dem", OLD)], SystemTime::now());
-            let Next::Analyse(path) = state.next(Instant::now()) else {
+            let Next::Analyze(path) = state.next(Instant::now()) else {
                 panic!("expected a demo");
             };
             state.in_progress += 1;
 
-            state.finish(path, analysed);
+            state.finish(path, analyzed);
             assert_eq!(state.in_progress, 0);
             assert!(state.taken.is_empty());
             state
         };
 
         // Not queued again, so that the worker doesn't claim it before the details view does
-        assert!(finish(Analysed::TakenOver).queue.is_empty());
+        assert!(finish(Analyzed::TakenOver).queue.is_empty());
         // The next scan queues it again if the library still lacks it
-        assert!(finish(Analysed::Done).queue.is_empty());
-        assert!(finish(Analysed::Failed).queue.is_empty());
-        assert!(finish(Analysed::Gone).queue.is_empty());
+        assert!(finish(Analyzed::Done).queue.is_empty());
+        assert!(finish(Analyzed::Failed).queue.is_empty());
+        assert!(finish(Analyzed::Gone).queue.is_empty());
 
-        assert_eq!(finish(Analysed::Abandoned).queue.len(), 1);
+        assert_eq!(finish(Analyzed::Abandoned).queue.len(), 1);
         let later = Instant::now() + OLD;
-        let state = finish(Analysed::TooNew(later));
+        let state = finish(Analyzed::TooNew(later));
         assert_eq!(
             state.queue.first().and_then(|demo| demo.not_before),
             Some(later)
@@ -807,7 +807,7 @@ mod tests {
         // Not a demo, so only the cache can make it count as done
         let path = fixture.cached_demo("cached.dem");
 
-        assert_eq!(analysis.shared.analyse(&path), Analysed::Done);
+        assert_eq!(analysis.shared.analyze(&path), Analyzed::Done);
     }
 
     #[test]
@@ -819,8 +819,8 @@ mod tests {
         fs::write(&path, "still recording").unwrap();
 
         assert!(matches!(
-            analysis.shared.analyse(&path),
-            Analysed::TooNew(_)
+            analysis.shared.analyze(&path),
+            Analyzed::TooNew(_)
         ));
     }
 
@@ -831,7 +831,7 @@ mod tests {
         let demo = fixture.demo("a.dem");
 
         analysis.set_paused(true);
-        assert_eq!(analysis.shared.analyse(&demo), Analysed::Abandoned);
+        assert_eq!(analysis.shared.analyze(&demo), Analyzed::Abandoned);
 
         // Nothing was cached, and the claim ended
         assert!(!fixture.summaries.cache().is_fresh(&demo));
@@ -840,7 +840,7 @@ mod tests {
 
     /// A parse stops at the first check that says so, before reading the rest of the demo
     #[test]
-    fn test_a_cancelled_parse_stops_at_the_first_check() {
+    fn test_a_canceled_parse_stops_at_the_first_check() {
         let checks = AtomicUsize::new(0);
 
         let result = read_demo_details(Path::new(crate::tests::TEST_DEMO), &|| {
@@ -848,7 +848,7 @@ mod tests {
             true
         });
 
-        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(matches!(result, Err(Error::Canceled)));
         assert_eq!(checks.load(Ordering::Relaxed), 1);
     }
 
@@ -874,14 +874,14 @@ mod tests {
         assert_eq!(
             analysis
                 .shared
-                .analyse_claimed(&demo, owner, stamp, String::new()),
-            Analysed::TakenOver
+                .analyze_claimed(&demo, owner, stamp, String::new()),
+            Analyzed::TakenOver
         );
         assert!(matches!(fixture.summaries.claim(&demo), Claim::Owner(_)));
     }
 
     #[test]
-    fn test_a_demo_from_the_future_is_analysed_now() {
+    fn test_a_demo_from_the_future_is_analyzed_now() {
         let now = SystemTime::now();
 
         assert_eq!(super::not_before(now + OLD, now, Instant::now()), None);
@@ -889,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn test_demos_too_new_to_analyse_are_not_counted() {
+    fn test_demos_too_new_to_analyze_are_not_counted() {
         let mut state = State::default();
         let now = SystemTime::now();
 
@@ -935,7 +935,7 @@ mod tests {
         let mut state = analysis.shared.state();
         state.in_progress += 1;
         state.revision += 1;
-        state.finish(fixture.demo_dir.path().join("third.dem"), Analysed::Done);
+        state.finish(fixture.demo_dir.path().join("third.dem"), Analyzed::Done);
         drop(state);
         analysis.shared.progress_changed.notify_all();
 

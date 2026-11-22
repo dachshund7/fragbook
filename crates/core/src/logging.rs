@@ -1,7 +1,7 @@
 //! The native apps' log, written to stdout and to `logs.log` in the log directory
 //!
 //! Debug builds log at trace level and release builds at info, as DemoMan did. Unlike its log,
-//! the file gets a UTC timestamp on each line and no colour codes, and it's set aside at startup
+//! the file gets a UTC timestamp on each line and no color codes, and it's set aside at startup
 //! once it's grown past [`MAX_FILE_SIZE`], rather than deleted. Several instances can append to the
 //! same file.
 

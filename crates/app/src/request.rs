@@ -10,7 +10,7 @@
 use std::{fmt, sync::Arc};
 
 use fragbook_core::{
-    demo::{Demo, analyser::GameSummary},
+    demo::{Demo, analyzer::GameSummary},
     plays::{PlayMethod, PlayStats},
     search::Query,
 };
@@ -199,9 +199,9 @@ impl fmt::Debug for Reply {
                     &format_args!(
                         "{}",
                         short(result, |listed| format!(
-                            "{} demos, {} unanalysed{}",
+                            "{} demos, {} unanalyzed{}",
                             listed.demos.len(),
-                            listed.unanalysed,
+                            listed.unanalyzed,
                             listed
                                 .plays_error
                                 .as_ref()
@@ -419,7 +419,7 @@ impl Request {
 mod tests {
     use std::sync::Arc;
 
-    use fragbook_core::demo::analyser::GameSummary;
+    use fragbook_core::demo::analyzer::GameSummary;
 
     use super::Reply;
     use crate::{
@@ -433,13 +433,13 @@ mod tests {
             generation: 3,
             result: Ok(Listed {
                 demos: listed([demo("a", 1, &[]), demo("b", 1, &[])]).into(),
-                unanalysed: 1,
+                unanalyzed: 1,
                 plays_error: None,
             }),
         };
         assert_eq!(
             format!("{search:?}"),
-            "Search { generation: 3, result: Ok(2 demos, 1 unanalysed) }"
+            "Search { generation: 3, result: Ok(2 demos, 1 unanalyzed) }"
         );
         let details = Reply::Details {
             generation: 1,

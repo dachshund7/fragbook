@@ -8,7 +8,7 @@ use fragbook_app::{
     players::{self, SCOREBOARD_STATS, ScoreboardTab, Teams},
     screens::details::{Details, Msg},
 };
-use fragbook_core::demo::analyser::{GameSummary, PlayerSummary, UserId};
+use fragbook_core::demo::analyzer::{GameSummary, PlayerSummary, UserId};
 use gtk::{glib, prelude::*};
 
 use crate::{class_bar::ClassBar, images::Images, rendering::Rendering, segments::team_class};

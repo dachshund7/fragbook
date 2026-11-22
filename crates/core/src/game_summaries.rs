@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use crate::{
     demo::{
         FileStamp,
-        analyser::GameSummary,
+        analyzer::GameSummary,
         error::{Error, Result},
         read_demo_details,
     },
@@ -54,7 +54,7 @@ struct InProgress {
 pub struct GameSummaries {
     cache: ParsedDemoCache,
 
-    /// The demos being loaded, by path. `Path` equality and hashing normalise, so `/a//b` and
+    /// The demos being loaded, by path. `Path` equality and hashing normalize, so `/a//b` and
     /// `/a/b` are the same demo, which they wouldn't be as strings.
     ///
     /// The lock is held only to look up, insert or remove an entry, never across a parse, file
@@ -160,7 +160,7 @@ impl GameSummaries {
             match self.claim(&path) {
                 Claim::Owner(owner) => {
                     // Parsing takes seconds of CPU time, which would hold up other commands on the
-                    // async runtime. On the blocking pool, a panic in the analyser also becomes an
+                    // async runtime. On the blocking pool, a panic in the analyzer also becomes an
                     // error rather than a promise that never settles, and drops the owner, which
                     // releases the claim.
                     let (summary, stamp) =
@@ -218,11 +218,11 @@ impl Owner {
     /// Reads the demo's summary from the cache, or parses the demo and stores the result, and
     /// publishes it to everyone waiting. Returns it with the stamp of the file it's of.
     ///
-    /// A parse stopped by `cancelled` (see [`read_demo_details`]) publishes nothing and caches
+    /// A parse stopped by `canceled` (see [`read_demo_details`]) publishes nothing and caches
     /// nothing. The claim ends when this returns, and anyone waiting claims the demo again.
     pub fn load_or_parse(
         self,
-        cancelled: &dyn Fn() -> bool,
+        canceled: &dyn Fn() -> bool,
     ) -> Result<(Arc<GameSummary>, FileStamp)> {
         let path = &self.path;
         let cache = &self.summaries.cache;
@@ -238,7 +238,7 @@ impl Owner {
             Err(error) => log::warn!("could not read demo cache entry for {display_path}: {error}"),
         }
 
-        match read_demo_details(path, cancelled) {
+        match read_demo_details(path, canceled) {
             Ok((summary, stamp)) => {
                 if let Err(error) = cache.insert(path, stamp, &summary) {
                     // Log the error, but don't fail the entire operation
@@ -247,7 +247,7 @@ impl Owner {
 
                 Ok((self.publish(summary), stamp))
             }
-            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(Error::Canceled) => Err(Error::Canceled),
             Err(error) => {
                 // A failed parse is published like a successful one. The claim then ends, so
                 // asking again parses the demo again.
@@ -288,7 +288,7 @@ mod tests {
 
     use super::{Claim, Owner};
     use crate::{
-        demo::analyser::GameSummary,
+        demo::analyzer::GameSummary,
         tests::{SummariesFixture as Fixture, runtime},
     };
 
@@ -315,7 +315,7 @@ mod tests {
 
         let owner = fixture.owner(&path);
         let waiter = fixture.waiter(&path);
-        // `Path` normalises, so this is the same demo
+        // `Path` normalizes, so this is the same demo
         let _same_demo = fixture.waiter(&fixture.demo_dir.path().join(".//a.dem"));
 
         assert_eq!(
@@ -377,7 +377,7 @@ mod tests {
         let owner = fixture.owner(&path);
         let panicked = thread::spawn(move || {
             let _owner = owner;
-            panic!("analyser bug");
+            panic!("analyzer bug");
         })
         .join();
 
@@ -442,7 +442,7 @@ mod tests {
 
         assert!(matches!(
             background.join().unwrap(),
-            Err(crate::demo::Error::Cancelled)
+            Err(crate::demo::Error::Canceled)
         ));
         assert!(summary.is_ok());
         assert!(fixture.summaries.cache().is_fresh(&path));

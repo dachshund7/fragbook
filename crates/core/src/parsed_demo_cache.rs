@@ -12,7 +12,7 @@ use wyhash::WyHash;
 use crate::{
     demo::{
         FileStamp,
-        analyser::{self, GameSummary},
+        analyzer::{self, GameSummary},
     },
     disk_cache::{DiskCache, Error, RetainCounts},
 };
@@ -90,13 +90,13 @@ impl ParsedDemoCache {
         Ok(key)
     }
 
-    /// The version an entry must have to be used. Entries written by another app, analyser or
+    /// The version an entry must have to be used. Entries written by another app, analyzer or
     /// entry version are discarded.
     pub(crate) fn version() -> String {
         format!(
-            "{}+analyser{}+entry{}",
+            "{}+analyzer{}+entry{}",
             env!("CARGO_PKG_VERSION"),
-            analyser::ANALYSER_VERSION,
+            analyzer::ANALYZER_VERSION,
             Self::ENTRY_VERSION
         )
     }
@@ -282,7 +282,7 @@ impl ParsedDemoCache {
             Ok(metadata) => FileStamp::of(&metadata) != header.stamp,
             // A demo is gone only if its folder is still there, with something in it. A missing
             // folder may be on a drive or share that isn't mounted right now, and so may an empty
-            // one, which can be its mount point. Analysing a whole library again would take
+            // one, which can be its mount point. Analyzing a whole library again would take
             // minutes. Such entries go once a release invalidates them.
             Err(error) if error.kind() == ErrorKind::NotFound => header
                 .path
@@ -306,7 +306,7 @@ mod tests {
 
     use super::{Entry, Header};
     use crate::{
-        demo::{FileStamp, analyser::GameSummary, read_demo_details},
+        demo::{FileStamp, analyzer::GameSummary, read_demo_details},
         disk_cache::RetainCounts,
         parsed_demo_cache::ParsedDemoCache,
         tests::{SummariesFixture as Fixture, set_modified},
@@ -383,7 +383,7 @@ mod tests {
             &ParsedDemoCache::cache_key(&other_version).unwrap(),
             &entry_bytes(Header {
                 path: other_version.clone(),
-                version: "0.0.0+analyser0".into(),
+                version: "0.0.0+analyzer0".into(),
                 stamp: stamp(&other_version),
             }),
         );
@@ -470,7 +470,7 @@ mod tests {
             &ParsedDemoCache::cache_key(&other_version).unwrap(),
             &entry_bytes(Header {
                 path: other_version.clone(),
-                version: "0.0.0+analyser0".into(),
+                version: "0.0.0+analyzer0".into(),
                 stamp: stamp(&other_version),
             }),
         );

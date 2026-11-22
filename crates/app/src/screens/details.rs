@@ -16,7 +16,7 @@ use std::{sync::Arc, time::Instant};
 use fragbook_core::{
     demo::{
         Demo, DemoEvent,
-        analyser::{GameSummary, PlayerSummary, UserId},
+        analyzer::{GameSummary, PlayerSummary, UserId},
     },
     plays::{PlayMethod, PlayStats},
 };
@@ -557,7 +557,7 @@ impl Details {
                                 players::main_player(summary).map(|player| player.user_id);
                         }
                     }
-                    Err(error) => log::error!("Could not analyse {}: {error}", self.path),
+                    Err(error) => log::error!("Could not analyze {}: {error}", self.path),
                 }
                 self.summary.value = Some(result);
                 self.filter_highlights();
@@ -859,7 +859,7 @@ mod tests {
     use fragbook_core::{
         demo::{
             Demo, DemoEvent, DemoEventType,
-            analyser::{GameSummary, PlayerSummary},
+            analyzer::{GameSummary, PlayerSummary},
         },
         plays::{PlayMethod, PlayStats},
     };

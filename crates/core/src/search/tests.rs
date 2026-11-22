@@ -108,7 +108,7 @@ fn stv() -> Demo {
     }
 }
 
-/// A POV demo that hasn't been analysed: no players and no hostname
+/// A POV demo that hasn't been analyzed: no players and no hostname
 fn unparsed() -> Demo {
     Demo {
         name: "2026-11-01_20-00-00".into(),
@@ -161,7 +161,7 @@ fn truth(query: &str, demo: &Demo) -> Truth {
     Query::parse(query).matches(&candidate, 1_793_600_000)
 }
 
-/// Whether `query` is unknown for the demo that hasn't been analysed
+/// Whether `query` is unknown for the demo that hasn't been analyzed
 fn unknown_unparsed(query: &str) -> bool {
     let demo = unparsed();
     let candidate = Candidate {
@@ -273,7 +273,7 @@ fn test_server_looks_at_the_header_and_the_hostname() {
     assert_eq!(which("server:uncletopia"), [true, true, false]);
     assert_eq!(which("server:108.181"), [true, false, false]);
     assert_eq!(which("server:74.91"), [false, false, true]);
-    // A SourceTV demo's header has the name, before it's analysed too
+    // A SourceTV demo's header has the name, before it's analyzed too
     let stv = Demo {
         hostname: None,
         players: None,
@@ -419,7 +419,7 @@ fn test_player_by_name_or_steam_id() {
         assert_eq!(which(id), [true, true, false], "{id}");
     }
     assert_eq!(which("player:76561197970669109"), [true, false, false]);
-    // Not who played in a demo that hasn't been analysed, which nobody knows
+    // Not who played in a demo that hasn't been analyzed, which nobody knows
     assert_eq!(which("-player:76561197970669109"), [false, true, false]);
     // A bot has no SteamID to find
     assert_eq!(which("player:bot"), [true, false, false]);
@@ -566,7 +566,7 @@ fn test_client_takes_a_steam_id() {
 
 #[test]
 fn test_client_alone_reads_the_header() {
-    // Which a demo that isn't analysed has
+    // Which a demo that isn't analyzed has
     assert_eq!(which("client:sherlock"), [true, false, true]);
     assert!(!Query::parse("client:sherlock").needs().analysis());
     assert!(Query::parse("client:sherlock class:spy").needs().players);

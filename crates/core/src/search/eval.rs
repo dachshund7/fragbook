@@ -1,7 +1,7 @@
 //! Whether a demo matches a query
 
 use super::{DemoType, Field, Has, Node, Term, Test, Truth};
-use crate::demo::analyser::MIN_CLASS_SECONDS;
+use crate::demo::analyzer::MIN_CLASS_SECONDS;
 
 /// What a query looks at in a demo, borrowed from wherever the demo is kept. The text is folded,
 /// as [`super::fold`] folds it.
@@ -30,7 +30,7 @@ pub struct Candidate<'a> {
     pub is_stv: bool,
     /// Whether it was played from the app, or marked as played
     pub played: bool,
-    /// Its players, `None` if it hasn't been analysed
+    /// Its players, `None` if it hasn't been analyzed
     pub players: Option<&'a [Player<'a>]>,
 }
 
@@ -54,7 +54,7 @@ pub(super) fn matches(node: &Node, demo: &Candidate) -> Truth {
 
 /// Whether `node` holds for `demo`, and for `player`, inside a [`Node::AnyPlayer`]. Terms about
 /// players, and about the server's name where the header only has its address, are unknown for
-/// a demo that hasn't been analysed, and AND, OR and NOT treat unknown as Kleene's logic does.
+/// a demo that hasn't been analyzed, and AND, OR and NOT treat unknown as Kleene's logic does.
 fn eval(node: &Node, demo: &Candidate, player: Option<&Player>) -> Truth {
     match node {
         Node::All => Truth::True,
@@ -119,7 +119,7 @@ fn eval_term(term: &Term, demo: &Candidate, player: Option<&Player>) -> Truth {
         Field::Server => {
             let found = text_matches(&term.test, [demo.server].into_iter().chain(demo.hostname));
             // A POV demo's header only has the server's address, and its name is only known once
-            // the demo is analysed. A SourceTV demo's header has the name.
+            // the demo is analyzed. A SourceTV demo's header has the name.
             if !found && !demo.is_stv && demo.hostname.is_none() && demo.players.is_none() {
                 return Truth::Unknown;
             }

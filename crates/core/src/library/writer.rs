@@ -18,11 +18,11 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::watch;
 
-use super::db::{self, ANALYSED, FAILED};
+use super::db::{self, ANALYZED, FAILED};
 use crate::{
     demo::{
         DemoEvent, FileStamp, Fingerprint,
-        analyser::{GameSummary, tick_seconds},
+        analyzer::{GameSummary, tick_seconds},
         is_stv_header, read_demo_header, read_events_and_tags,
     },
     search::fold,
@@ -446,14 +446,14 @@ fn parsed(
         .collect();
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Only for the file the row was read from: a demo that changed since is analysed again, and
-    // one renamed or deleted has no row. A row this version analysed already has these players,
+    // Only for the file the row was read from: a demo that changed since is analyzed again, and
+    // one renamed or deleted has no row. A row this version analyzed already has these players,
     // since they go when the stamp changes, so a demo opened again rewrites nothing.
     let updated = transaction.execute(
         "UPDATE demos SET analysis = ?1, analysis_version = ?2, hostname = ?3
         WHERE path = ?4 AND mtime_ns = ?5 AND size = ?6
         AND (analysis IS NOT ?1 OR analysis_version IS NOT ?2)",
-        params![ANALYSED, version, hostname, path, mtime, size],
+        params![ANALYZED, version, hostname, path, mtime, size],
     )?;
     if updated == 0 {
         return Ok(false);

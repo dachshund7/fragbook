@@ -1,7 +1,7 @@
 //! What the demo list's bottom bar says about background analysis
 //!
 //! The count shows only once demos have been left for a second: checking the demos of a folder
-//! that was analysed before takes a moment, and would only flash it. Until the first RCON ping
+//! that was analyzed before takes a moment, and would only flash it. Until the first RCON ping
 //! answers, nothing shows, since the pause then doesn't mean that TF2 is running.
 
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ pub enum AnalysisPause {
 /// The bottom bar's analysis text, which shows once demos have been left for a while
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProgressDisplay {
-    /// Whether demos are left to analyse
+    /// Whether demos are left to analyze
     busy: bool,
     /// `busy` as it was a second ago, changed only once it has stayed the same that long
     settled: bool,
@@ -63,7 +63,7 @@ impl ProgressDisplay {
         match pause {
             Some(AnalysisPause::WaitingForFirstPing) => None,
             Some(AnalysisPause::Tf2Running) => Some("Analysis paused while TF2 is running".into()),
-            None => Some(format!("Analysing demos: {left} left")),
+            None => Some(format!("Analyzing demos: {left} left")),
         }
     }
 }
@@ -90,7 +90,7 @@ mod tests {
         display.tick(start + 1000 * MS);
         assert_eq!(
             display.text(None, 5).as_deref(),
-            Some("Analysing demos: 5 left")
+            Some("Analyzing demos: 5 left")
         );
     }
 
@@ -108,7 +108,7 @@ mod tests {
         display.update(true, 3, start + 2500 * MS);
         assert_eq!(
             display.text(None, 3).as_deref(),
-            Some("Analysing demos: 3 left")
+            Some("Analyzing demos: 3 left")
         );
     }
 

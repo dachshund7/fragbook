@@ -307,10 +307,10 @@ impl Library {
     }
 
     /// What the bottom bar says about the demos the search couldn't look at, as it's about what
-    /// only their analysis knows, and why they aren't analysed if nothing will change it soon
+    /// only their analysis knows, and why they aren't analyzed if nothing will change it soon
     #[must_use]
-    pub fn unanalysed_text(&self, context: &Context) -> Option<String> {
-        let count = self.listed.unanalysed;
+    pub fn unanalyzed_text(&self, context: &Context) -> Option<String> {
+        let count = self.listed.unanalyzed;
         if count == 0 || !self.query.needs().analysis() {
             return None;
         }
@@ -323,7 +323,7 @@ impl Library {
             ""
         };
         Some(format!(
-            "{demos} analysed yet, so the search can't tell whether they match{why}"
+            "{demos} analyzed yet, so the search can't tell whether they match{why}"
         ))
     }
 
@@ -507,7 +507,7 @@ impl Library {
             self.revision += 1;
             self.listed.demos = listed.demos;
         }
-        self.listed.unanalysed = listed.unanalysed;
+        self.listed.unanalyzed = listed.unanalyzed;
         self.listed.plays_error = listed.plays_error;
     }
 
@@ -653,7 +653,7 @@ mod tests {
         Listed {
             demos: crate::selection::tests::listed(names.iter().map(|name| demo(name, 1000, &[])))
                 .into(),
-            unanalysed: 0,
+            unanalyzed: 0,
             plays_error: None,
         }
     }
@@ -964,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unanalysed_demos() {
+    fn test_unanalyzed_demos() {
         let now = Instant::now();
         let mut library = loaded(&["a"], now);
         let mut context: Context = context();
@@ -978,7 +978,7 @@ mod tests {
         );
         let commands = library.tick(now + SEARCH_DELAY);
         let mut found = listed(&[]);
-        found.unanalysed = 3;
+        found.unanalyzed = 3;
         library.reply(
             Reply::Search {
                 generation: generation(&commands),
@@ -986,10 +986,10 @@ mod tests {
             },
             now,
         );
-        let text = library.unanalysed_text(&context).unwrap();
-        assert!(text.starts_with("3 demos aren't analysed yet"), "{text}");
+        let text = library.unanalyzed_text(&context).unwrap();
+        assert!(text.starts_with("3 demos aren't analyzed yet"), "{text}");
         context.settings.background_analysis = false;
-        let text = library.unanalysed_text(&context).unwrap();
+        let text = library.unanalyzed_text(&context).unwrap();
         assert!(
             text.ends_with("background analysis is off in Preferences"),
             "{text}"

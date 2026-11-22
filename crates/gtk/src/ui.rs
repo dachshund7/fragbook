@@ -306,7 +306,7 @@ impl Ui {
                 let reply = self.services.run(request.clone());
                 let sender = self.sender.clone();
                 glib::spawn_future_local(async move {
-                    // A task that panicked or was cancelled still answers, so that nothing
+                    // A task that panicked or was canceled still answers, so that nothing
                     // waits for it
                     let reply = reply.await.unwrap_or_else(|error| {
                         log::error!("A request failed: {error}");

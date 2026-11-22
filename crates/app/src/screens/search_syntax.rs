@@ -103,7 +103,7 @@ fn players() -> Section {
     Section {
         title: "Players",
         description: "Only a demo's analysis knows its players and the classes they played, \
-                so the search can't tell for a demo that isn't analysed yet. A class describes \
+                so the search can't tell for a demo that isn't analyzed yet. A class describes \
                 the player named beside it",
         rows: vec![
             row(

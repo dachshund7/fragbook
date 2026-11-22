@@ -7,7 +7,7 @@ use fragbook_app::{
     players::{Teams, class_times, main_player, round_tabs},
     timeline::{Category, TimelineFilter, player_choices},
 };
-use fragbook_core::{Backend, demo::analyser::GameSummary};
+use fragbook_core::{Backend, demo::analyzer::GameSummary};
 
 fn summary() -> std::sync::Arc<GameSummary> {
     let demo =

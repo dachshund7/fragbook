@@ -37,7 +37,7 @@ use writer::{Job, Writer};
 
 use crate::{
     demo::{
-        Demo, DemoEvent, DemoEventType, FileStamp, Fingerprint, SortKey, analyser::GameSummary,
+        Demo, DemoEvent, DemoEventType, FileStamp, Fingerprint, SortKey, analyzer::GameSummary,
         compare_demos_by, error::Result,
     },
     plays::PlayStats,
@@ -70,9 +70,9 @@ pub struct Hit {
 pub struct SearchResult {
     /// In the order asked for
     pub hits: Vec<Hit>,
-    /// The demos that the search may find once they're analysed, as it's about what only the
+    /// The demos that the search may find once they're analyzed, as it's about what only the
     /// analysis knows
-    pub unanalysed: usize,
+    pub unanalyzed: usize,
     /// Why the play history couldn't be read, if it couldn't. A search that needs it then finds
     /// nothing.
     pub plays_error: Option<String>,
@@ -306,7 +306,7 @@ impl Library {
                     folder,
                     plays: stats,
                 }),
-                Truth::Unknown if row.analysis.is_none() => result.unanalysed += 1,
+                Truth::Unknown if row.analysis.is_none() => result.unanalyzed += 1,
                 Truth::Unknown | Truth::False => {}
             }
         }
@@ -357,13 +357,13 @@ impl Library {
             .collect()
     }
 
-    /// The demos of the available ones of `folders` that need analysing: those never analysed, and
-    /// those analysed by another version, newest first, with their mtimes. A demo whose parse
+    /// The demos of the available ones of `folders` that need analyzing: those never analyzed, and
+    /// those analyzed by another version, newest first, with their mtimes. A demo whose parse
     /// failed with this version isn't tried again.
     ///
     /// # Errors
     /// If the library can't be read
-    pub fn to_analyse(
+    pub fn to_analyze(
         &self,
         folders: &[String],
         version: &str,
@@ -420,7 +420,7 @@ impl Library {
 
     /// Whether the library has the analysis of the demo at `path` as it is at `stamp`, by
     /// `version`, or knows its parse failed
-    pub(crate) fn is_analysed(&self, path: &Path, stamp: FileStamp, version: &str) -> bool {
+    pub(crate) fn is_analyzed(&self, path: &Path, stamp: FileStamp, version: &str) -> bool {
         let Some(path) = path.to_str() else {
             return true;
         };
@@ -686,7 +686,7 @@ impl DemoRow {
             })
             .collect();
         // A failed parse knows no more than none
-        let analysed = self.analysis == Some(db::ANALYSED) || !players.is_empty();
+        let analyzed = self.analysis == Some(db::ANALYZED) || !players.is_empty();
         let candidate = Candidate {
             name: &name,
             map: &map,
@@ -703,7 +703,7 @@ impl DemoRow {
             size: i64::try_from(demo.filesize).unwrap_or(i64::MAX),
             is_stv: demo.is_stv,
             played,
-            players: analysed.then_some(players.as_slice()),
+            players: analyzed.then_some(players.as_slice()),
         };
         query.matches_resolved(&candidate)
     }

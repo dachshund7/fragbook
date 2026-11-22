@@ -637,7 +637,7 @@ fn listed(result: fragbook_core::library::SearchResult, folders: &[Folder]) -> L
                 plays: hit.plays,
             })
             .collect(),
-        unanalysed: result.unanalysed,
+        unanalyzed: result.unanalyzed,
         plays_error: result.plays_error,
     }
 }
@@ -666,7 +666,7 @@ fn write_settings(
 
 impl Drop for Services {
     /// Writes the settings changes and the plays recorded so far, but doesn't wait for the
-    /// runtime's tasks: a parse for the details view can't be cancelled
+    /// runtime's tasks: a parse for the details view can't be canceled
     fn drop(&mut self) {
         // A play is reported once it's written, but one whose report the app no longer waits
         // for may still be on its way, as one whose RCON answer hasn't come

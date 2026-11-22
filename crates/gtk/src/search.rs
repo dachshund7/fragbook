@@ -1,4 +1,4 @@
-//! The library's search field: its terms and operators coloured inside the entry, its errors
+//! The library's search field: its terms and operators colored inside the entry, its errors
 //! underlined, and a popover of completions that leaves the focus in the entry
 //!
 //! The entry owns its text and caret. It reports both on every change, and is only set when a
@@ -312,7 +312,7 @@ fn popover_content() -> (gtk::Box, gtk::ListBox, gtk::Label) {
     (content, suggestion_list, nothing_found)
 }
 
-/// Terms on a tint of the accent colour, operators in another colour, and errors underlined.
+/// Terms on a tint of the accent color, operators in another color, and errors underlined.
 /// None changes the width of a glyph, so the caret stays where it's drawn.
 fn attributes(highlights: &[Highlight], problems: &[Problem]) -> pango::AttrList {
     let attributes = pango::AttrList::new();

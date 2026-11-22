@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use fragbook_core::demo::analyser::{
+use fragbook_core::demo::analyzer::{
     GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, UserId,
 };
 
@@ -235,7 +235,7 @@ pub fn player_choices(summary: &GameSummary) -> Vec<(String, UserId)> {
 pub(crate) mod tests {
     use std::collections::HashMap;
 
-    use fragbook_core::demo::analyser::{
+    use fragbook_core::demo::analyzer::{
         GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, PlayerSummary, Team,
         UserId,
     };

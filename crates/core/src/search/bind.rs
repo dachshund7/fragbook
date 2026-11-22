@@ -182,7 +182,7 @@ fn settle(bound: Bound) -> Node {
 
 /// Whether some player is the one `identity` names, and has the `attributes`
 fn any_player(identity: Node, attributes: Node) -> Node {
-    // `client:` alone is a test of the header, which a demo that isn't analysed has too
+    // `client:` alone is a test of the header, which a demo that isn't analyzed has too
     if attributes == Node::All && is_header_only(&identity) {
         return identity;
     }

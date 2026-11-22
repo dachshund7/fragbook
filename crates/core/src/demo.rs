@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 use crate::disk_cache::write_atomically;
 
 use self::{
-    analyser::{GameDetailsAnalyser, GameSummary},
+    analyzer::{GameDetailsAnalyzer, GameSummary},
     error::Result,
 };
 
 pub use self::error::Error;
 
-pub mod analyser;
+pub mod analyzer;
 pub mod error;
 
 pub(crate) const HEADER_SIZE: usize = 8 + 4 + 4 + 260 + 260 + 260 + 260 + 4 + 4 + 4 + 4;
@@ -333,8 +333,8 @@ impl FileStamp {
 
 /// Parses the demo at `path`, and returns its summary with the stamp of the file as it was read
 ///
-/// `cancelled` is checked after each megabyte read and each packet parsed; once it returns true,
-/// the parse stops with [`Error::Cancelled`]. It's a cheap check, such as an atomic load.
+/// `canceled` is checked after each megabyte read and each packet parsed; once it returns true,
+/// the parse stops with [`Error::Canceled`]. It's a cheap check, such as an atomic load.
 ///
 /// The stamp is taken from the open file before reading it. A demo that TF2 is still writing, or
 /// that is still being copied, can change during the parse, and the parser treats a truncated demo
@@ -342,19 +342,19 @@ impl FileStamp {
 /// for the summary of the finished one.
 pub(crate) fn read_demo_details(
     path: &Path,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<(GameSummary, FileStamp)> {
     const CHUNK_SIZE: u64 = 1024 * 1024;
 
     let file = File::open(path)?;
     let stamp = FileStamp::of(&file.metadata()?);
 
-    // Read in chunks, so that a cancelled parse of a large demo on a slow disk stops before it's
+    // Read in chunks, so that a canceled parse of a large demo on a slow disk stops before it's
     // read in full
     let mut bytes = Vec::with_capacity(usize::try_from(stamp.file_size).unwrap_or_default());
     while (&file).take(CHUNK_SIZE).read_to_end(&mut bytes)? > 0 {
-        if cancelled() {
-            return Err(Error::Cancelled);
+        if canceled() {
+            return Err(Error::Canceled);
         }
     }
     // Closed before the parse, so that a demo can be renamed or deleted on Windows meanwhile
@@ -362,15 +362,15 @@ pub(crate) fn read_demo_details(
 
     let demo = tf_demo_parser::Demo::new(&bytes);
 
-    let analyser = GameDetailsAnalyser::default();
+    let analyzer = GameDetailsAnalyzer::default();
 
-    // Only the messages the analyser handles are parsed, and those the parser needs itself
-    let parser = tf_demo_parser::DemoParser::new_with_analyser(demo.get_stream(), analyser);
+    // Only the messages the analyzer handles are parsed, and those the parser needs itself
+    let parser = tf_demo_parser::DemoParser::new_with_analyser(demo.get_stream(), analyzer);
     let (_header, mut ticker) = parser.ticker()?;
 
     while ticker.tick()? {
-        if cancelled() {
-            return Err(Error::Cancelled);
+        if canceled() {
+            return Err(Error::Canceled);
         }
     }
 

@@ -2,7 +2,7 @@
 //! drawing, their settings, and the services the screens use
 //!
 //! The GTK app on Linux and the WinUI app on Windows put this crate's state on screen and pass it
-//! what the user does, so that each behaviour is written, and tested, once.
+//! what the user does, so that each behavior is written, and tested, once.
 //!
 //! Nothing here may panic on input: a panic in a UI's update kills the app. String code works on
 //! byte offsets that it checks ([`text`]), and slicing with `[]` is linted.

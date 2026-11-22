@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, watch};
 use crate::{
     background_analysis::{BackgroundAnalysis, Progress},
     demo::{
-        Demo, DemoEvent, Error, SortKey, analyser::GameSummary, error::Result, read_fingerprint,
+        Demo, DemoEvent, Error, SortKey, analyzer::GameSummary, error::Result, read_fingerprint,
     },
     demo_cache::DemoMetadataCache,
     game_summaries::GameSummaries,
@@ -66,7 +66,7 @@ impl Backend {
     /// Creates the backend, keeping parsed demos under `cache_dir`, the library in the database at
     /// `library_path`, and the play history in the one at `plays_path`, and starts its threads:
     /// background analysis (disabled until [`Self::set_background_analysis_enabled`]), which
-    /// analyses the library's demos (see [`Self::scan`]), and the parsed-demo cache's clean-up
+    /// analyzes the library's demos (see [`Self::scan`]), and the parsed-demo cache's clean-up
     ///
     /// `on_progress` gets background analysis progress, on a thread of its own, at most every
     /// 500 ms.
@@ -193,7 +193,7 @@ impl Backend {
     }
 
     /// Lists the library's `folders` and brings the library up to date with them, then queues
-    /// the demos that need analysing, and the first time a scan finds a folder available this
+    /// the demos that need analyzing, and the first time a scan finds a folder available this
     /// session, every demo of it, so that those the parsed-demo cache lost are parsed again.
     ///
     /// A scan asked for while another runs is made once that one ends, with the folders asked
@@ -224,7 +224,7 @@ impl Backend {
             .cloned()
             .partition(|folder| scans.warmed.contains(folder));
         let library = Arc::clone(&self.library);
-        let (to_analyse, now_warmed) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (to_analyze, now_warmed) = tokio::task::spawn_blocking(move || -> Result<_> {
             library.scan(&folders)?;
             let version = ParsedDemoCache::version();
             let mut demos = Vec::new();
@@ -232,7 +232,7 @@ impl Backend {
                 demos.extend(library.to_warm(&cold, &version)?);
             }
             if !warmed.is_empty() {
-                demos.extend(library.to_analyse(&warmed, &version)?);
+                demos.extend(library.to_analyze(&warmed, &version)?);
             }
             demos.sort_unstable_by_key(|&(_, modified)| Reverse(modified));
             let now_warmed: Vec<String> = library
@@ -247,7 +247,7 @@ impl Backend {
         scans.warmed.extend(now_warmed);
 
         // Before a folder removed meanwhile drops its demos from the queue
-        self.background_analysis.enqueue(to_analyse);
+        self.background_analysis.enqueue(to_analyze);
         drop(scans);
         Ok(())
     }

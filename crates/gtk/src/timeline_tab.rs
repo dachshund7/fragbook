@@ -9,7 +9,7 @@ use fragbook_app::{
     screens::details::{Details, Msg},
     timeline::{self, Category, TimelineFilter},
 };
-use fragbook_core::demo::analyser::{GameSummary, UserId};
+use fragbook_core::demo::analyzer::{GameSummary, UserId};
 use gtk::{gio, glib};
 
 use crate::{images::Images, rendering::Rendering, segments};

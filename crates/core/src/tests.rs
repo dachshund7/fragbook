@@ -8,7 +8,7 @@ use std::{
 use tempfile::TempDir;
 
 use crate::{
-    demo::{FileStamp, analyser::GameSummary, read_demo},
+    demo::{FileStamp, analyzer::GameSummary, read_demo},
     game_summaries::GameSummaries,
     parsed_demo_cache::ParsedDemoCache,
 };

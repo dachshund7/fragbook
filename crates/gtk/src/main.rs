@@ -1,6 +1,6 @@
 //! Fragbook's app for Linux, in GTK 4 and libadwaita
 //!
-//! The screens' state and behaviour are `fragbook_app::screens`'. This crate draws them and
+//! The screens' state and behavior are `fragbook_app::screens`'. This crate draws them and
 //! passes on what the user does:
 //!
 //! - Widgets send [`fragbook_app::screens::Msg`]s on an `async-channel`, and so do the tasks that

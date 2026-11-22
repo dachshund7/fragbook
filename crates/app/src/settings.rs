@@ -62,8 +62,8 @@ pub struct DemoDir {
 }
 
 impl DemoDir {
-    /// The folder at `path`, labelled with its own name, for one whose label is missing
-    fn labelled_by_name(path: String) -> Self {
+    /// The folder at `path`, labeled with its own name, for one whose label is missing
+    fn labeled_by_name(path: String) -> Self {
         let label = Path::new(&path)
             .file_name()
             .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
@@ -146,7 +146,7 @@ pub struct Settings {
     /// Delete demos for good rather than moving them to the trash
     pub skip_trash: bool,
     pub preferred_play_option: PlayOption,
-    /// Analyse the demos of each folder listed in the background
+    /// Analyze the demos of each folder listed in the background
     pub background_analysis: bool,
     pub color_scheme: ColorScheme,
     /// Set from the first launch until the user has been asked whether to import DemoMan's
@@ -277,7 +277,7 @@ impl SettingsChange {
     }
 }
 
-/// Adds `dir` at the end of the folders, its path normalised (`normalize_folder`), unless a folder
+/// Adds `dir` at the end of the folders, its path normalized (`normalize_folder`), unless a folder
 /// with that path is listed already, as `/tf/demos/` is when `/tf/demos` is
 fn add_demo_dir(settings: &mut Settings, mut dir: DemoDir) {
     dir.path = fragbook_core::library::normalize_folder(&dir.path);
@@ -286,7 +286,7 @@ fn add_demo_dir(settings: &mut Settings, mut dir: DemoDir) {
     }
 }
 
-/// Whether one of `demo_dirs` is the folder `path`, once both are normalised
+/// Whether one of `demo_dirs` is the folder `path`, once both are normalized
 /// (`normalize_folder`), as `/tf/demos/` is `/tf/demos`
 #[must_use]
 pub(crate) fn has_folder(demo_dirs: &[DemoDir], path: &str) -> bool {
@@ -759,7 +759,7 @@ impl<'de> Deserialize<'de> for TopLevel {
 }
 
 /// Demo folders as JSON, in the order it lists them: an array of `{ path, label }` objects, or
-/// DemoMan's object of labels by path. A folder without a label is labelled with its name, and
+/// DemoMan's object of labels by path. A folder without a label is labeled with its name, and
 /// entries without a path are left out.
 enum DemoDirs {
     /// The folders, and whether every entry was valid
@@ -792,8 +792,8 @@ impl<'de> Deserialize<'de> for DemoDirs {
                     },
                     true,
                 ),
-                None => (DemoDir::labelled_by_name(path), true),
-                Some(_label) => (DemoDir::labelled_by_name(path), false),
+                None => (DemoDir::labeled_by_name(path), true),
+                Some(_label) => (DemoDir::labeled_by_name(path), false),
             }
         }
 

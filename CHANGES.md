@@ -20,7 +20,7 @@ Linux and GNOME.
   SteamID), `class:` (with a `player:`, the class that player played), `tag:`, `event:`,
   `folder:`, `recorded:` (`recorded:2026`, `recorded:-30d`, `recorded:<2026-06`), `length:`
   (`length:>20min`), `size:`, `type:` and `has:`. The search field completes names and values,
-  colours what it reads as syntax, says what's wrong with a search, with "did you mean" for a
+  colors what it reads as syntax, says what's wrong with a search, with "did you mean" for a
   mistyped field, and Search Syntax explains it all
 - Background analysis: demos are parsed ahead of time, at a low priority, so that their details
   open at once and the players in them can be searched for. It pauses while TF2 is running, and

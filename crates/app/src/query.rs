@@ -1,4 +1,4 @@
-//! The search field's syntax, for the UIs: what to colour, what to say about the search, and how to
+//! The search field's syntax, for the UIs: what to color, what to say about the search, and how to
 //! write a value so that it reads back as itself
 //!
 //! The syntax itself is the core's (`fragbook_core::search`).

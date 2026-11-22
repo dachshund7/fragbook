@@ -1,12 +1,12 @@
 //! The timeline's rows: each highlight as a sentence of segments, which the UIs draw
 //!
 //! Kills and captures align right, as in the game's kill feed. Chat and connection messages align
-//! left, and the rest are centred. Segments hold their own spaces, so a UI draws them next to each
+//! left, and the rest are centered. Segments hold their own spaces, so a UI draws them next to each
 //! other without gaps.
 
 use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
 
-use fragbook_core::demo::analyser::{Highlight, HighlightPlayerSnapshot, Team};
+use fragbook_core::demo::analyzer::{Highlight, HighlightPlayerSnapshot, Team};
 
 /// Where a row's sentence sits
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,12 +20,12 @@ pub enum Align {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Segment {
     Text(Cow<'static, str>),
-    /// A player's name, in their team's colour
+    /// A player's name, in their team's color
     Player {
         name: String,
         team: Team,
     },
-    /// A team's name ([`team_name`]), in its colour
+    /// A team's name ([`team_name`]), in its color
     Team(Team),
     /// A kill icon by the game's name for it, such as `tf_projectile_rocket`. Names without an
     /// icon show a skull.
@@ -57,11 +57,11 @@ pub const fn team_name(team: Team) -> &'static str {
     }
 }
 
-/// The name of a capture point, from its `#` localisation key, or the key itself for a point
+/// The name of a capture point, from its `#` localization key, or the key itself for a point
 /// without a known name
 #[must_use]
 pub fn capture_point_name(point_name: &str) -> &str {
-    // English names by key, from the game's localisation files
+    // English names by key, from the game's localization files
     static NAMES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
         // Beside the images in `crates/assets`, though only this crate reads them
         serde_json::from_str(include_str!(
@@ -183,7 +183,7 @@ pub fn describe(highlight: &Highlight) -> Row {
         } => {
             let mut segments = joined_players(cappers);
             segments.push(text(" "));
-            // The icons are the game's own, in its colours
+            // The icons are the game's own, in its colors
             match capturing_team {
                 2 => segments.push(Segment::KillIcon("redcapture".into())),
                 3 => segments.push(Segment::KillIcon("bluecapture".into())),
@@ -335,7 +335,7 @@ fn joined_players(players: &[HighlightPlayerSnapshot]) -> Vec<Segment> {
 
 #[cfg(test)]
 mod tests {
-    use fragbook_core::demo::analyser::{Highlight, Team};
+    use fragbook_core::demo::analyzer::{Highlight, Team};
 
     use super::{Align, Row, Segment, capture_point_name, describe};
     use crate::timeline::tests::{kill, snapshot};

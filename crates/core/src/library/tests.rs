@@ -14,7 +14,7 @@ use super::{Folder, KnownPlayer, Library, SearchResult};
 use crate::{
     demo::{
         FileStamp, Fingerprint, SortKey,
-        analyser::{GameSummary, PlayerSummary, UserId},
+        analyzer::{GameSummary, PlayerSummary, UserId},
         read_fingerprint,
     },
     parsed_demo_cache::ParsedDemoCache,
@@ -319,7 +319,7 @@ fn test_players_need_the_stamp_of_the_demo() {
 
     // Before any analysis, the search may find it later
     let result = fixture.search("player:watson");
-    assert_eq!((result.hits.len(), result.unanalysed), (0, 1));
+    assert_eq!((result.hits.len(), result.unanalyzed), (0, 1));
 
     // Of another file than the library has
     let mut other = stamp(&a);
@@ -342,7 +342,7 @@ fn test_players_need_the_stamp_of_the_demo() {
         fixture.find("player:watson class:spy"),
         Vec::<String>::new()
     );
-    assert_eq!(fixture.search("player:nobody").unanalysed, 0);
+    assert_eq!(fixture.search("player:nobody").unanalyzed, 0);
 }
 
 #[test]
@@ -360,11 +360,11 @@ fn test_a_scan_keeps_the_players_of_a_demo_that_didnt_change() {
     set_modified(Path::new(&a), SystemTime::now() - Duration::from_hours(2));
     fixture.scan();
     let result = fixture.search("player:watson");
-    assert_eq!((result.hits.len(), result.unanalysed), (0, 1));
+    assert_eq!((result.hits.len(), result.unanalyzed), (0, 1));
 }
 
 #[test]
-fn test_what_needs_analysing() {
+fn test_what_needs_analyzing() {
     let fixture = Fixture::new();
     let a = fixture.demo("a.dem");
     let b = fixture.demo("b.dem");
@@ -374,7 +374,7 @@ fn test_what_needs_analysing() {
     let folders = [fixture.folder.clone()];
     let names = |library: &Library| -> Vec<String> {
         library
-            .to_analyse(&folders, &version())
+            .to_analyze(&folders, &version())
             .unwrap()
             .into_iter()
             .map(|(path, _)| path.file_stem().unwrap().to_string_lossy().into_owned())
@@ -384,7 +384,7 @@ fn test_what_needs_analysing() {
     assert_eq!(names(&fixture.library)[0], "b");
 
     fixture.set_parsed(&a, stamp(&a), &version());
-    // By another version: still searchable, but analysed again
+    // By another version: still searchable, but analyzed again
     fixture.set_parsed(&b, stamp(&b), "older");
     fixture
         .library
@@ -396,20 +396,20 @@ fn test_what_needs_analysing() {
     assert!(
         fixture
             .library
-            .is_analysed(Path::new(&a), stamp(&a), &version())
+            .is_analyzed(Path::new(&a), stamp(&a), &version())
     );
     assert!(
         !fixture
             .library
-            .is_analysed(Path::new(&b), stamp(&b), &version())
+            .is_analyzed(Path::new(&b), stamp(&b), &version())
     );
     // A failed parse isn't tried again, nor counted as one to come
     assert!(
         fixture
             .library
-            .is_analysed(Path::new(&c), stamp(&c), &version())
+            .is_analyzed(Path::new(&c), stamp(&c), &version())
     );
-    assert_eq!(fixture.search("player:x").unanalysed, 0);
+    assert_eq!(fixture.search("player:x").unanalyzed, 0);
 }
 
 #[test]
@@ -686,7 +686,7 @@ fn test_a_linked_sidecar() {
 }
 
 #[test]
-fn test_unavailable_folders_arent_analysed() {
+fn test_unavailable_folders_arent_analyzed() {
     let fixture = Fixture::new();
     fixture.demo("a.dem");
     fixture.scan();
@@ -694,7 +694,7 @@ fn test_unavailable_folders_arent_analysed() {
     assert_eq!(
         fixture
             .library
-            .to_analyse(&folders, &version())
+            .to_analyze(&folders, &version())
             .unwrap()
             .len(),
         1
@@ -704,7 +704,7 @@ fn test_unavailable_folders_arent_analysed() {
     assert_eq!(
         fixture
             .library
-            .to_analyse(&folders, &version())
+            .to_analyze(&folders, &version())
             .unwrap()
             .len(),
         0
@@ -712,7 +712,7 @@ fn test_unavailable_folders_arent_analysed() {
 }
 
 #[test]
-fn test_warming_lists_what_was_analysed_too() {
+fn test_warming_lists_what_was_analyzed_too() {
     let fixture = Fixture::new();
     let a = fixture.demo("a.dem");
     let b = fixture.demo("b.dem");

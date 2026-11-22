@@ -13,7 +13,7 @@ pub enum Msg {
     Path(String),
     /// Asks for a folder with the toolkit's folder picker
     Browse,
-    /// The folder picker's answer, `None` if it was cancelled
+    /// The folder picker's answer, `None` if it was canceled
     Picked(Option<String>),
     Add,
     Cancel,

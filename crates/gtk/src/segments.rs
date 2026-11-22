@@ -1,12 +1,12 @@
 //! The timeline's rows, drawn from the segments `fragbook_app::describe` makes of a highlight
 
 use fragbook_app::describe::{self, Align, Row, Segment};
-use fragbook_core::demo::analyser::Team;
+use fragbook_core::demo::analyzer::Team;
 use gtk::prelude::*;
 
 use crate::images::{Images, ThemedTexture};
 
-/// The CSS class of a team's colour
+/// The CSS class of a team's color
 pub const fn team_class(team: Team) -> &'static str {
     match team {
         Team::Red => "team-red",

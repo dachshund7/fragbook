@@ -1,8 +1,8 @@
-/* Loaded by libadwaita from the resources. The colours read on light and dark alike:
+/* Loaded by libadwaita from the resources. The colors read on light and dark alike:
    libadwaita 1.5 has no media queries, and later ones deprecate style-dark.css. */
 
 /* Text a tenth larger than the desktop's, as large as DemoMan's: its 16-pixel Hanken Grotesk
-   reads like 110 % of DejaVu Sans 10 at the same DPI. libadwaita's font sizes are relative to
+   reads like 110% of DejaVu Sans 10 at the same DPI. libadwaita's font sizes are relative to
    the window's but for the monospace one, so this scales the whole app. Tooltips and popovers
    are the window's children, and dialogs are inside it or windows of their own. */
 window {
@@ -110,7 +110,7 @@ row.chosen-player {
   background-color: alpha(@accent_bg_color, 0.15);
 }
 
-/* A hovered row shows about as clearly as in DemoMan: libadwaita's 4 % is hard to see on the
+/* A hovered row shows about as clearly as in DemoMan: libadwaita's 4% is hard to see on the
    tables' dark rows. The chosen player's row deepens its tint instead of losing it. */
 .team-table > row.activatable:hover {
   background-color: alpha(currentColor, 0.1);
@@ -125,7 +125,7 @@ row.chosen-player {
 }
 
 /* The chosen player's scoreboard, a shade darker than the window, as DemoMan's: more so in a
-   dark style, whose shade colour is stronger */
+   dark style, whose shade color is stronger */
 .scoreboard {
   background-color: @shade_color;
   border-radius: 12px;

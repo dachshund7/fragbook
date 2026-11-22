@@ -25,9 +25,9 @@ const SCHEMA_VERSION: i32 = 2;
 ///   either differs from its file's.
 /// - `fingerprint` is the demo's [`crate::demo::Fingerprint`], read with its header, by which a
 ///   search finds its plays in the play history.
-/// - `analysis` is NULL until the demo is analysed, then `1`, or `2` if its parse failed.
-///   `analysis_version` is the parsed-demo cache's version it was made by; a demo analysed by
-///   another one stays searchable and is analysed again. Both, the hostname and the players are
+/// - `analysis` is NULL until the demo is analyzed, then `1`, or `2` if its parse failed.
+///   `analysis_version` is the parsed-demo cache's version it was made by; a demo analyzed by
+///   another one stays searchable and is analyzed again. Both, the hostname and the players are
 ///   cleared when the demo's stamp changes.
 /// - `names` are a player's names folded for searching, one per line, and `class_seconds` the
 ///   seconds they played as each class, as nine little-endian `f64`s in the order of
@@ -69,7 +69,7 @@ const SCHEMA: &str = "
 ";
 
 /// `analysis` of a demo whose players and hostname are in the library
-pub(super) const ANALYSED: i64 = 1;
+pub(super) const ANALYZED: i64 = 1;
 /// `analysis` of a demo that couldn't be parsed
 pub(super) const FAILED: i64 = 2;
 

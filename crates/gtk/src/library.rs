@@ -77,7 +77,7 @@ mod imp {
         #[template_child]
         pub progress: gtk::TemplateChild<gtk::Label>,
         #[template_child]
-        pub unanalysed: gtk::TemplateChild<gtk::Label>,
+        pub unanalyzed: gtk::TemplateChild<gtk::Label>,
         #[template_child]
         pub select_all: gtk::TemplateChild<gtk::Button>,
         #[template_child]
@@ -671,11 +671,11 @@ impl LibraryView {
         imp.progress
             .set_label(progress.as_deref().unwrap_or_default());
         imp.progress.set_visible(progress.is_some());
-        let unanalysed = list.unanalysed_text(context);
-        imp.unanalysed
-            .set_label(unanalysed.as_deref().unwrap_or_default());
-        imp.unanalysed.set_tooltip_text(unanalysed.as_deref());
-        imp.unanalysed.set_visible(unanalysed.is_some());
+        let unanalyzed = list.unanalyzed_text(context);
+        imp.unanalyzed
+            .set_label(unanalyzed.as_deref().unwrap_or_default());
+        imp.unanalyzed.set_tooltip_text(unanalyzed.as_deref());
+        imp.unanalyzed.set_visible(unanalyzed.is_some());
 
         if list.selection().all_selected() {
             imp.select_all.set_label("_Deselect All");

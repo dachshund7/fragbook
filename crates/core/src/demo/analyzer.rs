@@ -57,9 +57,9 @@ use player_condition::PlayerCondition;
 use scoreboard::{Counts, EventStat, ResourceStat, SCORE_DATA_PROPS, StatSources, StatTracker};
 use weapon_class::WeaponClass;
 
-/// Version of the analysis. Bump it whenever the analyser's output changes for the same demo,
+/// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYSER_VERSION: u32 = 7;
+pub(crate) const ANALYZER_VERSION: u32 = 7;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -245,7 +245,7 @@ fn entity_props<'a>(
         .filter(move |prop| !entering || seen.insert(prop.identifier))
 }
 
-/// A map for the analyser's state, which is looked up for every entity update. The standard
+/// A map for the analyzer's state, which is looked up for every entity update. The standard
 /// hasher resists collision attacks, which a demo file can't mount (the worst it can do is make its
 /// own analysis slow), and is slow for the small integer keys used here.
 type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<WyHash>>;
@@ -275,7 +275,7 @@ impl Hasher for PropIdentifierHasher {
     }
 }
 
-/// A per-player array of `CTFPlayerResource` that the analyser reads
+/// A per-player array of `CTFPlayerResource` that the analyzer reads
 #[derive(Debug, Clone, Copy)]
 enum ResourceProp {
     UserId,
@@ -982,12 +982,12 @@ impl Players {
     clippy::struct_excessive_bools,
     reason = "unrelated facts about the demo, each set and read in its own place"
 )]
-pub(crate) struct GameDetailsAnalyser {
+pub(crate) struct GameDetailsAnalyzer {
     highlights: Vec<HighlightEvent>,
     interval_per_tick: f32,
     is_stv: bool,
     players: Players,
-    /// The kind of each server class, by class ID, if the analyser reads its entities
+    /// The kind of each server class, by class ID, if the analyzer reads its entities
     entity_kinds: Vec<Option<EntityKind>>,
     mediguns: FastHashMap<EntityId, MedigunState>,
     red_team_entity_id: EntityId,
@@ -1129,7 +1129,7 @@ enum CountSource {
     Props,
 }
 
-/// The entity classes the analyser reads. Every update of every entity goes through `handle_entity`,
+/// The entity classes the analyzer reads. Every update of every entity goes through `handle_entity`,
 /// so the class names are matched once per demo, when the data tables arrive.
 #[derive(Debug, Clone, Copy)]
 enum EntityKind {
@@ -1162,7 +1162,7 @@ struct TeleporterState {
     times_used: Option<u32>,
 }
 
-impl MessageHandler for GameDetailsAnalyser {
+impl MessageHandler for GameDetailsAnalyzer {
     type Output = GameSummary;
 
     fn does_handle(message_type: MessageType) -> bool {
@@ -1331,7 +1331,7 @@ impl MessageHandler for GameDetailsAnalyser {
     }
 }
 
-impl GameDetailsAnalyser {
+impl GameDetailsAnalyzer {
     fn add_highlight(&mut self, event: Highlight) {
         let tick = self.demo_tick;
         self.highlights.push(HighlightEvent { tick, event });
@@ -2485,8 +2485,8 @@ impl GameDetailsAnalyser {
     }
 }
 
-/// The demo analysed by `test_parser` and `test_postcard`.
-/// Set `DEMO_PATH` to analyse a different demo, e.g.
+/// The demo analyzed by `test_parser` and `test_postcard`.
+/// Set `DEMO_PATH` to analyze a different demo, e.g.
 /// `DEMO_PATH=/path/to/demo.dem cargo test test_parser -- --nocapture`
 #[cfg(test)]
 fn test_demo_path() -> String {
@@ -2499,7 +2499,7 @@ fn parse_demo(path: &str) -> (Header, GameSummary) {
     let demo = tf_demo_parser::Demo::new(&file);
     let parser = tf_demo_parser::DemoParser::new_with_analyser(
         demo.get_stream(),
-        GameDetailsAnalyser::default(),
+        GameDetailsAnalyzer::default(),
     );
     parser.parse().expect("Parsing failed")
 }
@@ -2670,30 +2670,30 @@ fn death_event(user_id: u16, death_flags: u16) -> PlayerDeathEvent {
 /// shows both ending
 #[test]
 fn test_feign_death() {
-    let mut analyser = GameDetailsAnalyser::default();
-    analyser
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
         .players
         .insert_or_update_player(user_info("spy", 2, 5));
-    let spy = analyser.players.get_mut(UserId::from(2u16)).unwrap();
+    let spy = analyzer.players.get_mut(UserId::from(2u16)).unwrap();
     spy.class = Class::Spy;
     spy.last_spawn_tick = Some(DemoTick::from(0));
 
     // Both deaths end a streak of 12, as far as the kill feed says
-    analyser.demo_tick = DemoTick::from(1000);
-    analyser.handle_player_death_event(&PlayerDeathEvent {
+    analyzer.demo_tick = DemoTick::from(1000);
+    analyzer.handle_player_death_event(&PlayerDeathEvent {
         kill_streak_victim: 12,
         ..death_event(2, DEATH_FLAG_FEIGN_DEATH)
     });
-    analyser.demo_tick = DemoTick::from(3000);
-    analyser.handle_player_death_event(&PlayerDeathEvent {
+    analyzer.demo_tick = DemoTick::from(3000);
+    analyzer.handle_player_death_event(&PlayerDeathEvent {
         kill_streak_victim: 12,
         ..death_event(2, 0)
     });
 
-    let spy = analyser.players.get(UserId::from(2u16)).unwrap();
+    let spy = analyzer.players.get(UserId::from(2u16)).unwrap();
     assert_eq!(spy.time_on_class[Class::Spy], 3000);
 
-    let feign_flags: Vec<_> = analyser
+    let feign_flags: Vec<_> = analyzer
         .highlights
         .iter()
         .filter_map(|highlight| match highlight.event {
@@ -2703,7 +2703,7 @@ fn test_feign_death() {
         .collect();
     assert_eq!(feign_flags, [true, false]);
 
-    let streaks_ended: Vec<_> = analyser
+    let streaks_ended: Vec<_> = analyzer
         .highlights
         .iter()
         .filter(|highlight| matches!(highlight.event, Highlight::KillStreakEnded { .. }))
@@ -2718,39 +2718,39 @@ fn test_drops() {
     const MEDIC: u16 = 5;
     const SOLDIER: u16 = 3;
 
-    fn next_tick(analyser: &mut GameDetailsAnalyser) {
-        analyser.demo_tick = analyser.demo_tick + 1;
+    fn next_tick(analyzer: &mut GameDetailsAnalyzer) {
+        analyzer.demo_tick = analyzer.demo_tick + 1;
     }
 
-    let mut analyser = GameDetailsAnalyser::default();
-    analyser
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
         .players
         .insert_or_update_player(user_info("medic", 2, 5));
     // `charge_seen` is the medigun's charge as last seen, if it was seen in this life. Each step
     // takes a tick of its own, as it would in a demo.
     let mut live_as = |class, charge_seen: Option<f32>, deploys| {
-        next_tick(&mut analyser);
-        analyser.handle_game_event(&GameEvent::PlayerSpawn(PlayerSpawnEvent {
+        next_tick(&mut analyzer);
+        analyzer.handle_game_event(&GameEvent::PlayerSpawn(PlayerSpawnEvent {
             user_id: 2,
             team: 2,
             class,
         }));
         if let Some(charge) = charge_seen {
-            next_tick(&mut analyser);
-            let medic = analyser.players.get_mut(UserId::from(2u16)).unwrap();
-            medic.medigun_charge.update(charge, analyser.demo_tick);
+            next_tick(&mut analyzer);
+            let medic = analyzer.players.get_mut(UserId::from(2u16)).unwrap();
+            medic.medigun_charge.update(charge, analyzer.demo_tick);
         }
         if deploys {
-            next_tick(&mut analyser);
-            analyser.handle_game_event(&GameEvent::PlayerChargeDeployed(
+            next_tick(&mut analyzer);
+            analyzer.handle_game_event(&GameEvent::PlayerChargeDeployed(
                 PlayerChargeDeployedEvent {
                     user_id: 2,
                     target_id: 0,
                 },
             ));
         }
-        next_tick(&mut analyser);
-        analyser.handle_player_death_event(&death_event(2, 0));
+        next_tick(&mut analyzer);
+        analyzer.handle_player_death_event(&death_event(2, 0));
     };
 
     live_as(MEDIC, Some(1.0), false);
@@ -2764,7 +2764,7 @@ fn test_drops() {
     // Nor to a class without a medigun
     live_as(SOLDIER, Some(1.0), false);
 
-    let drops: Vec<_> = analyser
+    let drops: Vec<_> = analyzer
         .highlights
         .iter()
         .filter_map(|highlight| match highlight.event {
@@ -2826,7 +2826,7 @@ fn test_a_full_charge_from_the_resource_during_an_uber_is_stale() {
 /// servers count no stats in it.
 #[test]
 fn test_sudden_death_is_part_of_its_round() {
-    let mut analyser = GameDetailsAnalyser {
+    let mut analyzer = GameDetailsAnalyzer {
         match_state: MatchState {
             matchmaking: true,
             round: RoundState::Running,
@@ -2835,14 +2835,14 @@ fn test_sudden_death_is_part_of_its_round() {
         ..Default::default()
     };
 
-    analyser.handle_game_event(&GameEvent::TeamPlayRoundStalemate(
+    analyzer.handle_game_event(&GameEvent::TeamPlayRoundStalemate(
         TeamPlayRoundStalemateEvent { reason: 1 },
     ));
-    assert_eq!(analyser.current_round, 0);
-    assert!(analyser.match_state.round_in_progress());
-    assert!(analyser.match_state.stats_paused());
+    assert_eq!(analyzer.current_round, 0);
+    assert!(analyzer.match_state.round_in_progress());
+    assert!(analyzer.match_state.stats_paused());
 
-    analyser.handle_game_event(&GameEvent::TeamPlayRoundWin(TeamPlayRoundWinEvent {
+    analyzer.handle_game_event(&GameEvent::TeamPlayRoundWin(TeamPlayRoundWinEvent {
         team: 2,
         win_reason: 2,
         flag_cap_limit: 0,
@@ -2851,10 +2851,10 @@ fn test_sudden_death_is_part_of_its_round() {
         losing_team_num_caps: 0,
         was_sudden_death: 1,
     }));
-    assert_eq!(analyser.current_round, 1);
-    assert!(!analyser.match_state.round_in_progress());
+    assert_eq!(analyzer.current_round, 1);
+    assert!(!analyzer.match_state.round_in_progress());
     assert!(matches!(
-        analyser.highlights[0].event,
+        analyzer.highlights[0].event,
         Highlight::SuddenDeath { .. }
     ));
 }
@@ -2912,8 +2912,8 @@ fn test_only_a_round_in_progress_gets_a_scoreboard() {
 #[test]
 fn test_a_late_snapshot_counts_in_its_round() {
     let user_id = UserId::from(1u16);
-    let mut analyser = GameDetailsAnalyser::default();
-    analyser.players.by_user_id.insert(
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer.players.by_user_id.insert(
         user_id,
         PlayerState {
             connected: true,
@@ -2924,18 +2924,18 @@ fn test_a_late_snapshot_counts_in_its_round() {
     let tick = DemoTick::from;
 
     // The last push of the payload, which only the server's value says
-    analyser.demo_tick = tick(980);
-    analyser.pending_score_data.push_back(PendingScoreData {
+    analyzer.demo_tick = tick(980);
+    analyzer.pending_score_data.push_back(PendingScoreData {
         tick: 980,
         user_id,
         stat: EventStat::Captures,
         value: 1,
     });
-    analyser.demo_tick = tick(1000);
-    analyser.handle_round_end();
-    analyser.apply_pending_score_data(Some(tick(1100)));
+    analyzer.demo_tick = tick(1000);
+    analyzer.handle_round_end();
+    analyzer.apply_pending_score_data(Some(tick(1100)));
 
-    let (players, _aliases) = std::mem::take(&mut analyser.players).finish(
+    let (players, _aliases) = std::mem::take(&mut analyzer.players).finish(
         false,
         tick(1200),
         StatSources::default(),
@@ -2954,8 +2954,8 @@ fn test_a_late_snapshot_counts_in_its_round() {
 #[test]
 fn test_a_late_snapshot_behind_the_events_takes_nothing() {
     let user_id = UserId::from(1u16);
-    let mut analyser = GameDetailsAnalyser::default();
-    analyser.players.by_user_id.insert(
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer.players.by_user_id.insert(
         user_id,
         PlayerState {
             connected: true,
@@ -2965,23 +2965,23 @@ fn test_a_late_snapshot_behind_the_events_takes_nothing() {
     );
     let tick = DemoTick::from;
 
-    analyser.demo_tick = tick(900);
-    analyser.count_stat(user_id, EventStat::Assists);
+    analyzer.demo_tick = tick(900);
+    analyzer.count_stat(user_id, EventStat::Assists);
     // The server's value before the second assist, whose own update trails the round's end
-    analyser.demo_tick = tick(990);
-    analyser.pending_score_data.push_back(PendingScoreData {
+    analyzer.demo_tick = tick(990);
+    analyzer.pending_score_data.push_back(PendingScoreData {
         tick: 990,
         user_id,
         stat: EventStat::Assists,
         value: 1,
     });
-    analyser.demo_tick = tick(998);
-    analyser.count_stat(user_id, EventStat::Assists);
-    analyser.demo_tick = tick(1000);
-    analyser.handle_round_end();
-    analyser.apply_pending_score_data(Some(tick(1100)));
+    analyzer.demo_tick = tick(998);
+    analyzer.count_stat(user_id, EventStat::Assists);
+    analyzer.demo_tick = tick(1000);
+    analyzer.handle_round_end();
+    analyzer.apply_pending_score_data(Some(tick(1100)));
 
-    let (players, _aliases) = std::mem::take(&mut analyser.players).finish(
+    let (players, _aliases) = std::mem::take(&mut analyzer.players).finish(
         false,
         tick(1200),
         StatSources::default(),

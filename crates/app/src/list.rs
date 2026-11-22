@@ -22,8 +22,8 @@ pub struct ListedDemo {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listed {
     pub demos: Arc<[ListedDemo]>,
-    /// The demos the search may find once they're analysed
-    pub unanalysed: usize,
+    /// The demos the search may find once they're analyzed
+    pub unanalyzed: usize,
     /// Why the play history couldn't be read, if it couldn't: the rows then show no plays, and a
     /// search that needs them finds nothing
     pub plays_error: Option<String>,

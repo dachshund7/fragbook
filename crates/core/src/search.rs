@@ -7,7 +7,7 @@
 //! - The lexer works on the raw text, and only ASCII `-`, `"`, `(` and `)` are syntax. Values are
 //!   folded afterwards ([`fold::fold`]), so a pasted minus sign never negates.
 //! - A term on something the demo doesn't have, such as the players of a demo that hasn't been
-//!   analysed, is false, and `-` makes it true. `field:!=x` is `-field:=x`.
+//!   analyzed, is false, and `-` makes it true. `field:!=x` is `-field:=x`.
 //! - While the text has an error, such as `recorded:abc`, the query matches nothing, and the
 //!   problem says why. A hint, such as "did you mean", doesn't change what it matches.
 //! - Terms about players bind to the players named beside them: `player:x class:scout` finds
@@ -145,7 +145,7 @@ impl Query {
     }
 }
 
-/// Whether a demo matches. A demo that hasn't been analysed may match once it is: a query on its
+/// Whether a demo matches. A demo that hasn't been analyzed may match once it is: a query on its
 /// players, or on the name of a server whose address is all its header has, is unknown until
 /// then, and so is `-player:x`, which a demo shouldn't match before anyone knows who played.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,7 +205,7 @@ pub struct Needs {
 }
 
 impl Needs {
-    /// Whether the query looks at anything a demo only has once it's analysed
+    /// Whether the query looks at anything a demo only has once it's analyzed
     #[must_use]
     pub fn analysis(self) -> bool {
         self.players || self.hostname
@@ -571,7 +571,7 @@ impl Class {
     /// classes, from 1 for Scout to 9 for Engineer
     #[must_use]
     pub fn index(self) -> usize {
-        use crate::demo::analyser::Class as Numbered;
+        use crate::demo::analyzer::Class as Numbered;
         let numbered = match self {
             Self::Scout => Numbered::Scout,
             Self::Soldier => Numbered::Soldier,

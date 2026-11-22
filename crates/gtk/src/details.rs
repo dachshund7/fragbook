@@ -15,7 +15,7 @@ use fragbook_app::{
 };
 use fragbook_core::demo::{
     Demo, DemoEventType,
-    analyser::{GameSummary, UserId},
+    analyzer::{GameSummary, UserId},
 };
 use gtk::{gio, glib};
 
@@ -539,7 +539,7 @@ impl DetailsView {
             .set_sensitive(button.is_enabled(preferred, connected));
         imp.play
             .set_tooltip_text(preferred.unavailable_reason(connected));
-        // Grey while the option can't run, as DemoMan's, rather than a faded blue; the menu
+        // Gray while the option can't run, as DemoMan's, rather than a faded blue; the menu
         // beside it stays blue, as its option can
         if preferred.is_available(connected) {
             imp.play.add_css_class("suggested-action");

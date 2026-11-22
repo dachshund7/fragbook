@@ -2,7 +2,7 @@
 //! both in caches, without any UI
 //!
 //! The apps use [`Backend`], which holds the caches and runs each operation they offer. Its
-//! results are the types in [`demo`] and [`demo::analyser`].
+//! results are the types in [`demo`] and [`demo::analyzer`].
 
 pub mod backend;
 pub mod demo;

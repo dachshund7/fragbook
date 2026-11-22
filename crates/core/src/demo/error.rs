@@ -36,8 +36,8 @@ pub enum Error {
     #[error("{0}")]
     Shared(String),
     /// A background parse was stopped, because background analysis was turned off or paused
-    #[error("parse cancelled")]
-    Cancelled,
+    #[error("parse canceled")]
+    Canceled,
     /// A change to a demo's sidecar that no longer applies to what the file holds, as an edit of
     /// a bookmark deleted meanwhile, with what to tell the user
     #[error("{0}")]

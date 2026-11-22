@@ -112,7 +112,7 @@ pub fn read(path: &Path) -> Result<Imported, ImportError> {
                 imported.background_analysis = json.as_bool();
                 imported.background_analysis.is_some()
             }
-            // The dev overlay and Mantine's colour scheme don't carry over
+            // The dev overlay and Mantine's color scheme don't carry over
             _ => true,
         };
         if !known {

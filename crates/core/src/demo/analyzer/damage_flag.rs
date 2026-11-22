@@ -6,7 +6,7 @@
 )]
 #[expect(
     dead_code,
-    reason = "the whole table of the game's bits, of which the analyser reads only a few"
+    reason = "the whole table of the game's bits, of which the analyzer reads only a few"
 )]
 pub(crate) enum DamageFlag {
     DMG_CRUSH,

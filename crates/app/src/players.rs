@@ -1,6 +1,6 @@
 //! The details view's players tab: the teams, a player's classes, and their scoreboards
 
-use fragbook_core::demo::analyser::{
+use fragbook_core::demo::analyzer::{
     Class, GameSummary, MIN_CLASS_SECONDS, PlayerSummary, Scoreboard, Team, tick_seconds,
 };
 
@@ -132,7 +132,7 @@ pub struct ClassTime {
 }
 
 /// A player's classes for the playtime bar, the longest played first. Classes played for a
-/// second or less are left out, but count towards the total that the fractions divide.
+/// second or less are left out, but count toward the total that the fractions divide.
 #[must_use]
 pub fn class_times(player: &PlayerSummary, interval_per_tick: f32) -> Vec<ClassTime> {
     let interval_per_tick = tick_seconds(interval_per_tick);
@@ -257,7 +257,7 @@ pub const SCOREBOARD_STATS: [[Stat; 4]; 4] = [
 mod tests {
     use std::collections::HashMap;
 
-    use fragbook_core::demo::analyser::{Class, GameSummary, PlayerSummary, Scoreboard, Team};
+    use fragbook_core::demo::analyzer::{Class, GameSummary, PlayerSummary, Scoreboard, Team};
 
     use super::{
         ClassTime, ScoreboardTab, Teams, class_times, main_player, primary_class, primary_team,

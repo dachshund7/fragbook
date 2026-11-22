@@ -142,7 +142,7 @@ mod tests {
         ] {
             assert_eq!(parse(text), ID, "{text}");
         }
-        // The analyser's own example
+        // The analyzer's own example
         assert_eq!(parse("[U:1:12345]"), Shape::Id(76_561_197_960_278_073));
         assert_eq!(parse("STEAM_0:0:0"), Shape::Id(76_561_197_960_265_728));
     }

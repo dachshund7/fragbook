@@ -7,7 +7,7 @@
 
 use std::{cell::RefCell, collections::HashMap};
 
-use fragbook_core::demo::analyser::Class;
+use fragbook_core::demo::analyzer::Class;
 use gtk::{gdk, glib, subclass::prelude::*};
 
 #[derive(Default)]
@@ -145,7 +145,7 @@ mod imp {
 
         /// None, so that a `gtk::Picture` keeps the size rather than growing to the height its
         /// row offers, keeping the aspect ratio: a timeline row's 40 pixels made the kill icons
-        /// 25 % larger than DemoMan's
+        /// 25% larger than DemoMan's
         fn intrinsic_aspect_ratio(&self) -> f64 {
             0.0
         }
@@ -186,7 +186,7 @@ impl ThemedTexture {
         themed
     }
 
-    /// A picture of `icon` at its own size, centred vertically, or an empty one without it
+    /// A picture of `icon` at its own size, centered vertically, or an empty one without it
     pub fn picture(icon: Option<&Self>) -> gtk::Picture {
         let picture = gtk::Picture::builder()
             .can_shrink(false)

@@ -6,6 +6,12 @@
 
 <p align="center">A demo manager for Team Fortress 2, for Linux and GNOME.</p>
 
+<p align="center">
+  <a href="https://github.com/dachshund7/fragbook/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/dachshund7/fragbook/ci.yml?branch=main&label=CI"></a>
+  <a href="LICENSE.txt"><img alt="License" src="https://img.shields.io/github/license/dachshund7/fragbook"></a>
+  <a href="https://claude.com/claude-code"><img alt="Claude" src="https://img.shields.io/badge/Claude-D97757?logo=claude&logoColor=fff"></a>
+</p>
+
 Fragbook keeps every demo you record in one library: what happened in each, who played in it,
 your bookmarks and tags, and which ones you've watched. Search it, open a demo to see its
 scoreboard and its timeline, and play it in TF2 with a click.

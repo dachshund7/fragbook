@@ -40,6 +40,20 @@ libadwaita app. A native Windows app is planned.
   details open at once, and which pauses while TF2 runs
 - **Light and dark styles**, and layouts for narrow windows
 
+# Screenshots
+
+![The library: every demo of the folders you added, in one list](crates/gtk/data/screenshots/library.png)
+
+*The library, with every demo of your folders in one list*
+
+![A demo's details page, on the Players tab, with both teams' scoreboards](crates/gtk/data/screenshots/details-players.png)
+
+*A demo's details: the teams' scoreboards*
+
+![A demo's details page, on the Timeline tab, with kills, an airshot and a capture](crates/gtk/data/screenshots/details-timeline.png)
+
+*The timeline of kills, airshots, captures and more, filtered by kind or by player*
+
 # Installation
 
 Fragbook needs GTK 4.14 and libadwaita 1.5 or later, as in GNOME 46 and later: Ubuntu 24.04,

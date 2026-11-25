@@ -15,6 +15,7 @@ pub mod bookmarks;
 pub mod demoman_import;
 pub mod describe;
 pub mod format;
+pub mod keys;
 pub mod list;
 pub mod play;
 pub mod players;

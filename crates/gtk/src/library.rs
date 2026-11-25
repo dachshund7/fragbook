@@ -19,6 +19,7 @@ use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
     format,
+    keys::{Key, TextField},
     list::{self, ListedDemo, SORT_KEYS, Sort},
     play,
     screens::{
@@ -519,6 +520,7 @@ impl LibraryView {
             imp.breakpoint_bin.add_breakpoint(breakpoint);
         }
         lay_out_bar(&page, bar.get());
+        add_shortcuts(&page, &emit, &revision, &bar);
 
         Self {
             page,
@@ -951,4 +953,97 @@ fn add_actions(
     page.insert_action_group("list", Some(&actions));
 
     (sort_key, descending)
+}
+
+/// The page's keys, in the capture phase so that the page sees them before the widget with the
+/// focus: the search field, which has it whenever the window opens or comes back, would take
+/// Ctrl+A and Delete even when they change nothing in it, and the list Ctrl+A for its own
+/// selection model, which has nothing to select. Ctrl+F puts the focus in the search field, whose
+/// text GTK selects as it takes it. Ctrl+A and Delete select every demo or delete the selected
+/// ones, or go on to the widget with the focus, as [`Key::goes_to_page`] decides from the text
+/// field with the focus and the selection the last render showed.
+///
+/// Escape clears the selection, in the bubble phase instead, as no widget's use of it should be
+/// taken: the search's completions and an open menu close with it first.
+///
+/// On the page rather than the window, so that they're the page's only while the focus is in it,
+/// and not while a dialog or another page has it.
+fn add_shortcuts(
+    page: &LibraryPage,
+    emit: &Emit,
+    revision: &Rc<Cell<u64>>,
+    bar: &Rc<Cell<BarLayout>>,
+) {
+    let shortcuts = gtk::ShortcutController::new();
+    shortcuts.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    shortcuts.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Control>f"),
+        Some(gtk::CallbackAction::new(|widget, _args| {
+            if let Some(page) = widget.downcast_ref::<LibraryPage>() {
+                page.imp().search.grab_focus();
+            }
+            glib::Propagation::Stop
+        })),
+    ));
+    for (trigger, key) in [
+        ("<Control>a", Key::SelectAll),
+        ("Delete|KP_Delete", Key::Delete),
+    ] {
+        shortcuts.add_shortcut(page_key(trigger, key, emit, revision, bar));
+    }
+    page.add_controller(shortcuts);
+
+    let escape = gtk::ShortcutController::new();
+    escape.set_propagation_phase(gtk::PropagationPhase::Bubble);
+    escape.add_shortcut(page_key("Escape", Key::Deselect, emit, revision, bar));
+    page.add_controller(escape);
+}
+
+/// The shortcut that `trigger` gives `key`: the page's message for it, if it goes to the page
+fn page_key(
+    trigger: &str,
+    key: Key,
+    emit: &Emit,
+    revision: &Rc<Cell<u64>>,
+    bar: &Rc<Cell<BarLayout>>,
+) -> gtk::Shortcut {
+    let emit = emit.clone();
+    let revision = Rc::clone(revision);
+    let bar = Rc::clone(bar);
+
+    gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string(trigger),
+        Some(gtk::CallbackAction::new(move |widget, _args| {
+            if !key.goes_to_page(focused_field(widget), bar.get().selecting) {
+                return glib::Propagation::Proceed;
+            }
+            emit.send(match key {
+                // The list shown, which the model's may be newer than
+                Key::SelectAll => library::Msg::SelectAll {
+                    revision: revision.get(),
+                },
+                Key::Delete => library::Msg::DeleteSelected,
+                Key::Deselect => library::Msg::DeselectAll,
+            });
+            glib::Propagation::Stop
+        })),
+    )
+}
+
+/// The text field with the focus in `widget`'s window, if one has it, counted in characters as
+/// GTK's `Editable` counts
+fn focused_field(widget: &gtk::Widget) -> Option<TextField> {
+    let editable = widget.root()?.focus().and_downcast::<gtk::Editable>()?;
+    let position = |position: i32| usize::try_from(position).unwrap_or_default();
+    let caret = position(editable.position());
+
+    Some(TextField {
+        len: editable.text().chars().count(),
+        selection: editable
+            .selection_bounds()
+            .map_or((caret, caret), |(start, end)| {
+                (position(start), position(end))
+            }),
+    })
 }

@@ -22,6 +22,8 @@ Linux and GNOME.
   (`length:>20min`), `size:`, `type:` and `has:`. The search field completes names and values,
   colors what it reads as syntax, says what's wrong with a search, with "did you mean" for a
   mistyped field, and Search Syntax explains it all
+- Keys for the library: Ctrl+F puts the cursor in the search, Ctrl+A selects the search's text
+  and, pressed again, every demo, Delete deletes the selected demos, and Escape deselects them
 - Background analysis: demos are parsed ahead of time, at a low priority, so that their details
   open at once and the players in them can be searched for. It pauses while TF2 is running, and
   can be turned off in the settings

@@ -24,6 +24,8 @@ pub struct Listed {
     pub demos: Arc<[ListedDemo]>,
     /// The demos the search may find once they're analyzed
     pub unanalyzed: usize,
+    /// The demos the search can't tell about, as their parse failed
+    pub failed: usize,
     /// Why the play history couldn't be read, if it couldn't: the rows then show no plays, and a
     /// search that needs them finds nothing
     pub plays_error: Option<String>,

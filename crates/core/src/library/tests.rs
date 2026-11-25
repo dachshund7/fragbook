@@ -89,6 +89,7 @@ impl Fixture {
                 SortKey::Name,
                 false,
                 0,
+                &version(),
                 Some(plays),
             )
             .unwrap()
@@ -230,7 +231,15 @@ fn test_only_the_folders_searched_show() {
     fixture.scan();
     let result = fixture
         .library
-        .search(&Query::parse(""), &[], SortKey::Name, false, 0, None)
+        .search(
+            &Query::parse(""),
+            &[],
+            SortKey::Name,
+            false,
+            0,
+            &version(),
+            None,
+        )
         .unwrap();
     assert_eq!(result.hits, []);
 }
@@ -293,6 +302,7 @@ fn test_played_demos() {
             SortKey::Name,
             false,
             0,
+            &version(),
             None,
         )
         .unwrap();
@@ -489,7 +499,33 @@ fn test_what_needs_analyzing() {
             .library
             .is_analyzed(Path::new(&c), stamp(&c), &version())
     );
-    assert_eq!(fixture.search("player:x").unanalyzed, 0);
+    let result = fixture.search("player:x");
+    assert_eq!((result.unanalyzed, result.failed), (0, 1));
+}
+
+/// A parse that failed by another version, as before an update, is tried again, so a search counts
+/// the demo as one to come rather than one that failed
+#[test]
+fn test_a_parse_failed_by_another_version_is_still_to_come() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+    fixture
+        .library
+        .set_failed(Path::new(&a), stamp(&a), "older".into())
+        .recv()
+        .unwrap();
+    let folders = [fixture.folder.clone()];
+    assert_eq!(
+        fixture
+            .library
+            .to_analyze(&folders, &version())
+            .unwrap()
+            .len(),
+        1
+    );
+    let result = fixture.search("player:x");
+    assert_eq!((result.unanalyzed, result.failed), (1, 0));
 }
 
 #[test]
@@ -622,6 +658,7 @@ fn test_a_second_instance_sees_the_first_ones_writes() {
             SortKey::Name,
             false,
             0,
+            &version(),
             None,
         )
         .unwrap();
@@ -662,6 +699,7 @@ fn test_a_search_with_an_error_says_the_library_cant_be_read() {
             SortKey::Name,
             false,
             0,
+            &version(),
             None,
         );
         assert!(result.is_err(), "{query}");

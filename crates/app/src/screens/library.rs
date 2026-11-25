@@ -307,15 +307,33 @@ impl Library {
     }
 
     /// What the bottom bar says about the demos the search couldn't look at, as it's about what
-    /// only their analysis knows, and why they aren't analyzed if nothing will change it soon
+    /// only their analysis knows: those that aren't analyzed yet, and why if nothing will change
+    /// it soon, and those whose parse failed
     #[must_use]
     pub fn unanalyzed_text(&self, context: &Context) -> Option<String> {
-        let count = self.listed.unanalyzed;
-        if count == 0 || !self.query.needs().analysis() {
+        let Listed {
+            unanalyzed, failed, ..
+        } = self.listed;
+        if (unanalyzed == 0 && failed == 0) || !self.query.needs().analysis() {
             return None;
         }
-        let demos = format::count(count, "demo isn't", "demos aren't");
-        let why = if !context.settings.background_analysis {
+        let not_yet = format::count(
+            unanalyzed,
+            "demo isn't analyzed yet",
+            "demos aren't analyzed yet",
+        );
+        let demos = match (unanalyzed, failed) {
+            (0, failed) => format::count(
+                failed,
+                "demo couldn't be analyzed",
+                "demos couldn't be analyzed",
+            ),
+            (_, 0) => not_yet,
+            (_, failed) => format!("{not_yet} and {failed} couldn't be analyzed"),
+        };
+        let why = if unanalyzed == 0 {
+            ""
+        } else if !context.settings.background_analysis {
             "; background analysis is off in Preferences"
         } else if context.pause == Some(AnalysisPause::Tf2Running) {
             "; background analysis waits until TF2 closes"
@@ -323,7 +341,7 @@ impl Library {
             ""
         };
         Some(format!(
-            "{demos} analyzed yet, so the search can't tell whether they match{why}"
+            "{demos}, so the search can't tell whether they match{why}"
         ))
     }
 
@@ -502,13 +520,14 @@ impl Library {
     /// Shows a new list, unless it's the one shown, whose `Arc` then stays, so that a view
     /// can tell by pointer that nothing changed
     fn show(&mut self, listed: Listed) {
-        if listed.demos != self.listed.demos {
+        let demos = if listed.demos == self.listed.demos {
+            Arc::clone(&self.listed.demos)
+        } else {
             self.selection = self.selection.carried(&self.listed.demos, &listed.demos);
             self.revision += 1;
-            self.listed.demos = listed.demos;
-        }
-        self.listed.unanalyzed = listed.unanalyzed;
-        self.listed.plays_error = listed.plays_error;
+            Arc::clone(&listed.demos)
+        };
+        self.listed = Listed { demos, ..listed };
     }
 
     /// Another page changed demos
@@ -654,6 +673,7 @@ mod tests {
             demos: crate::selection::tests::listed(names.iter().map(|name| demo(name, 1000, &[])))
                 .into(),
             unanalyzed: 0,
+            failed: 0,
             plays_error: None,
         }
     }
@@ -994,6 +1014,33 @@ mod tests {
             text.ends_with("background analysis is off in Preferences"),
             "{text}"
         );
+
+        // And those whose parse failed, which analysis won't change
+        let mut show = |unanalyzed, failed| {
+            let mut found = listed(&[]);
+            found.unanalyzed = unanalyzed;
+            found.failed = failed;
+            library.reply(
+                Reply::Search {
+                    generation: generation(&commands),
+                    result: Ok(found),
+                },
+                now,
+            );
+            library.unanalyzed_text(&context)
+        };
+        assert_eq!(
+            show(3, 2).as_deref(),
+            Some(
+                "3 demos aren't analyzed yet and 2 couldn't be analyzed, so the search can't tell \
+                 whether they match; background analysis is off in Preferences"
+            )
+        );
+        assert_eq!(
+            show(0, 1).as_deref(),
+            Some("1 demo couldn't be analyzed, so the search can't tell whether they match")
+        );
+        assert_eq!(show(0, 0), None);
     }
 
     #[test]

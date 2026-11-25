@@ -73,8 +73,12 @@ pub struct SearchResult {
     /// In the order asked for
     pub hits: Vec<Hit>,
     /// The demos that the search may find once they're analyzed, as it's about what only the
-    /// analysis knows
+    /// analysis knows: those background analysis will parse, which includes those whose parse
+    /// failed by another version
     pub unanalyzed: usize,
+    /// The demos the search can't tell about either, which analysis won't change: their parse
+    /// failed by the version searched with, so background analysis won't try them again
+    pub failed: usize,
     /// Why the play history couldn't be read, if it couldn't. A search that needs it then finds
     /// nothing.
     pub plays_error: Option<String>,
@@ -236,10 +240,16 @@ impl Library {
 
     /// The demos of `folders` that `query` matches, sorted by `key`, at the time `now` (in seconds
     /// since the epoch) for relative dates, with what `plays` knows of each. Without `plays`, as
-    /// when the play history can't be read, no demo is played.
+    /// when the play history can't be read, no demo is played. A demo it can't tell about counts
+    /// as failed if its parse failed by `version`, the one background analysis parses with, and
+    /// as unanalyzed otherwise, as [`Library::to_analyze`] has it parsed again.
     ///
     /// # Errors
     /// If the library can't be read
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is the search's own, and Backend::search its one caller but for tests"
+    )]
     pub fn search(
         &self,
         query: &Query,
@@ -247,6 +257,7 @@ impl Library {
         key: SortKey,
         reverse: bool,
         now: i64,
+        version: &str,
         plays: Option<&HashMap<Fingerprint, PlayStats>>,
     ) -> Result<SearchResult> {
         let query = query.at(now);
@@ -264,7 +275,7 @@ impl Library {
             // One snapshot for both, so that a demo replaced at its path in between isn't paired
             // with the other file's players. Nothing is written, so nothing needs committing.
             let transaction = connection.transaction()?;
-            let rows = demo_rows(&transaction)?;
+            let rows = demo_rows(&transaction, version)?;
             let players = if needs.players && !errors {
                 player_rows(&transaction)?
             } else {
@@ -308,8 +319,12 @@ impl Library {
                     folder,
                     plays: stats,
                 }),
-                Truth::Unknown if row.analysis.is_none() => result.unanalyzed += 1,
-                Truth::Unknown | Truth::False => {}
+                // Analyzed by this version, and still unknown: its parse failed
+                Truth::Unknown if row.analysis_is_final => result.failed += 1,
+                // Every other demo it can't tell about is one background analysis will parse, so
+                // that none goes unsaid
+                Truth::Unknown => result.unanalyzed += 1,
+                Truth::False => {}
             }
         }
         result
@@ -566,16 +581,22 @@ struct DemoRow {
     /// `None` only for bytes that aren't one, which the library never writes
     fingerprint: Option<Fingerprint>,
     analysis: Option<i64>,
+    /// Whether `analysis` is by the version searched with, so that background analysis won't
+    /// parse the demo again: what [`Library::is_analyzed`] asks for, and the opposite of what
+    /// [`Library::to_analyze`] does
+    analysis_is_final: bool,
     hostname: Option<String>,
 }
 
-fn demo_rows(connection: &Connection) -> rusqlite::Result<Vec<DemoRow>> {
+/// Every demo of the library, with whether its analysis is by `version`
+fn demo_rows(connection: &Connection, version: &str) -> rusqlite::Result<Vec<DemoRow>> {
     let mut statement = connection.prepare_cached(
         "SELECT path, folder, mtime_ns, size, name, server, client, map, playback_time, num_ticks,
-            is_stv, events, tags, analysis, hostname, fingerprint
+            is_stv, events, tags, analysis, hostname, fingerprint,
+            analysis IS NOT NULL AND analysis_version IS ?1
         FROM demos",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map([version], |row| {
         let mtime: i64 = row.get(2)?;
         let size: i64 = row.get(3)?;
         let playback_time: f64 = row.get(8)?;
@@ -613,6 +634,7 @@ fn demo_rows(connection: &Connection) -> rusqlite::Result<Vec<DemoRow>> {
                 .ok()
                 .and_then(Fingerprint::from_bytes),
             analysis: row.get(13)?,
+            analysis_is_final: row.get(16)?,
             hostname: row.get(14)?,
         })
     })?;

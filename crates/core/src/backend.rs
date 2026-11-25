@@ -286,6 +286,7 @@ impl Backend {
                 sort_key,
                 reverse,
                 now,
+                &ParsedDemoCache::version(),
                 history.as_ref().ok(),
             )?;
             result.plays_error = history.err();

@@ -638,6 +638,7 @@ fn listed(result: fragbook_core::library::SearchResult, folders: &[Folder]) -> L
             })
             .collect(),
         unanalyzed: result.unanalyzed,
+        failed: result.failed,
         plays_error: result.plays_error,
     }
 }

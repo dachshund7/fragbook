@@ -199,9 +199,10 @@ impl fmt::Debug for Reply {
                     &format_args!(
                         "{}",
                         short(result, |listed| format!(
-                            "{} demos, {} unanalyzed{}",
+                            "{} demos, {} unanalyzed, {} failed{}",
                             listed.demos.len(),
                             listed.unanalyzed,
+                            listed.failed,
                             listed
                                 .plays_error
                                 .as_ref()
@@ -434,12 +435,13 @@ mod tests {
             result: Ok(Listed {
                 demos: listed([demo("a", 1, &[]), demo("b", 1, &[])]).into(),
                 unanalyzed: 1,
+                failed: 0,
                 plays_error: None,
             }),
         };
         assert_eq!(
             format!("{search:?}"),
-            "Search { generation: 3, result: Ok(2 demos, 1 unanalyzed) }"
+            "Search { generation: 3, result: Ok(2 demos, 1 unanalyzed, 0 failed) }"
         );
         let details = Reply::Details {
             generation: 1,

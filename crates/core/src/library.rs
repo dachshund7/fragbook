@@ -2,10 +2,12 @@
 //! each, in a SQLite database that outlives the app
 //!
 //! - A scan lists the folders, and reads the demos whose stamps, or their sidecars', differ from
-//!   the library's, through the writer ([`writer`]), which does every write.
-//! - What a parse finds that a search needs, the players and the server's name, comes from the
-//!   parsed-demo cache or a parse, through [`Library::set_parsed`], which background analysis and
-//!   the details view call.
+//!   the library's, through the writer ([`writer`]), which does every write. It reads a demo's
+//!   header, and the name of the server a POV demo was recorded on from the start of its first
+//!   packet, as the header has only the server's address.
+//! - What a parse finds that a search needs, the players (and the server's name where the start
+//!   didn't have it), comes from the parsed-demo cache or a parse, through
+//!   [`Library::set_parsed`], which background analysis and the details view call.
 //! - A folder that can't be listed whole, is missing, or lists no demos while the library has some
 //!   of it, is unavailable, as a drive or share that isn't mounted would be: its demos are kept,
 //!   but not shown. Demos are removed only once their file is gone from a folder that's available,

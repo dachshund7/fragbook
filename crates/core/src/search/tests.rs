@@ -90,8 +90,8 @@ fn stv() -> Demo {
     Demo {
         name: "20251026-214229-pl_borneo".into(),
         map: "pl_borneo".into(),
+        // Its header names the server, so it has no hostname
         server: fold("Uncletopia | Seattle | 2 | All Maps+"),
-        hostname: Some(fold("Uncletopia | Seattle | 2 | All Maps+")),
         client: fold("SourceTV Demo"),
         folder_label: fold("Sherlock"),
         folder_path: fold("/home/x/tf/demos/sherlock"),

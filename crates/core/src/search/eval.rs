@@ -12,7 +12,7 @@ pub struct Candidate<'a> {
     pub map: &'a str,
     /// The header's server: its name for a SourceTV demo, its address for a POV demo
     pub server: &'a str,
-    /// The server's name from the demo's parse, if it has one
+    /// The server's name, for a POV demo whose start or parse had it
     pub hostname: Option<&'a str>,
     /// The header's player who recorded the demo, `sourcetv demo` for SourceTV demos
     pub client: &'a str,
@@ -118,8 +118,9 @@ fn eval_term(term: &Term, demo: &Candidate, player: Option<&Player>) -> Truth {
         Field::Map => text_matches(&term.test, [demo.map].into_iter()),
         Field::Server => {
             let found = text_matches(&term.test, [demo.server].into_iter().chain(demo.hostname));
-            // A POV demo's header only has the server's address, and its name is only known once
-            // the demo is analyzed. A SourceTV demo's header has the name.
+            // A POV demo's header only has the server's address. Its name is read from the
+            // demo's start, and failing that is only known once the demo is analyzed. A SourceTV
+            // demo's header has the name.
             if !found && !demo.is_stv && demo.hostname.is_none() && demo.players.is_none() {
                 return Truth::Unknown;
             }

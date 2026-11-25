@@ -198,7 +198,8 @@ impl std::ops::Not for Truth {
 pub struct Needs {
     /// The players, from the demo's parse
     pub players: bool,
-    /// The server's name, which only the parse of a POV demo has
+    /// The server's name, which a POV demo's header doesn't have: it's read from the demo's
+    /// start, or else from its parse
     pub hostname: bool,
     /// Whether the demo was played, from the play history
     pub plays: bool,

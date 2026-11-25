@@ -2,6 +2,7 @@ use std::{
     cmp::Ordering,
     fs::{self, File},
     io::{ErrorKind, Read},
+    panic,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -9,6 +10,14 @@ use std::{
 use bitbuffer::BitRead;
 use log::warn;
 use serde::{Deserialize, Serialize};
+use tf_demo_parser::{
+    MessageType, Parse, ParserState,
+    demo::{
+        header::Header,
+        message::{PrintMessage, ServerInfoMessage},
+        packet::{PacketType, message::MessagePacketMeta},
+    },
+};
 
 use crate::disk_cache::write_atomically;
 
@@ -23,6 +32,10 @@ pub mod analyzer;
 pub mod error;
 
 pub(crate) const HEADER_SIZE: usize = 8 + 4 + 4 + 260 + 260 + 260 + 260 + 4 + 4 + 4 + 4;
+
+/// How much of a demo after its header [`read_demo_start`] reads for the server's name, which
+/// ends in the first 1.5 KB of every demo measured: room to spare
+const START_SIZE: usize = 8 * 1024;
 
 /// The bytes at the start of a demo that its [`Fingerprint`] covers: the header as TF2 writes it.
 /// Not [`HEADER_SIZE`], which is what the parser reads: this one never changes.
@@ -108,7 +121,7 @@ impl Demo {
     pub(crate) fn new(
         name: String,
         path: String,
-        header: tf_demo_parser::demo::header::Header,
+        header: Header,
         events: Vec<DemoEvent>,
         tags: Vec<String>,
         metadata: &fs::Metadata,
@@ -164,7 +177,7 @@ pub(crate) struct DemoJsonFileDe {
 ///
 /// SourceTV writes the fixed client name "SourceTV Demo". Its server field holds the server's
 /// name, which is empty only in some older demos.
-pub(crate) fn is_stv_header(header: &tf_demo_parser::demo::header::Header) -> bool {
+pub(crate) fn is_stv_header(header: &Header) -> bool {
     header.nick == "SourceTV Demo" || header.server.is_empty()
 }
 
@@ -175,10 +188,99 @@ pub(crate) fn is_stv_header(header: &tf_demo_parser::demo::header::Header) -> bo
 /// - The file is not able to be opened, possibly because it doesn't exist or the user has insufficient permissions
 /// - The file is incomplete or has an invalid header
 /// - The file header indicates that this demo was recorded for a game that is not TF2
-pub(crate) fn read_demo_header(
-    path: &str,
-) -> Result<(tf_demo_parser::demo::header::Header, Fingerprint)> {
+pub(crate) fn read_demo_header(path: &str) -> Result<(Header, Fingerprint)> {
+    read_header(&mut File::open(path)?)
+}
+
+/// Like [`read_demo_header`], with the name of the server a POV demo was recorded on, whose header
+/// has only its address, from the `svc_ServerInfo` at the start of the demo's first signon packet.
+/// A SourceTV demo has none: its header names the server, and its `svc_ServerInfo` the SourceTV
+/// relay (`tv_name`, `SourceTV` as often as not), which a search shouldn't take for the server.
+///
+/// The name is read on a best-effort basis: a demo it can't be read from has none, as does one
+/// that names no server.
+///
+/// # Errors
+/// As [`read_demo_header`]
+pub(crate) fn read_demo_start(path: &str) -> Result<(Header, Fingerprint, Option<String>)> {
     let mut file = File::open(path)?;
+    let (header, fingerprint) = read_header(&mut file)?;
+    if is_stv_header(&header) {
+        return Ok((header, fingerprint, None));
+    }
+    // Its size, so that it's read at once
+    let mut start = Vec::with_capacity(START_SIZE);
+    if let Err(error) = file.take(START_SIZE as u64).read_to_end(&mut start) {
+        log::debug!("Could not read the start of {path}: {error}");
+        return Ok((header, fingerprint, None));
+    }
+    let protocol = header.protocol;
+    // The parser's code, on whatever bytes the file has: a panic in it mustn't end the thread
+    let hostname = match panic::catch_unwind(|| read_server_name(&start, protocol)) {
+        Ok(Ok(name)) => name.filter(|name| !name.is_empty()),
+        Ok(Err(error)) => {
+            log::debug!("Could not read the server's name from {path}: {error}");
+            None
+        }
+        Err(_) => {
+            log::warn!("Reading the server's name from {path} panicked");
+            None
+        }
+    };
+    Ok((header, fingerprint, hostname))
+}
+
+/// The server's name in `start`, the bytes after the header of a demo of `protocol`
+fn read_server_name(start: &[u8], protocol: u32) -> tf_demo_parser::Result<Option<String>> {
+    let mut stream = tf_demo_parser::Demo::new(start).get_stream();
+    Ok(read_server_info(&mut stream, protocol)?.map(|info| info.server_name))
+}
+
+/// The `svc_ServerInfo` of the first signon packet, which `stream` is at the start of, in a demo of
+/// `protocol`. It comes first, but for a `svc_Print` of the server's in POV demos. Only the
+/// messages up to it are read, not the packet: the parser reads a whole packet before any of its
+/// messages, 130 to 180 KB in the demos measured, and the message ends in a demo's first 1.5 KB.
+/// A message that doesn't end within the packet's length isn't the packet's, as the parser has
+/// it, and isn't taken: what follows it is the next packet's.
+pub(crate) fn read_server_info(
+    stream: &mut tf_demo_parser::Stream,
+    protocol: u32,
+) -> tf_demo_parser::Result<Option<ServerInfoMessage>> {
+    if PacketType::read(stream)? != PacketType::Signon {
+        return Ok(None);
+    }
+    let _tick: u32 = stream.read()?;
+    let _meta: MessagePacketMeta = stream.read()?;
+    let length: u32 = stream.read()?;
+    // In `stream`'s positions rather than a stream of the packet's own (`read_bits`), whose
+    // positions would start at 0, so that `stream` is left after the message
+    let Some(end) = usize::try_from(length)
+        .ok()
+        .and_then(|length| length.checked_mul(8))
+        .and_then(|bits| bits.checked_add(stream.pos()))
+    else {
+        return Ok(None);
+    };
+    let state = ParserState::new(protocol, |_| false, false);
+    for _ in 0..4 {
+        match MessageType::read(stream)? {
+            MessageType::ServerInfo => {
+                let info = ServerInfoMessage::parse(stream, &state)?;
+                // A `svc_Print` before it that overran the packet makes it overrun it too
+                return Ok((stream.pos() <= end).then_some(info));
+            }
+            MessageType::Print => {
+                PrintMessage::read(stream)?;
+            }
+            MessageType::Empty => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Reads a demo's header from the start of `file`, and leaves `file` just after it
+fn read_header(file: &mut File) -> Result<(Header, Fingerprint)> {
     // From the file read, so that the size and the bytes are of one file
     let file_size = file.metadata()?.len();
 
@@ -188,7 +290,7 @@ pub(crate) fn read_demo_header(
     let demo = tf_demo_parser::Demo::new(&buf);
 
     let mut stream = demo.get_stream();
-    let header = tf_demo_parser::demo::header::Header::read(&mut stream)?;
+    let header = Header::read(&mut stream)?;
 
     if header.game != *"tf" {
         return Err(Error::NotTf2);

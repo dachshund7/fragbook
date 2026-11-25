@@ -20,7 +20,10 @@ use crate::{
     parsed_demo_cache::ParsedDemoCache,
     plays::PlayStats,
     search::Query,
-    tests::{make_old, set_modified, test_demo_header},
+    tests::{
+        make_old, make_stv_header, set_modified, test_demo_header,
+        test_demo_header_with_server_name,
+    },
 };
 
 const WATSON: &str = "76561197960278073";
@@ -46,8 +49,13 @@ impl Fixture {
 
     /// A demo of the folder: the fixture demo's header, which is all the library reads of it
     fn demo(&self, name: &str) -> String {
+        self.demo_of(name, &test_demo_header())
+    }
+
+    /// A demo of the folder that starts with `bytes`
+    fn demo_of(&self, name: &str, bytes: &[u8]) -> String {
         let path = Path::new(&self.folder).join(name);
-        fs::write(&path, test_demo_header()).unwrap();
+        fs::write(&path, bytes).unwrap();
         make_old(&path);
         path.to_str().unwrap().to_owned()
     }
@@ -100,11 +108,15 @@ impl Fixture {
     }
 
     fn set_parsed(&self, path: &str, stamp: FileStamp, version: &str) {
+        self.set_parsed_as(path, stamp, version, summary());
+    }
+
+    fn set_parsed_as(&self, path: &str, stamp: FileStamp, version: &str, summary: GameSummary) {
         self.library
             .set_parsed(
                 Path::new(path),
                 stamp,
-                Arc::new(summary()),
+                Arc::new(summary),
                 version.to_owned(),
             )
             .recv()
@@ -355,12 +367,80 @@ fn test_a_scan_keeps_the_players_of_a_demo_that_didnt_change() {
     fs::write(Path::new(&a).with_extension("json"), r#"{"tags":["x"]}"#).unwrap();
     fixture.scan();
     assert_eq!(fixture.find("tag:x player:watson"), ["a"]);
+    // The fixture's start names no server, and the parse's name stays
+    assert_eq!(fixture.find("tag:x server:uncletopia"), ["a"]);
 
-    // A demo that changed has the players of another file
+    // A demo that changed has the players and the server of another file
     set_modified(Path::new(&a), SystemTime::now() - Duration::from_hours(2));
     fixture.scan();
-    let result = fixture.search("player:watson");
-    assert_eq!((result.hits.len(), result.unanalyzed), (0, 1));
+    for query in ["player:watson", "server:uncletopia"] {
+        let result = fixture.search(query);
+        assert_eq!((result.hits.len(), result.unanalyzed), (0, 1), "{query}");
+    }
+}
+
+#[test]
+fn test_a_scan_reads_the_server_of_a_pov_demo() {
+    let fixture = Fixture::new();
+    let a = fixture.demo_of(
+        "a.dem",
+        &test_demo_header_with_server_name("Uncletopia | Chicago | 4"),
+    );
+    fixture.demo_of(
+        "b.dem",
+        &test_demo_header_with_server_name("Valve Matchmaking Server (Atlanta)"),
+    );
+    // Names no server, and one cut short of the name
+    fixture.demo("c.dem");
+    fixture.demo_of("d.dem", test_demo_header().get(..1072).unwrap());
+    fixture.scan();
+
+    // Without analysis, but for the two whose start names no server
+    for (query, found) in [
+        ("server:uncletopia", "a"),
+        ("-server:uncletopia", "b"),
+        ("server:\"matchmaking server\"", "b"),
+    ] {
+        assert_eq!(fixture.find(query), [found], "{query}");
+        assert_eq!(fixture.search(query).unanalyzed, 2, "{query}");
+    }
+    // The header's address is searched as before
+    assert_eq!(fixture.find("server:kroket"), ["a", "b", "c", "d"]);
+    assert!(
+        fixture
+            .library
+            .known_values(std::slice::from_ref(&fixture.folder))
+            .unwrap()
+            .servers
+            .contains(&"Uncletopia | Chicago | 4".to_owned())
+    );
+
+    // The parse has the same name as the start: it fills in only a missing one
+    fixture.set_parsed(&a, stamp(&a), &version());
+    assert_eq!(fixture.find("server:chicago"), ["a"]);
+    assert_eq!(fixture.find("server:seattle"), Vec::<String>::new());
+}
+
+/// A SourceTV demo's header names the server, and its parse names the SourceTV relay, which isn't
+/// searched
+#[test]
+fn test_a_sourcetv_demo_is_searched_by_its_header() {
+    let fixture = Fixture::new();
+    let mut header = test_demo_header_with_server_name("SourceTV");
+    make_stv_header(&mut header);
+    let a = fixture.demo_of("a.dem", &header);
+    fixture.scan();
+    let stv = GameSummary {
+        is_stv: true,
+        server_name: "Uncletopia | Seattle | 1 | STV".into(),
+        ..summary()
+    };
+    fixture.set_parsed_as(&a, stamp(&a), &version(), stv);
+    assert_eq!(fixture.find("server:kroket"), ["a"]);
+    for query in ["server:sourcetv", "server:uncletopia"] {
+        let result = fixture.search(query);
+        assert_eq!((result.hits.len(), result.unanalyzed), (0, 0), "{query}");
+    }
 }
 
 #[test]

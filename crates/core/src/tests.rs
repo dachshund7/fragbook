@@ -29,6 +29,49 @@ pub fn test_demo_header() -> Vec<u8> {
     header
 }
 
+/// [`test_demo_header`] with `name` as the server's name in its `svc_ServerInfo`, where the fixture
+/// demo has none, as the start of a POV demo recorded on a named server has it
+pub fn test_demo_header_with_server_name(name: &str) -> Vec<u8> {
+    use bitbuffer::{BitRead, BitReadBuffer, BitReadStream, BitWriteStream, LittleEndian};
+    use tf_demo_parser::demo::header::Header;
+
+    use crate::demo::{HEADER_SIZE, read_server_info};
+
+    let bytes = test_demo_header();
+    let protocol = Header::read(&mut tf_demo_parser::Demo::new(&bytes).get_stream())
+        .unwrap()
+        .protocol;
+    assert!(protocol > 15, "the replay flag follows the name");
+    let (header, start) = bytes.split_at(HEADER_SIZE);
+    let mut stream = tf_demo_parser::Demo::new(start).get_stream();
+    let info = read_server_info(&mut stream, protocol).unwrap().unwrap();
+    assert_eq!(info.server_name, "", "the fixture demo names no server");
+    // The name is the message's last string, which only the replay flag follows: its terminating
+    // zero byte ends one bit before the message does
+    let name_start = stream.pos() - 1 - 8;
+
+    let bits = BitReadStream::new(BitReadBuffer::new(start, LittleEndian));
+    let mut spliced = Vec::new();
+    let mut writer = BitWriteStream::new(&mut spliced, LittleEndian);
+    writer
+        .write_bits(&bits.clone().read_bits(name_start).unwrap())
+        .unwrap();
+    writer.write_string(name, None).unwrap();
+    let mut rest = bits;
+    rest.set_pos(name_start + 8).unwrap();
+    writer.write_bits(&rest).unwrap();
+    [header, &spliced].concat()
+}
+
+/// `header` made the header of a SourceTV demo, which SourceTV names its client in
+pub fn make_stv_header(header: &mut [u8]) {
+    const NICK: std::ops::Range<usize> = 8 + 4 + 4 + 260..8 + 4 + 4 + 260 + 260;
+
+    let nick = b"SourceTV Demo";
+    header[NICK].fill(0);
+    header[NICK.start..NICK.start + nick.len()].copy_from_slice(nick);
+}
+
 /// How old the demos of a [`SummariesFixture`] are: old enough for background analysis
 pub const DEMO_AGE: Duration = Duration::from_hours(1);
 
@@ -135,6 +178,86 @@ fn test_demo_loading() {
         }]
     );
     assert_eq!(demo.tags, vec!["test"]);
+}
+
+/// The name of the server a POV demo was recorded on is read from its start, as its parse has it
+#[test]
+fn test_the_server_name_is_read_from_the_start() {
+    use crate::demo::{read_demo_details, read_demo_start};
+
+    let start = |path: &Path| read_demo_start(path.to_str().unwrap()).unwrap();
+    // The fixture demo names none
+    let (_header, fingerprint, hostname) = start(Path::new(TEST_DEMO));
+    assert_eq!(hostname, None);
+    let (summary, _stamp) = read_demo_details(Path::new(TEST_DEMO), &|| false).unwrap();
+    assert_eq!(summary.server_name, "");
+    assert_eq!(
+        fingerprint,
+        crate::demo::read_fingerprint(TEST_DEMO).unwrap()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dem");
+    let named = test_demo_header_with_server_name("Uncletopia | Chicago | 4 | All Maps+");
+    fs::write(&path, &named).unwrap();
+    assert_eq!(
+        start(&path).2.as_deref(),
+        Some("Uncletopia | Chicago | 4 | All Maps+")
+    );
+
+    // A demo cut short of the name has none, but its header reads
+    for len in [crate::demo::HEADER_SIZE, 1200] {
+        fs::write(&path, named.get(..len).unwrap()).unwrap();
+        let (header, _fingerprint, hostname) = start(&path);
+        assert_eq!(
+            (header.map.as_str(), hostname),
+            ("cp_process_f5", None),
+            "{len}"
+        );
+    }
+
+    // A first packet that says it ends before the message does has none: the bytes after it
+    // aren't its. One that ends with it has it.
+    let (length_at, message_len) = {
+        use bitbuffer::BitRead;
+        use tf_demo_parser::demo::{
+            header::Header,
+            packet::{PacketType, message::MessagePacketMeta},
+        };
+
+        use crate::demo::{HEADER_SIZE, read_server_info};
+
+        let bytes = &named[HEADER_SIZE..];
+        let mut stream = tf_demo_parser::Demo::new(bytes).get_stream();
+        PacketType::read(&mut stream).unwrap();
+        let _tick: u32 = stream.read().unwrap();
+        let _meta: MessagePacketMeta = stream.read().unwrap();
+        // The packet's fields before its length are whole bytes
+        let length_at = stream.pos() / 8;
+        let protocol = Header::read(&mut tf_demo_parser::Demo::new(&named).get_stream())
+            .unwrap()
+            .protocol;
+        let mut stream = tf_demo_parser::Demo::new(bytes).get_stream();
+        read_server_info(&mut stream, protocol).unwrap().unwrap();
+        let message_end = stream.pos().div_ceil(8);
+        (HEADER_SIZE + length_at, message_end - (length_at + 4))
+    };
+    for (len, hostname) in [
+        (message_len - 1, None),
+        (message_len, Some("Uncletopia | Chicago | 4 | All Maps+")),
+    ] {
+        let mut packet = named.clone();
+        packet[length_at..length_at + 4]
+            .copy_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
+        fs::write(&path, &packet).unwrap();
+        assert_eq!(start(&path).2.as_deref(), hostname, "{len}");
+    }
+
+    // A SourceTV demo's names its relay, not the server
+    let mut stv = named;
+    make_stv_header(&mut stv);
+    fs::write(&path, &stv).unwrap();
+    assert_eq!(start(&path).2, None);
 }
 
 /// The fingerprint of the fixture demo. NEVER change this constant: play history keeps demos by

@@ -15,7 +15,7 @@ use crate::demo::FileStamp;
 
 /// The version of [`SCHEMA`]. Bump it whenever the schema, or what goes into a column, changes:
 /// the database is then made again, and filled by the next scan.
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// The demos, by path, and their players. `STRICT`, so that a value of the wrong type fails
 /// rather than being kept as whatever it is.
@@ -27,8 +27,11 @@ const SCHEMA_VERSION: i32 = 2;
 ///   search finds its plays in the play history.
 /// - `analysis` is NULL until the demo is analyzed, then `1`, or `2` if its parse failed.
 ///   `analysis_version` is the parsed-demo cache's version it was made by; a demo analyzed by
-///   another one stays searchable and is analyzed again. Both, the hostname and the players are
-///   cleared when the demo's stamp changes.
+///   another one stays searchable and is analyzed again. Both and the players are cleared when
+///   the demo's stamp changes.
+/// - `hostname` is the name of the server a POV demo was recorded on, whose header has only its
+///   address: read with the header from the demo's start, or else from its parse. NULL for a
+///   SourceTV demo, whose header names the server, and while neither had it.
 /// - `names` are a player's names folded for searching, one per line, and `class_seconds` the
 ///   seconds they played as each class, as nine little-endian `f64`s in the order of
 ///   `PlayerSummary::time_on_class`.
@@ -68,7 +71,7 @@ const SCHEMA: &str = "
     CREATE INDEX players_demo ON players (demo);
 ";
 
-/// `analysis` of a demo whose players and hostname are in the library
+/// `analysis` of a demo whose players are in the library
 pub(super) const ANALYZED: i64 = 1;
 /// `analysis` of a demo that couldn't be parsed
 pub(super) const FAILED: i64 = 2;

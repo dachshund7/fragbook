@@ -23,7 +23,7 @@ use crate::{
     demo::{
         DemoEvent, FileStamp, Fingerprint,
         analyzer::{GameSummary, tick_seconds},
-        is_stv_header, read_demo_header, read_events_and_tags,
+        is_stv_header, read_demo_start, read_events_and_tags,
     },
     search::fold,
 };
@@ -193,6 +193,8 @@ struct Read {
     fingerprint: Fingerprint,
     name: String,
     server: String,
+    /// The server's name, from the start of a POV demo, whose header has only its address
+    hostname: Option<String>,
     client: String,
     map: String,
     playback_time: f64,
@@ -232,7 +234,7 @@ fn read(path: &str) -> Found {
         .ok()
         .filter(fs::Metadata::is_file)
         .map(|metadata| FileStamp::of(&metadata));
-    let (header, fingerprint) = match read_demo_header(path) {
+    let (header, fingerprint, hostname) = match read_demo_start(path) {
         Ok(read) => read,
         Err(error) => {
             log::debug!("Could not read the header of {path}: {error}");
@@ -259,6 +261,7 @@ fn read(path: &str) -> Found {
         fingerprint,
         name,
         server: header.server,
+        hostname,
         client: header.nick,
         map: header.map,
         playback_time,
@@ -323,13 +326,14 @@ fn refresh(
             "DELETE FROM players WHERE demo = ?1
             AND EXISTS (SELECT 1 FROM demos WHERE path = ?1 AND (mtime_ns != ?2 OR size != ?3))",
         )?;
-        // The parse's columns are kept only while the demo's stamp stays the same. SET reads the
-        // row as it was before the update, whatever the order of its assignments.
+        // The parse's columns are kept only while the demo's stamp stays the same, and the
+        // hostname the parse found where the start had none. SET reads the row as it was before
+        // the update, whatever the order of its assignments.
         let mut upsert = transaction.prepare_cached(
             "INSERT INTO demos (path, folder, mtime_ns, size, sidecar_mtime_ns, sidecar_size,
                 fingerprint, name, server, client, map, playback_time, num_ticks, is_stv, events,
-                tags)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                tags, hostname)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             ON CONFLICT (path) DO UPDATE SET
                 folder = excluded.folder,
                 sidecar_mtime_ns = excluded.sidecar_mtime_ns,
@@ -348,8 +352,8 @@ fn refresh(
                     THEN analysis END,
                 analysis_version = CASE WHEN mtime_ns = excluded.mtime_ns AND size = excluded.size
                     THEN analysis_version END,
-                hostname = CASE WHEN mtime_ns = excluded.mtime_ns AND size = excluded.size
-                    THEN hostname END,
+                hostname = COALESCE(excluded.hostname, CASE WHEN mtime_ns = excluded.mtime_ns
+                    AND size = excluded.size THEN hostname END),
                 mtime_ns = excluded.mtime_ns,
                 size = excluded.size",
         )?;
@@ -376,6 +380,7 @@ fn refresh(
                 demo.is_stv,
                 events,
                 tags,
+                demo.hostname,
             ])?;
         }
     }
@@ -416,7 +421,9 @@ fn parsed(
     version: &str,
 ) -> rusqlite::Result<bool> {
     let (mtime, size) = db::stamp(stamp);
-    let hostname = Some(summary.server_name.as_str()).filter(|name| !name.is_empty());
+    // Of a SourceTV demo, the name of its relay, which isn't the server's (see `read_demo_start`)
+    let hostname =
+        Some(summary.server_name.as_str()).filter(|name| !summary.is_stv && !name.is_empty());
     let tick_seconds = tick_seconds(summary.interval_per_tick);
     // Prepared before the transaction, so that it's short
     let players: Vec<_> = summary
@@ -448,9 +455,11 @@ fn parsed(
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Only for the file the row was read from: a demo that changed since is analyzed again, and
     // one renamed or deleted has no row. A row this version analyzed already has these players,
-    // since they go when the stamp changes, so a demo opened again rewrites nothing.
+    // since they go when the stamp changes, so a demo opened again rewrites nothing. The hostname
+    // read from the demo's start is the same as the parse's, which only fills in a missing one.
     let updated = transaction.execute(
-        "UPDATE demos SET analysis = ?1, analysis_version = ?2, hostname = ?3
+        "UPDATE demos SET analysis = ?1, analysis_version = ?2,
+            hostname = COALESCE(hostname, ?3)
         WHERE path = ?4 AND mtime_ns = ?5 AND size = ?6
         AND (analysis IS NOT ?1 OR analysis_version IS NOT ?2)",
         params![ANALYZED, version, hostname, path, mtime, size],

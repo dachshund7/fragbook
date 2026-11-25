@@ -9,7 +9,7 @@ use fragbook_app::{
     screens::details::{Details, Msg},
     timeline::{self, Category, TimelineFilter},
 };
-use fragbook_core::demo::analyzer::{GameSummary, UserId};
+use fragbook_core::demo::analyzer::{GameSummary, HighlightEvent, UserId};
 use gtk::{gio, glib};
 
 use crate::{images::Images, rendering::Rendering, segments};
@@ -281,27 +281,15 @@ fn factory(
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
 
-    factory.connect_setup(|_factory, item| {
-        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let tick = gtk::Label::builder()
-            .xalign(1.0)
-            .width_chars(8)
-            .css_classes(["tick", "dim-label"])
-            .build();
-        let content = gtk::Box::builder().hexpand(true).build();
-        // Wider at the end, where kill rows end in the victim's name: the scrolled window's
-        // overlay scrollbar takes about 14 pixels there while hovered
-        let row = gtk::Box::builder()
-            .spacing(12)
-            .margin_start(12)
-            .margin_end(24)
-            .build();
-        row.append(&tick);
-        row.append(&content);
-        item.set_child(Some(&row));
-        item.set_activatable(false);
+    factory.connect_setup({
+        let summary = Rc::clone(summary);
+        move |_factory, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            item.set_child(Some(&row(item, &summary)));
+            item.set_activatable(false);
+        }
     });
 
     let summary = Rc::clone(summary);
@@ -310,18 +298,8 @@ fn factory(
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
-        let Some(index) = item
-            .item()
-            .and_downcast::<glib::BoxedAnyObject>()
-            .map(|object| *object.borrow::<usize>())
-        else {
-            return;
-        };
         let summary = summary.borrow();
-        let Some(highlight) = summary
-            .as_ref()
-            .and_then(|summary| summary.highlights.get(index))
-        else {
+        let Some(highlight) = shown_highlight(item, summary.as_deref()) else {
             return;
         };
         let Some(row) = item.child().and_downcast::<gtk::Box>() else {
@@ -343,4 +321,50 @@ fn factory(
     });
 
     factory
+}
+
+/// The highlight that `item` shows, of the parse shown
+fn shown_highlight<'s>(
+    item: &gtk::ListItem,
+    summary: Option<&'s GameSummary>,
+) -> Option<&'s HighlightEvent> {
+    let index = item
+        .item()
+        .and_downcast::<glib::BoxedAnyObject>()
+        .map(|object| *object.borrow::<usize>())?;
+
+    summary?.highlights.get(index)
+}
+
+/// A row of the list, whose segments' tooltips say what they do of the highlight `item` shows
+fn row(item: &gtk::ListItem, summary: &Rc<RefCell<Option<Arc<GameSummary>>>>) -> gtk::Box {
+    let tick = gtk::Label::builder()
+        .xalign(1.0)
+        .width_chars(8)
+        .css_classes(["tick", "dim-label"])
+        .build();
+    let content = gtk::Box::builder().hexpand(true).build();
+    segments::show_tooltips(&content, {
+        // Weak, as the item holds the row, which holds the function
+        let item = item.downgrade();
+        let summary = Rc::clone(summary);
+        move || {
+            let item = item.upgrade()?;
+            let summary = summary.borrow();
+            Some(fragbook_app::describe::describe(
+                &shown_highlight(&item, summary.as_deref())?.event,
+            ))
+        }
+    });
+    // Wider at the end, where kill rows end in the victim's name: the scrolled window's
+    // overlay scrollbar takes about 14 pixels there while hovered
+    let row = gtk::Box::builder()
+        .spacing(12)
+        .margin_start(12)
+        .margin_end(24)
+        .build();
+    row.append(&tick);
+    row.append(&content);
+
+    row
 }

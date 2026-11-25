@@ -39,6 +39,19 @@ pub enum Segment {
     },
 }
 
+impl Segment {
+    /// What its tooltip says, if it has one: a text's own, for a window too narrow to show all of
+    /// a long chat message, and a note's explanation
+    #[must_use]
+    pub fn tooltip(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(&**text).filter(|text| !text.trim().is_empty()),
+            Self::Note { tooltip, .. } => Some(tooltip),
+            Self::Player { .. } | Self::Team(_) | Self::KillIcon(_) | Self::Killstreak(_) => None,
+        }
+    }
+}
+
 /// A highlight as a row of the timeline
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -581,5 +594,25 @@ mod tests {
             }),
             "AIRSHOT: p airshot q"
         );
+    }
+
+    #[test]
+    fn test_tooltips() {
+        assert_eq!(
+            Segment::Text("a long chat message".into()).tooltip(),
+            Some("a long chat message")
+        );
+        // Not for the spaces between the parts of a sentence
+        assert_eq!(Segment::Text(" ".into()).tooltip(), None);
+        assert_eq!(
+            Segment::Note {
+                text: "AIRSHOT",
+                tooltip: "In the air"
+            }
+            .tooltip(),
+            Some("In the air")
+        );
+        assert_eq!(Segment::Team(Team::Red).tooltip(), None);
+        assert_eq!(Segment::Killstreak(3).tooltip(), None);
     }
 }

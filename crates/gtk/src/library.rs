@@ -5,6 +5,13 @@
 //! search reads the demos anew, so GTK keeps the rows and the scroll position around them. Rows
 //! follow their item's `selected` property.
 //!
+//! A row's bind only sets what its widgets show, as GTK binds about ten rows for each step of the
+//! scroll wheel: the list keeps 200 rows around the visible ones, split before and after by how
+//! far down the viewport one row sits, so they move back and forth by a few dozen rows as the
+//! list scrolls. The menu and the tooltips are made as they show, since a
+//! menu's popover costs milliseconds to build, and setting a tooltip a round trip to the display
+//! server, as GTK looks for the pointer to update the tooltip under it.
+//!
 //! Rows say how long ago their demo was recorded, so a timer brings the rows the list has built
 //! up to date every minute.
 
@@ -44,7 +51,7 @@ use crate::{
 
 mod imp {
     use adw::subclass::prelude::*;
-    use gtk::{CompositeTemplate, glib};
+    use gtk::{CompositeTemplate, glib, prelude::*};
 
     #[derive(CompositeTemplate, Default)]
     #[template(resource = "/io/github/dachshund7/Fragbook/ui/library.ui")]
@@ -163,7 +170,28 @@ mod imp {
         }
     }
 
-    impl ObjectImpl for DemoRow {}
+    impl ObjectImpl for DemoRow {
+        /// Adds the tag badges, then "+2 more", hidden until a bind fills them in, and has the
+        /// menu and the tooltips made as they show
+        fn constructed(&self) {
+            self.parent_constructed();
+            for _ in 0..fragbook_app::list::SHOWN_TAGS {
+                self.tags.append(
+                    &gtk::Label::builder()
+                        .css_classes(["tag"])
+                        .visible(false)
+                        .build(),
+                );
+            }
+            self.tags.append(
+                &gtk::Label::builder()
+                    .css_classes(["dim-label"])
+                    .visible(false)
+                    .build(),
+            );
+            self.obj().make_on_demand();
+        }
+    }
     impl WidgetImpl for DemoRow {}
     impl BoxImpl for DemoRow {}
 }
@@ -194,46 +222,28 @@ impl DemoRow {
         imp.stv.set_visible(demo.is_stv);
         imp.client.set_label(&demo.client_name);
         imp.client.set_visible(!demo.is_stv);
-        imp.time
-            .set_tooltip_text(Some(&format!("Recorded {}", format_date(demo.birthtime))));
         let folder = shows_folder.then(|| item.folder().to_owned());
         let now = unix_now();
         show_time(&imp.time, demo, folder.as_deref(), now);
         imp.folder.replace(folder);
-        let plays = item.plays();
-        show_played(&imp.played, &plays, now);
-
-        while let Some(child) = imp.tags.first_child() {
-            imp.tags.remove(&child);
-        }
-        let (shown, more) = list::tag_badges(&demo.tags);
-        for tag in shown {
-            imp.tags.append(
-                &gtk::Label::builder()
-                    .label(tag)
-                    .css_classes(["tag"])
-                    .build(),
-            );
-        }
-        if let Some(more) = more {
-            imp.tags.append(
-                &gtk::Label::builder()
-                    .label(more)
-                    .css_classes(["dim-label"])
-                    .build(),
-            );
-        }
-
+        show_played(&imp.played, &item.plays(), now);
+        self.show_tags(&demo.tags);
         imp.bookmarks
             .set_label(&list::bookmark_count(demo.events.len()));
-        imp.bookmarks.set_tooltip_text(
-            (!demo.events.is_empty())
-                .then(|| bookmark_tooltip(demo))
-                .as_deref(),
-        );
 
-        imp.menu
-            .set_menu_model(Some(&row_menu(&demo.path, plays.is_played())));
+        // What the tooltips say, for screen readers, which would otherwise read it from the
+        // tooltips' text. The played icon's is its accessible name (`show_played`).
+        for (widget, tooltip) in [
+            (imp.time.upcast_ref::<gtk::Widget>(), Tooltip::Recorded),
+            (imp.bookmarks.upcast_ref(), Tooltip::Bookmarks),
+        ] {
+            match tooltip_text(item, demo, tooltip) {
+                Some(text) => {
+                    widget.update_property(&[gtk::accessible::Property::Description(&text)]);
+                }
+                None => widget.reset_property(gtk::AccessibleProperty::Description),
+            }
+        }
 
         self.show_selected(item.selected());
         let handler = item.connect_selected_notify({
@@ -249,10 +259,79 @@ impl DemoRow {
         }
     }
 
+    /// Stops showing the item bound, and closes its demo's menu if it's open, as a bind of
+    /// another demo would otherwise leave it open on the wrong row
     fn unbind(&self) {
-        if let Some((item, handler)) = self.imp().bound.take() {
+        let imp = self.imp();
+        if let Some((item, handler)) = imp.bound.take() {
             item.disconnect(handler);
         }
+        imp.menu.popdown();
+    }
+
+    /// Shows the first tags as badges, then how many more there are, in the labels the row was
+    /// built with
+    fn show_tags(&self, tags: &[String]) {
+        let (shown, more) = list::tag_badges(tags);
+        let texts = (0..list::SHOWN_TAGS)
+            .map(|index| shown.get(index).map(String::as_str))
+            .chain([more.as_deref()]);
+        let labels = std::iter::successors(self.imp().tags.first_child(), WidgetExt::next_sibling);
+        for (label, text) in labels.zip(texts) {
+            if let Some(label) = label.downcast_ref::<gtk::Label>() {
+                label.set_label(text.unwrap_or_default());
+                label.set_visible(text.is_some());
+            }
+        }
+    }
+
+    /// Makes the menu and the tooltips of the demo shown as they show. Made by each bind, the
+    /// menu's popover would cost a few milliseconds, and each tooltip a round trip to the display
+    /// server, as GTK looks for the pointer to update the tooltip under it.
+    fn make_on_demand(&self) {
+        let imp = self.imp();
+        imp.menu.set_create_popup_func({
+            // Weak, as the button holds the function
+            let row = self.downgrade();
+            move |_button| {
+                if let Some(row) = row.upgrade() {
+                    row.set_menu();
+                }
+            }
+        });
+
+        for (widget, tooltip) in [
+            (imp.time.upcast_ref::<gtk::Widget>(), Tooltip::Recorded),
+            (imp.bookmarks.upcast_ref(), Tooltip::Bookmarks),
+            (imp.played.upcast_ref(), Tooltip::Played),
+        ] {
+            widget.set_has_tooltip(true);
+            let row = self.downgrade();
+            widget.connect_query_tooltip(move |_widget, _x, _y, _keyboard, shown| {
+                let text = row.upgrade().and_then(|row| row.tooltip(tooltip));
+                shown.set_text(text.as_deref());
+                text.is_some()
+            });
+        }
+    }
+
+    /// What a tooltip says of the demo shown, if there's one to show
+    fn tooltip(&self, tooltip: Tooltip) -> Option<String> {
+        let bound = self.imp().bound.borrow();
+        let (item, _handler) = bound.as_ref()?;
+        tooltip_text(item, item.demo()?, tooltip)
+    }
+
+    /// Gives the menu button the menu of the demo shown, as it opens
+    fn set_menu(&self) {
+        let imp = self.imp();
+        // Not borrowed while the button changes
+        let menu = imp
+            .bound
+            .borrow()
+            .as_ref()
+            .and_then(|(item, _)| Some(row_menu(&item.demo()?.path, item.plays().is_played())));
+        imp.menu.set_menu_model(menu.as_ref());
     }
 
     /// Brings the times since the recording and the last play up to date, if the row shows a
@@ -298,11 +377,44 @@ fn show_time(label: &gtk::Label, demo: &Demo, folder: Option<&str>, now: u64) {
     label.set_label(&text);
 }
 
-/// Whether the demo was played, and when as the icon's tooltip
+/// What a row's tooltips tell of its demo
+#[derive(Clone, Copy, Debug)]
+enum Tooltip {
+    /// When it was recorded, on the time since
+    Recorded,
+    /// Its bookmarks
+    Bookmarks,
+    /// When it was played, on the played icon
+    Played,
+}
+
+/// What a tooltip of `item`'s row says of its `demo`, if there's one to show
+fn tooltip_text(item: &DemoItem, demo: &Demo, tooltip: Tooltip) -> Option<String> {
+    match tooltip {
+        Tooltip::Recorded => Some(recorded_text(demo)),
+        Tooltip::Bookmarks => (!demo.events.is_empty()).then(|| bookmark_tooltip(demo)),
+        Tooltip::Played => played_text(&item.plays(), unix_now()),
+    }
+}
+
+/// Whether the demo was played, and when as the icon's accessible name, which its tooltip says
+/// as it shows
 fn show_played(icon: &gtk::Image, plays: &PlayStats, now: u64) {
-    let text = play::played_text(plays, i64::try_from(now).unwrap_or(i64::MAX));
-    icon.set_tooltip_text(text.as_deref());
+    let text = played_text(plays, now);
+    if let Some(text) = &text {
+        icon.update_property(&[gtk::accessible::Property::Label(text)]);
+    }
     icon.set_visible(text.is_some());
+}
+
+/// What the played icon says of a demo's plays at `now`, if it shows
+fn played_text(plays: &PlayStats, now: u64) -> Option<String> {
+    play::played_text(plays, i64::try_from(now).unwrap_or(i64::MAX))
+}
+
+/// When the demo was recorded, in the user's locale
+fn recorded_text(demo: &Demo) -> String {
+    format!("Recorded {}", format_date(demo.birthtime))
 }
 
 /// The time in seconds since the Unix epoch, as `Demo::birthtime` counts it

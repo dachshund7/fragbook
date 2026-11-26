@@ -1,8 +1,10 @@
-//! The values of the fields that aren't text: lengths, sizes and dates, as a search writes them
+//! The values of the fields that aren't text: lengths, sizes, dates and counts, as a search writes
+//! them
 //!
 //! Lengths and dates read as dismas reads them. Sizes are new: a size with `:` or `=` matches what
 //! rounds to it at the precision typed, so that `size:56.2MB` finds the demos the details show
-//! as 56.2 MB, and comparisons and ranges compare with the size exactly.
+//! as 56.2 MB, and comparisons and ranges compare with the size exactly. Counts are whole numbers
+//! in digits.
 
 use std::{borrow::Cow, cell::Cell};
 
@@ -100,6 +102,7 @@ pub(crate) fn ordered(
         Kind::Duration => durations(field, op, value, at_end),
         Kind::Size => sizes(field, op, value, at_end),
         Kind::Date => dates(field, op, value, at_end),
+        Kind::Count => numbers(op, value, at_end, count, ProblemKind::NotACount(field)),
         Kind::Text | Kind::Player | Kind::Class => return None,
     };
     Some((test, end.opened.get()))
@@ -231,6 +234,14 @@ pub(crate) fn size(s: &str) -> Option<Amount> {
     // A size in bytes is exact; one in a larger unit is as precise as its last digit
     let half = if unit == 1 { 0 } else { unit / scale / 2 };
     Some((bytes, half))
+}
+
+/// A count: digits, and nothing else, exactly
+fn count(s: &str) -> Option<Amount> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok().map(|n| (n, 0))
 }
 
 /// Whether a size at the end of the search can still become one as it's typed, as `56.` on its

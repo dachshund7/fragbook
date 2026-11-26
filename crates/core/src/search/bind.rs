@@ -2,7 +2,7 @@
 //!
 //! Terms about players are of two kinds. Identities name a player: `player:` (a name or a
 //! SteamID), a bare SteamID, `player:( … )`, and `client:`, the player who recorded the demo.
-//! Attributes describe one: `class:`. The rules:
+//! Attributes describe one: `class:`, `chat:` and the counts, such as `kills:`. The rules:
 //!
 //! - In terms joined by AND, the attributes describe each player that the identities beside them
 //!   name. So `player:x class:scout` is x playing Scout, and `player:x -class:medic` is x, not
@@ -19,11 +19,16 @@
 //!   `-class:medic` one without a Medic, and `class:spy class:medic` one with both, played by
 //!   anyone.
 //! - A negated identity, `-player:x`, names no one: the demo doesn't have x.
+//! - Attributes inside `player:( … )` are about that player: `player:(class:sniper kills:>=30)`
+//!   is one player who did both, where `class:sniper kills:>=30` at the top can be two.
+//! - `chat:` is about one line of the player's: `chat:(good game)` is a line with both words, and
+//!   `chat:good chat:game` can be two. A group inside its parentheses stays about that line.
 //! - `client:` with a name and no attribute stays a test of the demo's header, which needs no
 //!   analysis.
 //!
 //! The result is a tree in which every term about a player is inside a [`Node::AnyPlayer`], where
-//! it's tested on each player in turn, and without groups.
+//! it's tested on each player in turn, every term about a line inside a [`Node::AnyItem`], and
+//! without groups.
 
 use super::{
     Field, Node, Term, Test,
@@ -68,11 +73,13 @@ fn bind_node(node: Node) -> Bound {
             identity: true,
             loose: false,
         },
-        Node::Term(Term {
-            field: Field::Class,
-            ..
-        }) => Bound {
-            node,
+        Node::Term(Term { field, .. }) if field.is_attribute() => Bound {
+            node: attribute(node),
+            identity: false,
+            loose: true,
+        },
+        Node::ItemGroup(..) | Node::AnyItem(..) => Bound {
+            node: attribute(node),
             identity: false,
             loose: true,
         },
@@ -157,6 +164,31 @@ fn bind_and(nodes: Vec<Node>) -> Bound {
     Bound::other(and(rest))
 }
 
+/// An attribute as it's tested on a player: a term about their items, or a group of them, inside
+/// [`Node::AnyItem`], which tests it on each item in turn
+fn attribute(node: Node) -> Node {
+    match node {
+        Node::Term(Term { field, .. }) if field.has_items() => Node::AnyItem(field, Box::new(node)),
+        Node::ItemGroup(field, inner) => Node::AnyItem(field, Box::new(one_item(*inner))),
+        node => node,
+    }
+}
+
+/// The terms of an item group, which are all about the one item, without the groups inside: the
+/// parentheses inside a field's take the field, so `chat:((a OR b) c)` has a group of its own in
+/// it, which is still about the line
+fn one_item(node: Node) -> Node {
+    match node {
+        Node::Group(inner) | Node::ItemGroup(_, inner) | Node::PlayerGroup(inner) => {
+            one_item(*inner)
+        }
+        Node::Not(inner) => Node::Not(Box::new(one_item(*inner))),
+        Node::And(nodes) => and(nodes.into_iter().map(one_item).collect()),
+        Node::Or(nodes) => or(nodes.into_iter().map(one_item).collect()),
+        node => node,
+    }
+}
+
 /// Whether an identity names players with `player:`, a SteamID or a group of `player:`, rather
 /// than only being `client:`
 fn names_other_players(identity: &Node) -> bool {
@@ -223,14 +255,15 @@ fn player_test(identity: Node) -> Node {
     }
 }
 
-/// A tree without its groups, which inside a group of `player:` are all about the one player
+/// A tree without its groups, which inside a group of `player:` are all about the one player,
+/// with its attributes as they're tested on a player
 fn ungroup(node: Node) -> Node {
     match node {
         Node::Group(inner) | Node::PlayerGroup(inner) => ungroup(*inner),
         Node::Not(inner) => Node::Not(Box::new(ungroup(*inner))),
         Node::And(nodes) => and(nodes.into_iter().map(ungroup).collect()),
         Node::Or(nodes) => or(nodes.into_iter().map(ungroup).collect()),
-        node => node,
+        node => attribute(node),
     }
 }
 
@@ -238,10 +271,8 @@ fn ungroup(node: Node) -> Node {
 /// it, NOT included, stay about the demo
 fn any_player_for_each_attribute(node: Node) -> Node {
     match node {
-        Node::Term(Term {
-            field: Field::Class,
-            ..
-        }) => Node::AnyPlayer(Box::new(node)),
+        Node::Term(Term { field, .. }) if field.is_attribute() => Node::AnyPlayer(Box::new(node)),
+        Node::AnyItem(..) => Node::AnyPlayer(Box::new(node)),
         Node::Not(inner) => Node::Not(Box::new(any_player_for_each_attribute(*inner))),
         Node::And(nodes) => Node::And(
             nodes
@@ -265,7 +296,8 @@ fn any_player_for_each_attribute(node: Node) -> Node {
         | Node::Type(_)
         | Node::IsRecorder
         | Node::Group(_)
-        | Node::PlayerGroup(_) => node,
+        | Node::PlayerGroup(_)
+        | Node::ItemGroup(..) => node,
     }
 }
 
@@ -285,6 +317,8 @@ mod tests {
             "player:(a (b c)) class:x",
             "((map:x map:y)) (class:spy)",
             "-(player:(a -b))",
+            "chat:((a OR b) c) player:(x chat:(y (z)))",
+            "player:(x class:(spy OR (medic)))",
         ] {
             let tree = tree(query);
             assert!(!tree.contains("Group"), "{query}: {tree}");

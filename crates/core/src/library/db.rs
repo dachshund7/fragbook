@@ -15,7 +15,7 @@ use crate::demo::FileStamp;
 
 /// The version of [`SCHEMA`]. Bump it whenever the schema, or what goes into a column, changes:
 /// the database is then made again, and filled by the next scan.
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// The demos, by path, and their players. `STRICT`, so that a value of the wrong type fails
 /// rather than being kept as whatever it is.
@@ -34,8 +34,14 @@ const SCHEMA_VERSION: i32 = 3;
 ///   SourceTV demo, whose header names the server, and while neither had it.
 /// - `names` are a player's names folded for searching, one per line, and `class_seconds` the
 ///   seconds they played as each class, as nine little-endian `f64`s in the order of
-///   `PlayerSummary::time_on_class`.
+///   `PlayerSummary::time_on_class`. The counts after them are named after
+///   [`crate::search::Count`]'s fields, in its order (see `records`).
+/// - `player_text` has what a player said, the lines folded and joined by `\n`, for the players who
+///   said something. It's a table of its own because SQLite keeps a row of less than about 4 KB
+///   whole in its b-tree's page, so that in `players` it would make every search of the players
+///   read every player's text.
 const SCHEMA: &str = "
+    DROP TABLE IF EXISTS player_text;
     DROP TABLE IF EXISTS players;
     DROP TABLE IF EXISTS demos;
     CREATE TABLE demos (
@@ -61,15 +67,37 @@ const SCHEMA: &str = "
     ) STRICT;
     CREATE INDEX demos_folder ON demos (folder);
     CREATE TABLE players (
+        id INTEGER PRIMARY KEY,
         demo TEXT NOT NULL REFERENCES demos (path) ON DELETE CASCADE ON UPDATE CASCADE,
         steam_id INTEGER NOT NULL,
         name TEXT NOT NULL,
         names TEXT NOT NULL,
         class_seconds BLOB NOT NULL,
-        is_recorder INTEGER NOT NULL
+        is_recorder INTEGER NOT NULL,
+        kills INTEGER NOT NULL,
+        deaths INTEGER NOT NULL,
+        assists INTEGER NOT NULL,
+        ubers INTEGER NOT NULL,
+        headshots INTEGER NOT NULL,
+        backstabs INTEGER NOT NULL,
+        dominations INTEGER NOT NULL,
+        airshots INTEGER NOT NULL,
+        streak INTEGER NOT NULL
     ) STRICT;
     CREATE INDEX players_demo ON players (demo);
+    CREATE TABLE player_text (
+        player INTEGER PRIMARY KEY REFERENCES players (id) ON DELETE CASCADE,
+        chat TEXT NOT NULL
+    ) STRICT;
 ";
+
+/// The columns of `players` that hold the counts, in the order of [`crate::search::Count::ALL`],
+/// as a list for SQL
+pub(super) fn count_columns() -> String {
+    crate::search::Count::ALL
+        .map(crate::search::Count::name)
+        .join(", ")
+}
 
 /// `analysis` of a demo whose players are in the library
 pub(super) const ANALYZED: i64 = 1;
@@ -211,6 +239,22 @@ mod tests {
         assert_eq!(nanos(UNIX_EPOCH), 0);
         assert_eq!(nanos(UNIX_EPOCH + Duration::from_nanos(5)), 5);
         assert_eq!(nanos(UNIX_EPOCH - Duration::from_secs(1)), -1_000_000_000);
+    }
+
+    /// The queries name the counts' columns after the counts, in their order
+    #[test]
+    fn test_the_count_columns_are_the_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = open(&dir.path().join("library.db")).unwrap();
+        let mut statement = connection
+            .prepare("SELECT name FROM pragma_table_info('players') WHERE cid > 6 ORDER BY cid")
+            .unwrap();
+        let columns: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(columns.join(", "), super::count_columns());
     }
 
     #[test]

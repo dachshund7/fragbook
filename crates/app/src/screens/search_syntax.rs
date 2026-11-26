@@ -1,9 +1,9 @@
 //! The help on the search syntax: sections of examples, each with what it finds
 //!
 //! The rows of the fields come from [`Field::description`], so that a field added to the search
-//! shows here too.
+//! shows here too. The counts the scoreboard has share one row.
 
-use fragbook_core::search::{Class, DemoType, Field, Has};
+use fragbook_core::search::{Class, Count, DemoType, Field, Has};
 
 /// A section of the help
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,7 +70,12 @@ fn fields() -> Section {
                 map:!=pl_upward leaves out",
         rows: Field::ALL
             .into_iter()
-            .map(|field| row(format!("{}:", field.name()), field.description()))
+            .filter_map(|field| match field {
+                Field::Count(count) if count.is_scoreboard() => {
+                    (count == Count::Kills).then(scoreboard_counts)
+                }
+                field => Some(row(format!("{}:", field.name()), field.description())),
+            })
             .chain([
                 row(
                     DemoType::ALL
@@ -99,12 +104,27 @@ fn fields() -> Section {
     }
 }
 
+/// The counts the scoreboard has, in one row
+fn scoreboard_counts() -> Row {
+    row(
+        Count::ALL
+            .iter()
+            .filter(|count| count.is_scoreboard())
+            .map(|count| format!("{}:", count.name()))
+            .collect::<Vec<_>>()
+            .join(", "),
+        "A player's kills, deaths and so on, as the scoreboard counts them, e.g. kills:>=30 or \
+            ubers:2..5",
+    )
+}
+
 fn players() -> Section {
     Section {
         title: "Players",
-        description: "Only a demo's analysis knows its players and the classes they played, \
-                so the search can't tell for a demo that isn't analyzed yet. A class describes \
-                the player named beside it",
+        description: "Only a demo's analysis knows its players, what they played, did and said, \
+                so the search can't tell for a demo that isn't analyzed yet. A class, a count or \
+                chat describes the player named beside it, or in player:( … ) the player of the \
+                parentheses",
         rows: vec![
             row(
                 "player:76561197970669109 class:scout",
@@ -126,6 +146,23 @@ fn players() -> Section {
             ),
             row("client:me class:spy", "I played Spy"),
             row(
+                "client:me streak:>=10",
+                "I got 10 kills or more in one life",
+            ),
+            row(
+                "player:(class:sniper kills:>=30)",
+                "One player played Sniper and got 30 kills or more",
+            ),
+            row(
+                "class:sniper kills:>=30",
+                "Someone played Sniper, and someone, maybe another player, got 30 kills or more",
+            ),
+            row("player:x chat:gg", "x said gg in the chat"),
+            row(
+                "chat:(good game)",
+                "Someone said a line with both words; chat:good chat:game can be two lines",
+            ),
+            row(
                 "class:spy, -class:medic",
                 "Anyone played Spy; nobody played Medic",
             ),
@@ -144,7 +181,7 @@ fn players() -> Section {
 
 fn values() -> Section {
     Section {
-        title: "Dates, lengths and sizes",
+        title: "Dates, lengths, sizes and counts",
         description: "Each compares with <, <=, > and >=, and takes a range, a..b",
         rows: vec![
             row(
@@ -163,6 +200,10 @@ fn values() -> Section {
             row(
                 "size:56.2MB",
                 "What the details show as 56.2 MB; size:>100MB is larger",
+            ),
+            row(
+                "kills:>=30",
+                "30 kills or more; kills:20..30 is from 20 to 30",
             ),
         ],
     }

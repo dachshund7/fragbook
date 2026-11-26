@@ -876,3 +876,103 @@ fn test_warming_lists_what_was_analyzed_too() {
     assert_eq!(warm.len(), 1);
     assert!(warm[0].0.ends_with("a.dem"));
 }
+
+/// The summary, in which Watson killed Sherlock three times in a life, got 30 kills on the
+/// scoreboard and said "good game", and Sherlock, under the user ID he had before reconnecting,
+/// said "gg"
+fn summary_with_highlights() -> GameSummary {
+    use crate::demo::analyzer::{Highlight, HighlightEvent, HighlightPlayerSnapshot, Team};
+
+    let snapshot = |user_id: u16| HighlightPlayerSnapshot {
+        user_id: user_id.into(),
+        name: String::new(),
+        team: Team::Red,
+    };
+    let kill = || Highlight::Kill {
+        killer: snapshot(1),
+        assister: None,
+        victim: snapshot(2),
+        weapon: "knife".into(),
+        kill_icon: "backstab".into(),
+        streak: 0,
+        drop: false,
+        airshot: false,
+        feign: false,
+        victim_class: 8,
+        item: None,
+        weapon_id: 0,
+    };
+    let chat = |sender, text: &str| Highlight::ChatMessage {
+        sender: snapshot(sender),
+        text: text.into(),
+    };
+    let mut summary = summary();
+    summary.players[0].scoreboard.kills = 30;
+    summary
+        .aliases
+        .insert(UserId::from(5u16), UserId::from(2u16));
+    summary.highlights = [kill(), kill(), kill(), chat(1, "Good game"), chat(5, "gg")]
+        .into_iter()
+        .map(|event| HighlightEvent {
+            tick: 0u32.into(),
+            event,
+        })
+        .collect();
+    summary
+}
+
+#[test]
+fn test_what_the_players_did_and_said() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    let b = fixture.demo("b.dem");
+    fixture.scan();
+    fixture.set_parsed_as(&a, stamp(&a), &version(), summary_with_highlights());
+    fixture.set_parsed(&b, stamp(&b), &version());
+
+    for (query, found) in [
+        ("kills:30", vec!["a"]),
+        ("player:watson kills:>=30", vec!["a"]),
+        ("player:sherlock kills:>=30", vec![]),
+        ("player:(class:medic streak:3)", vec!["a"]),
+        ("chat:\"good game\"", vec!["a"]),
+        ("player:watson chat:good", vec!["a"]),
+        // Sherlock's line, under the user ID he had before
+        ("client:narcha chat:gg", vec!["a"]),
+        ("chat:(good gg)", vec![]),
+        ("-chat:good", vec!["b"]),
+        ("player:watson -kills:0", vec!["a"]),
+    ] {
+        assert_eq!(fixture.find(query), found, "{query}");
+    }
+
+    let player_texts = || -> i64 {
+        fixture
+            .library
+            .read(|connection| {
+                connection.query_row("SELECT count(*) FROM player_text", [], |row| row.get(0))
+            })
+            .unwrap()
+    };
+    assert_eq!(player_texts(), 2);
+
+    // A rename keeps them, and another analysis replaces them
+    let renamed = Path::new(&fixture.folder).join("renamed.dem");
+    fs::rename(&a, &renamed).unwrap();
+    let renamed = renamed.to_str().unwrap();
+    fixture.library.renamed(&a, renamed).recv().unwrap();
+    assert_eq!(fixture.find("chat:gg"), ["renamed"]);
+    fixture.set_parsed_as(
+        renamed,
+        stamp(renamed),
+        "another",
+        summary_with_highlights(),
+    );
+    assert_eq!(fixture.find("chat:gg"), ["renamed"]);
+    assert_eq!(player_texts(), 2);
+
+    // And a delete removes them
+    fs::remove_file(renamed).unwrap();
+    fixture.library.deleted(renamed).recv().unwrap();
+    assert_eq!(player_texts(), 0);
+}

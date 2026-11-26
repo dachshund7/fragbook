@@ -15,17 +15,19 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, TransactionBehavior, params};
 use tokio::sync::watch;
 
-use super::db::{self, ANALYZED, FAILED};
+use super::{
+    db::{self, ANALYZED, FAILED},
+    records::records,
+};
 use crate::{
     demo::{
-        DemoEvent, FileStamp, Fingerprint,
-        analyzer::{GameSummary, tick_seconds},
-        is_stv_header, read_demo_start, read_events_and_tags,
+        DemoEvent, FileStamp, Fingerprint, analyzer::GameSummary, is_stv_header, read_demo_start,
+        read_events_and_tags,
     },
-    search::fold,
+    search::Count,
 };
 
 /// What a writer is asked to do
@@ -424,33 +426,8 @@ fn parsed(
     // Of a SourceTV demo, the name of its relay, which isn't the server's (see `read_demo_start`)
     let hostname =
         Some(summary.server_name.as_str()).filter(|name| !summary.is_stv && !name.is_empty());
-    let tick_seconds = tick_seconds(summary.interval_per_tick);
-    // Prepared before the transaction, so that it's short
-    let players: Vec<_> = summary
-        .players
-        .iter()
-        .map(|player| {
-            let steam_id: i64 = player.steam_id.parse().unwrap_or_default();
-            let names: Vec<String> = player.names.iter().map(|name| fold(name)).collect();
-            let mut class_seconds = Vec::with_capacity(9 * 8);
-            for ticks in player.time_on_class {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "a count of ticks, far below 2^52"
-                )]
-                let seconds = ticks as f64 * tick_seconds;
-                class_seconds.extend_from_slice(&seconds.to_le_bytes());
-            }
-            let is_recorder = !summary.is_stv && player.user_id == summary.local_user_id;
-            (
-                steam_id,
-                player.name.clone(),
-                names.join("\n"),
-                class_seconds,
-                is_recorder,
-            )
-        })
-        .collect();
+    // Made before the transaction, so that it's short
+    let players = records(summary);
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Only for the file the row was read from: a demo that changed since is analyzed again, and
@@ -467,21 +444,35 @@ fn parsed(
     if updated == 0 {
         return Ok(false);
     }
+    // Their text goes with them, through the foreign key
     transaction.execute("DELETE FROM players WHERE demo = ?1", [path])?;
     {
-        let mut insert = transaction.prepare_cached(
-            "INSERT INTO players (demo, steam_id, name, names, class_seconds, is_recorder)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        for (steam_id, name, names, class_seconds, is_recorder) in &players {
-            insert.execute(params![
-                path,
-                steam_id,
-                name,
-                names,
-                class_seconds,
-                is_recorder
-            ])?;
+        let mut insert = transaction.prepare_cached(&format!(
+            "INSERT INTO players (demo, steam_id, name, names, class_seconds, is_recorder, {})
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, {})",
+            db::count_columns(),
+            (7..7 + Count::ALL.len())
+                .map(|n| format!("?{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))?;
+        let mut insert_text =
+            transaction.prepare_cached("INSERT INTO player_text (player, chat) VALUES (?1, ?2)")?;
+        for player in &players {
+            let mut values: Vec<&dyn ToSql> = vec![
+                &path,
+                &player.steam_id,
+                &player.name,
+                &player.names,
+                &player.class_seconds,
+                &player.is_recorder,
+            ];
+            values.extend(player.counts.iter().map(|count| count as &dyn ToSql));
+            insert.execute(values.as_slice())?;
+            if !player.chat.is_empty() {
+                let id = transaction.last_insert_rowid();
+                insert_text.execute(params![id, player.chat])?;
+            }
         }
     }
     transaction.commit()?;

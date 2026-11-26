@@ -195,6 +195,10 @@ impl std::ops::Not for Truth {
 
 /// What a query looks at beyond a demo's header and sidecar
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says on its own what else the library reads for a search"
+)]
 pub struct Needs {
     /// The players, from the demo's parse
     pub players: bool,
@@ -203,6 +207,8 @@ pub struct Needs {
     pub hostname: bool,
     /// Whether the demo was played, from the play history
     pub plays: bool,
+    /// What the players said, from the demo's parse, which a search reads only for `chat:`
+    pub chat: bool,
 }
 
 impl Needs {
@@ -239,6 +245,13 @@ enum Node {
     /// `player:( … )`: terms that are all about one player, as `player:(mad max)` is a player
     /// with both words in a name. Gone once bound.
     PlayerGroup(Box<Node>),
+    /// `chat:( … )`: terms that are all about one of a player's items of the field, as
+    /// `chat:(good game)` is a line with both words. Gone once bound.
+    ItemGroup(Field, Box<Node>),
+    /// True if some item of the field (a line of chat) of the player makes the node true. Terms
+    /// of the field inside it are about that item. Only inside [`Self::AnyPlayer`]; made by
+    /// [`bind`].
+    AnyItem(Field, Box<Node>),
 }
 
 impl Node {
@@ -251,12 +264,14 @@ impl Node {
                 needs.players = true;
                 node.add_needs(needs);
             }
+            Self::ItemGroup(field, node) | Self::AnyItem(field, node) => {
+                field.add_needs(needs);
+                node.add_needs(needs);
+            }
             Self::Term(term) => match (term.field, &term.test) {
-                (Field::Player | Field::Class, _) | (Field::Client, Test::SteamId(_)) => {
-                    needs.players = true;
-                }
+                (Field::Player, _) | (Field::Client, Test::SteamId(_)) => needs.players = true,
                 (Field::Server, _) => needs.hostname = true,
-                _ => (),
+                (field, _) => field.add_needs(needs),
             },
             Self::Not(node) | Self::Group(node) => node.add_needs(needs),
             Self::And(nodes) | Self::Or(nodes) => {
@@ -276,7 +291,9 @@ impl Node {
             Self::Not(node)
             | Self::AnyPlayer(node)
             | Self::Group(node)
-            | Self::PlayerGroup(node) => {
+            | Self::PlayerGroup(node)
+            | Self::ItemGroup(_, node)
+            | Self::AnyItem(_, node) => {
                 node.resolve_dates(now, zone);
             }
             Self::And(nodes) | Self::Or(nodes) => {
@@ -342,6 +359,8 @@ enum Kind {
     /// In bytes, written as `56.2MB`
     Size,
     Date,
+    /// A whole number of things
+    Count,
 }
 
 /// The fields a search can look into
@@ -353,29 +372,41 @@ pub enum Field {
     Client,
     Player,
     Class,
+    Chat,
     Tag,
     Event,
     Folder,
     Recorded,
     Length,
     Size,
+    Count(Count),
 }
 
 impl Field {
     /// Every field, in the order the help lists them
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13 + Count::ALL.len()] = [
         Self::Name,
         Self::Map,
         Self::Server,
         Self::Client,
         Self::Player,
         Self::Class,
+        Self::Chat,
         Self::Tag,
         Self::Event,
         Self::Folder,
         Self::Recorded,
         Self::Length,
         Self::Size,
+        Self::Count(Count::Kills),
+        Self::Count(Count::Deaths),
+        Self::Count(Count::Assists),
+        Self::Count(Count::Ubers),
+        Self::Count(Count::Headshots),
+        Self::Count(Count::Backstabs),
+        Self::Count(Count::Dominations),
+        Self::Count(Count::Airshots),
+        Self::Count(Count::Streak),
     ];
 
     /// The name typed before its colon
@@ -388,12 +419,14 @@ impl Field {
             Self::Client => "client",
             Self::Player => "player",
             Self::Class => "class",
+            Self::Chat => "chat",
             Self::Tag => "tag",
             Self::Event => "event",
             Self::Folder => "folder",
             Self::Recorded => "recorded",
             Self::Length => "length",
             Self::Size => "size",
+            Self::Count(count) => count.name(),
         }
     }
 
@@ -419,27 +452,143 @@ impl Field {
                 "Any player, by a name they had or by their SteamID, in any form, or their profile's address"
             }
             Self::Class => "A class a player played, e.g. class:medic",
+            Self::Chat => {
+                "What a player said in the chat, e.g. chat:gg; chat:(good game) is one line with both words"
+            }
             Self::Tag => "A tag",
             Self::Event => "The text of a bookmark or killstreak",
             Self::Folder => "The folder's label or path",
             Self::Recorded => "When it was recorded, e.g. recorded:2026-10 or recorded:-7d",
             Self::Length => "How long it plays, e.g. length:>20min or length:10:00..30:00",
             Self::Size => "The file's size, e.g. size:>100MB",
+            Self::Count(count) => count.description(),
         }
+    }
+
+    /// Whether it describes a player, as the `player:` or `client:` beside it names them (see
+    /// [`bind`]), rather than the demo
+    #[must_use]
+    pub fn is_attribute(self) -> bool {
+        match self {
+            Self::Class | Self::Chat | Self::Count(_) => true,
+            Self::Name
+            | Self::Map
+            | Self::Server
+            | Self::Client
+            | Self::Player
+            | Self::Tag
+            | Self::Event
+            | Self::Folder
+            | Self::Recorded
+            | Self::Length
+            | Self::Size => false,
+        }
+    }
+
+    /// Whether its values are about items a player has several of, lines of chat, so that its
+    /// parentheses are one item: `chat:(good game)` is a line with both words
+    fn has_items(self) -> bool {
+        self == Self::Chat
+    }
+
+    /// What a search with a term of the field needs of a demo
+    fn add_needs(self, needs: &mut Needs) {
+        needs.players |= self.is_attribute();
+        needs.chat |= self == Self::Chat;
     }
 
     fn kind(self) -> Kind {
         match self {
-            Self::Name | Self::Map | Self::Server | Self::Tag | Self::Event | Self::Folder => {
-                Kind::Text
-            }
+            Self::Name
+            | Self::Map
+            | Self::Server
+            | Self::Tag
+            | Self::Event
+            | Self::Folder
+            | Self::Chat => Kind::Text,
             // A name in the header, or the SteamID of the player who recorded the demo
             Self::Client | Self::Player => Kind::Player,
             Self::Class => Kind::Class,
             Self::Recorded => Kind::Date,
             Self::Length => Kind::Duration,
             Self::Size => Kind::Size,
+            Self::Count(_) => Kind::Count,
         }
+    }
+}
+
+/// What a player did that a search counts, as `kills:>=30` does
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Count {
+    Kills,
+    Deaths,
+    Assists,
+    Ubers,
+    Headshots,
+    Backstabs,
+    Dominations,
+    Airshots,
+    Streak,
+}
+
+impl Count {
+    /// Every count, in the order of [`Self::index`]
+    pub const ALL: [Self; 9] = [
+        Self::Kills,
+        Self::Deaths,
+        Self::Assists,
+        Self::Ubers,
+        Self::Headshots,
+        Self::Backstabs,
+        Self::Dominations,
+        Self::Airshots,
+        Self::Streak,
+    ];
+
+    /// The field's name, which is also the library's column
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Kills => "kills",
+            Self::Deaths => "deaths",
+            Self::Assists => "assists",
+            Self::Ubers => "ubers",
+            Self::Headshots => "headshots",
+            Self::Backstabs => "backstabs",
+            Self::Dominations => "dominations",
+            Self::Airshots => "airshots",
+            Self::Streak => "streak",
+        }
+    }
+
+    /// What it counts, for the help on the syntax
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Kills => "A player's kills, as the scoreboard counts them, e.g. kills:>=30",
+            Self::Deaths => "A player's deaths, as the scoreboard counts them",
+            Self::Assists => "A player's assists, as the scoreboard counts them",
+            Self::Ubers => "A player's ÜberCharges, as the scoreboard counts them",
+            Self::Headshots => "A player's headshots, as the scoreboard counts them",
+            Self::Backstabs => "A player's backstabs, as the scoreboard counts them",
+            Self::Dominations => "A player's dominations, as the scoreboard counts them",
+            Self::Airshots => {
+                "A player's hits with a rocket, grenade or crossbow bolt on an enemy blast jumping; in a POV demo, the recorder's only"
+            }
+            Self::Streak => "The most kills a player made in one life, e.g. streak:>=10",
+        }
+    }
+
+    /// Whether the scoreboard has it, as the details page shows it
+    #[must_use]
+    pub fn is_scoreboard(self) -> bool {
+        !matches!(self, Self::Airshots | Self::Streak)
+    }
+
+    /// Its index in [`Self::ALL`], and in `Player::counts`
+    #[must_use]
+    pub fn index(self) -> usize {
+        self as usize
     }
 }
 
@@ -619,6 +768,7 @@ pub enum ProblemKind {
     NotALength(Field),
     NotASize(Field),
     NotAClass(String),
+    NotACount(Field),
     CantCompare(Field),
     ReversedRange,
     UnknownHas(String),
@@ -650,6 +800,7 @@ impl Problem {
             | K::NotALength(_)
             | K::NotASize(_)
             | K::NotAClass(_)
+            | K::NotACount(_)
             | K::CantCompare(_)
             | K::ReversedRange
             | K::UnknownHas(_)
@@ -685,6 +836,10 @@ impl Problem {
             ),
             K::NotAClass(value) => format!(
                 "class:{value} isn't a class; class: takes scout, soldier, pyro, demoman, heavy, engineer, medic, sniper or spy"
+            ),
+            K::NotACount(field) => format!(
+                "{0} takes a number, e.g. {0}>=20 or {0}10..20",
+                name(field)
             ),
             K::CantCompare(field) => {
                 format!("{} can't be compared with < or >", name(field))

@@ -1,6 +1,6 @@
 //! Whether a demo matches a query
 
-use super::{DemoType, Field, Has, Node, Term, Test, Truth};
+use super::{Count, DemoType, Field, Has, Node, Term, Test, Truth};
 use crate::demo::analyzer::MIN_CLASS_SECONDS;
 
 /// What a query looks at in a demo, borrowed from wherever the demo is kept. The text is folded,
@@ -46,23 +46,38 @@ pub struct Player<'a> {
     pub class_seconds: [f64; 9],
     /// Whether they recorded the demo
     pub is_recorder: bool,
+    /// What they did, by [`Count::index`]
+    pub counts: [u32; Count::ALL.len()],
+    /// The lines they said in the chat, folded, one per line, so that a folded value, which has
+    /// no line break, is found within one
+    pub chat: &'a str,
+}
+
+/// What the terms inside the nodes around a node are about
+#[derive(Clone, Copy, Default)]
+struct Scope<'p, 'a> {
+    /// Inside a [`Node::AnyPlayer`]
+    player: Option<&'p Player<'a>>,
+    /// Inside a [`Node::AnyItem`]: the player's item, a line of their chat
+    item: Option<&'a str>,
 }
 
 pub(super) fn matches(node: &Node, demo: &Candidate) -> Truth {
-    eval(node, demo, None)
+    eval(node, demo, Scope::default())
 }
 
-/// Whether `node` holds for `demo`, and for `player`, inside a [`Node::AnyPlayer`]. Terms about
-/// players, and about the server's name where the header only has its address, are unknown for
-/// a demo that hasn't been analyzed, and AND, OR and NOT treat unknown as Kleene's logic does.
-fn eval(node: &Node, demo: &Candidate, player: Option<&Player>) -> Truth {
+/// Whether `node` holds for `demo`, and for the player and item in `scope`. Terms about players,
+/// and about the server's name where the header only has its address, are unknown for a demo that
+/// hasn't been analyzed, and AND, OR and NOT treat unknown as Kleene's logic does.
+fn eval<'a>(node: &Node, demo: &Candidate<'a>, scope: Scope<'_, 'a>) -> Truth {
+    let player = scope.player;
     match node {
         Node::All => Truth::True,
         Node::Word(word) => demo_text(demo)
             .any(|text| text.contains(word.as_str()))
             .into(),
         Node::SteamId(id) => player.is_some_and(|player| player.steam_id == *id).into(),
-        Node::Term(term) => eval_term(term, demo, player),
+        Node::Term(term) => eval_term(term, demo, scope),
         Node::Has(has) => match has {
             Has::Tags => !demo.tags.is_empty(),
             Has::Events => !demo.bookmarks.is_empty() || !demo.killstreaks.is_empty(),
@@ -76,16 +91,46 @@ fn eval(node: &Node, demo: &Candidate, player: Option<&Player>) -> Truth {
             DemoType::Stv => demo.is_stv,
         }
         .into(),
-        Node::Not(node) => !eval(node, demo, player),
-        Node::And(nodes) => Truth::all(nodes.iter().map(|node| eval(node, demo, player))),
-        Node::Or(nodes) => Truth::any(nodes.iter().map(|node| eval(node, demo, player))),
+        Node::Not(node) => !eval(node, demo, scope),
+        Node::And(nodes) => Truth::all(nodes.iter().map(|node| eval(node, demo, scope))),
+        Node::Or(nodes) => Truth::any(nodes.iter().map(|node| eval(node, demo, scope))),
         Node::AnyPlayer(node) => demo.players.map_or(Truth::Unknown, |players| {
-            Truth::any(players.iter().map(|player| eval(node, demo, Some(player))))
+            Truth::any(players.iter().map(|player| {
+                let scope = Scope {
+                    player: Some(player),
+                    item: None,
+                };
+                eval(node, demo, scope)
+            }))
         }),
+        Node::AnyItem(field, node) => {
+            let Some(player) = player else {
+                return Truth::False;
+            };
+            Truth::any(items(*field, player).map(|item| {
+                let scope = Scope {
+                    item: Some(item),
+                    ..scope
+                };
+                eval(node, demo, scope)
+            }))
+        }
         Node::IsRecorder => player.is_some_and(|player| player.is_recorder).into(),
         // Gone once bound
-        Node::Group(node) | Node::PlayerGroup(node) => eval(node, demo, player),
+        Node::Group(node) | Node::PlayerGroup(node) | Node::ItemGroup(_, node) => {
+            eval(node, demo, scope)
+        }
     }
+}
+
+/// The items of the field that `player` has: the lines they said
+fn items<'a>(field: Field, player: &Player<'a>) -> impl Iterator<Item = &'a str> {
+    let text = match field {
+        Field::Chat => player.chat,
+        _ => "",
+    };
+    // An empty text has no lines, rather than an empty one
+    text.split('\n').filter(move |_| !text.is_empty())
 }
 
 /// The text a word is looked for in: the demo's own, not its players'
@@ -107,7 +152,8 @@ fn text_matches<'a>(test: &Test, mut values: impl Iterator<Item = &'a str>) -> b
     }
 }
 
-fn eval_term(term: &Term, demo: &Candidate, player: Option<&Player>) -> Truth {
+fn eval_term(term: &Term, demo: &Candidate, scope: Scope) -> Truth {
+    let player = scope.player;
     let number = |n: i64| match &term.test {
         Test::Numbers(range) => range.contains(n),
         Test::Dates(range) => range.contains(n),
@@ -156,6 +202,16 @@ fn eval_term(term: &Term, demo: &Candidate, player: Option<&Player>) -> Truth {
                 .get(class.index())
                 .is_some_and(|&seconds| seconds > MIN_CLASS_SECONDS),
             _ => false,
+        }),
+        // A line of the player's, which `bind` makes sure this is inside
+        Field::Chat => scope
+            .item
+            .is_some_and(|line| text_matches(&term.test, [line].into_iter())),
+        Field::Count(count) => player.is_some_and(|player| {
+            player
+                .counts
+                .get(count.index())
+                .is_some_and(|&n| number(i64::from(n)))
         }),
     };
     truth.into()

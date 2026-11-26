@@ -2,7 +2,7 @@
 
 #![expect(clippy::indexing_slicing, reason = "tests index what they just built")]
 
-use super::{Candidate, Player, ProblemKind, Query, Truth, fold};
+use super::{Candidate, Count, Field, Player, ProblemKind, Query, Truth, fold};
 
 /// A demo to match, with what tests set
 #[derive(Clone, Default)]
@@ -31,6 +31,24 @@ struct TestPlayer {
     names: Vec<String>,
     class_seconds: [f64; 9],
     is_recorder: bool,
+    counts: [u32; Count::ALL.len()],
+    /// Folded lines, one per line
+    chat: String,
+}
+
+impl TestPlayer {
+    /// The player, with these counts and lines of chat
+    fn did(mut self, counts: &[(Count, u32)], chat: &[&str]) -> Self {
+        for &(count, n) in counts {
+            self.counts[count.index()] = n;
+        }
+        self.chat = chat
+            .iter()
+            .map(|line| fold(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self
+    }
 }
 
 const SHERLOCK: u64 = 76_561_197_970_669_109;
@@ -46,7 +64,7 @@ fn player(steam_id: u64, name: &str, classes: &[(usize, f64)]) -> TestPlayer {
         steam_id,
         names: vec![fold(name)],
         class_seconds,
-        is_recorder: false,
+        ..TestPlayer::default()
     }
 }
 
@@ -56,9 +74,18 @@ const SOLDIER: usize = 2;
 const MEDIC: usize = 4;
 const SPY: usize = 7;
 
-/// A POV demo recorded by Sherlock, playing Spy, with Watson as Medic and Moriarty as Scout
+/// A POV demo recorded by Sherlock, playing Spy, with Watson as Medic and Moriarty as Scout.
+/// Sherlock got 25 kills and a streak of 8, Watson 7 ubers, and Moriarty 31 kills and a streak of
+/// 12. Watson said "good luck" and Moriarty "game on".
 fn pov() -> Demo {
-    let mut sherlock = player(SHERLOCK, "Sherlock", &[(SPY, 1200.0), (SCOUT, 0.5)]);
+    let mut sherlock = player(SHERLOCK, "Sherlock", &[(SPY, 1200.0), (SCOUT, 0.5)]).did(
+        &[
+            (Count::Kills, 25),
+            (Count::Streak, 8),
+            (Count::Backstabs, 6),
+        ],
+        &["gl hf"],
+    );
     sherlock.is_recorder = true;
     sherlock.names.push(fold("Sherlock (2)"));
     Demo {
@@ -76,8 +103,12 @@ fn pov() -> Demo {
         size: 56_200_000,
         players: Some(vec![
             sherlock,
-            player(WATSON, "Dr. Watson", &[(MEDIC, 1500.0)]),
-            player(MORIARTY, "Moriarty", &[(SCOUT, 900.0), (SOLDIER, 300.0)]),
+            player(WATSON, "Dr. Watson", &[(MEDIC, 1500.0)]).did(
+                &[(Count::Ubers, 7), (Count::Kills, 3)],
+                &["Good luck", "nice shot"],
+            ),
+            player(MORIARTY, "Moriarty", &[(SCOUT, 900.0), (SOLDIER, 300.0)])
+                .did(&[(Count::Kills, 31), (Count::Streak, 12)], &["game on"]),
             player(0, "BOT Gentlemanne", &[(SPY, 10.0)]),
         ]),
         ..Demo::default()
@@ -85,7 +116,7 @@ fn pov() -> Demo {
 }
 
 /// A SourceTV demo with Watson as Scout and Moriarty as Medic, which the POV demo's recorder
-/// isn't in
+/// isn't in. Watson got 30 kills and said "good game".
 fn stv() -> Demo {
     Demo {
         name: "20251026-214229-pl_borneo".into(),
@@ -101,7 +132,7 @@ fn stv() -> Demo {
         is_stv: true,
         played: true,
         players: Some(vec![
-            player(WATSON, "Watson", &[(SCOUT, 1500.0)]),
+            player(WATSON, "Watson", &[(SCOUT, 1500.0)]).did(&[(Count::Kills, 30)], &["good game"]),
             player(MORIARTY, "Moriarty", &[(MEDIC, 1600.0)]),
         ]),
         ..Demo::default()
@@ -137,6 +168,8 @@ fn truth(query: &str, demo: &Demo) -> Truth {
                 names: &player.names,
                 class_seconds: player.class_seconds,
                 is_recorder: player.is_recorder,
+                counts: player.counts,
+                chat: &player.chat,
             })
             .collect()
     });
@@ -637,12 +670,168 @@ fn test_highlights() {
     );
 }
 
+#[test]
+fn test_counts() {
+    assert_eq!(which("kills:31"), [true, false, false]);
+    assert_eq!(which("kills:=30"), [false, true, false]);
+    assert_eq!(which("kills:>=30"), [true, true, false]);
+    assert_eq!(which("kills:>30"), [true, false, false]);
+    assert_eq!(which("kills:26..30"), [false, true, false]);
+    assert_eq!(which("kills:..3"), [true, true, false]);
+    assert_eq!(which("ubers:>0"), [true, false, false]);
+    assert_eq!(which("STREAK:>=10"), [true, false, false]);
+    // Nobody got more than 31
+    assert_eq!(which("-kills:>31"), [true, true, false]);
+    // As for every field, `!=` leaves out: neither demo is without a player with no kills
+    assert_eq!(which("kills:!=0"), [false, false, false]);
+    assert_eq!(which("-kills:0"), [false, false, false]);
+    assert!(Query::parse("kills:>3").needs().players);
+    assert!(!Query::parse("kills:>3").needs().chat);
+    assert!(unknown_unparsed("kills:>3"));
+    assert!(unknown_unparsed("-kills:>3"));
+}
+
+#[test]
+fn test_counts_bind_to_the_player_beside_them() {
+    assert_eq!(which("player:moriarty kills:>30"), [true, false, false]);
+    assert_eq!(which("player:watson kills:>=30"), [false, true, false]);
+    assert_eq!(which("client:sherlock streak:>=8"), [true, false, false]);
+    assert_eq!(which("client:sherlock streak:>8"), [false, false, false]);
+    assert_eq!(which("player:sherlock -backstabs:0"), [true, false, false]);
+    // Each about anyone at the top, so two players can make it
+    assert_eq!(which("class:medic kills:>30"), [true, false, false]);
+    // But one player inside player:( … )
+    assert_eq!(
+        which("player:(class:medic kills:>30)"),
+        [false, false, false]
+    );
+    assert_eq!(
+        which("player:(class:scout kills:>=30)"),
+        [true, true, false]
+    );
+    assert_eq!(
+        which("player:(class:scout kills:>30)"),
+        [true, false, false]
+    );
+    assert_eq!(
+        which("player:(moriarty class:scout kills:>30)"),
+        [true, false, false]
+    );
+    assert_eq!(
+        which("player:(class:(spy OR medic) ubers:>5)"),
+        [true, false, false]
+    );
+    // What's beside player:( … ) is about that player too
+    assert_eq!(
+        which("player:(class:medic -ubers:0) class:spy"),
+        [false, false, false]
+    );
+    assert_eq!(
+        which("player:(class:medic -ubers:0) kills:3"),
+        [true, false, false]
+    );
+    assert!(!Query::parse("player:(class:spy kills:>3)").has_errors());
+}
+
+#[test]
+fn test_chat() {
+    assert_eq!(which("chat:gg"), [false, false, false]);
+    assert_eq!(which("chat:\"gl hf\""), [true, false, false]);
+    assert_eq!(which("chat:luck"), [true, false, false]);
+    assert_eq!(which("chat:=\"good game\""), [false, true, false]);
+    assert_eq!(which("chat:=good"), [false, false, false]);
+    // Folded, as typed
+    assert_eq!(which("chat:GOOD"), [true, true, false]);
+    // Who said it
+    assert_eq!(which("player:watson chat:luck"), [true, false, false]);
+    assert_eq!(which("player:moriarty chat:luck"), [false, false, false]);
+    assert_eq!(which("client:sherlock chat:gl"), [true, false, false]);
+    // One line, or maybe two, by two players
+    assert_eq!(which("chat:(good game)"), [false, true, false]);
+    assert_eq!(which("chat:good chat:game"), [true, true, false]);
+    assert_eq!(which("chat:(good -game)"), [true, false, false]);
+    assert_eq!(which("chat:((good OR nice) shot)"), [true, false, false]);
+    assert_eq!(which("chat:((good OR nice) game)"), [false, true, false]);
+    // A player who said both, in two lines
+    assert_eq!(
+        which("player:(watson chat:good chat:shot)"),
+        [true, false, false]
+    );
+    assert_eq!(
+        which("player:(watson chat:(good shot))"),
+        [false, false, false]
+    );
+    // Nobody said it
+    assert_eq!(which("-chat:luck"), [false, true, false]);
+    assert!(Query::parse("chat:x").needs().chat);
+    assert!(Query::parse("player:(x chat:y)").needs().chat);
+    assert!(Query::parse("chat:x").needs().analysis());
+    assert!(unknown_unparsed("chat:x"));
+    assert!(unknown_unparsed("-chat:(x y)"));
+}
+
+#[test]
+fn test_fields_in_player_parentheses() {
+    // Only the ones about a player
+    assert_eq!(
+        problems("player:(x map:upward)"),
+        [ProblemKind::FieldInGroup]
+    );
+    assert_eq!(problems("player:(x has:tags)"), [ProblemKind::FieldInGroup]);
+    assert_eq!(problems("class:(spy kills:3)"), [ProblemKind::FieldInGroup]);
+    assert_eq!(problems("chat:(gg class:spy)"), [ProblemKind::FieldInGroup]);
+    // Their parentheses take their own field, there too
+    assert_eq!(
+        super::group_at("player:(x class:(sp", 18),
+        Some(Field::Class)
+    );
+    assert_eq!(super::group_at("player:(x chat:(go", 17), Some(Field::Chat));
+    assert_eq!(super::group_at("player:(x (wat", 13), Some(Field::Player));
+    // And not elsewhere
+    assert_eq!(super::group_at("map:(x class:(sp", 15), Some(Field::Map));
+}
+
+#[test]
+fn test_count_errors() {
+    for (query, kind) in [
+        (
+            "kills:abc",
+            ProblemKind::NotACount(Field::Count(Count::Kills)),
+        ),
+        (
+            "kills:1.5",
+            ProblemKind::NotACount(Field::Count(Count::Kills)),
+        ),
+        (
+            "kills:-1",
+            ProblemKind::NotACount(Field::Count(Count::Kills)),
+        ),
+        (
+            "kills:>5..9",
+            ProblemKind::NotACount(Field::Count(Count::Kills)),
+        ),
+        ("streak:9..5", ProblemKind::ReversedRange),
+        ("chat:<x", ProblemKind::CantCompare(Field::Chat)),
+    ] {
+        // Before more text, so that a range isn't one being typed
+        let query = format!("{query} upward");
+        assert_eq!(problems(&query), [kind], "{query}");
+        assert_eq!(which(&query), [false, false, false], "{query}");
+    }
+    // A value still being typed is left out
+    assert!(!Query::parse("upward kills:>").has_errors());
+    assert_eq!(which("upward kills:>"), [true, false, false]);
+    // A range whose end is being typed reads as open
+    assert_eq!(which("streak:9..5"), [true, false, false]);
+    assert_eq!(problems("kills:1"), Vec::<ProblemKind>::new());
+}
+
 /// Random text from a small alphabet of what the syntax treats specially, as `fragbook-app`'s
 /// property tests make it
 fn random_text(count: usize) -> Vec<String> {
-    const ALPHABET: [&str; 24] = [
+    const ALPHABET: [&str; 26] = [
         " ", "\"", "\\", ":", "!", "-", "(", ")", "=", "<", ">", ".", "OR", "AND", "NOT", "map",
-        "class", "player", "é", "\u{301}", "€", "😀", "\t", "1",
+        "class", "player", "chat", "kills", "é", "\u{301}", "€", "😀", "\t", "1",
     ];
     let mut rng = fastrand::Rng::with_seed(0x005e_a7c4);
     (0..count)

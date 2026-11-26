@@ -17,6 +17,7 @@
 //!   look at `PRAGMA data_version` sees another's.
 
 mod db;
+mod records;
 mod scan;
 mod writer;
 
@@ -43,7 +44,7 @@ use crate::{
         compare_demos_by, error::Result,
     },
     plays::PlayStats,
-    search::{Candidate, Player, Query, Truth, fold},
+    search::{Candidate, Count, Player, Query, Truth, fold},
 };
 
 /// How many demos a scan has the writer read in one go
@@ -277,7 +278,7 @@ impl Library {
             let transaction = connection.transaction()?;
             let rows = demo_rows(&transaction, version)?;
             let players = if needs.players && !errors {
-                player_rows(&transaction)?
+                player_rows(&transaction, needs.chat)?
             } else {
                 HashMap::new()
             };
@@ -654,14 +655,33 @@ struct PlayerRow {
     names: Vec<String>,
     class_seconds: [f64; 9],
     is_recorder: bool,
+    counts: [u32; Count::ALL.len()],
+    /// Folded lines, one per line; empty unless the search reads the chat
+    chat: String,
 }
 
-/// Every player of the library, by the path of their demo
-fn player_rows(connection: &Connection) -> rusqlite::Result<HashMap<String, Vec<PlayerRow>>> {
-    let mut statement = connection
-        .prepare_cached("SELECT demo, steam_id, names, class_seconds, is_recorder FROM players")?;
+/// Every player of the library, by the path of their demo, with what they said if `chat`
+fn player_rows(
+    connection: &Connection,
+    chat: bool,
+) -> rusqlite::Result<HashMap<String, Vec<PlayerRow>>> {
+    let columns = format!(
+        "demo, steam_id, names, class_seconds, is_recorder, {}",
+        db::count_columns()
+    );
+    // The text is read only for a search of it, which is all `player_text` is apart for
+    let sql = if chat {
+        format!(
+            "SELECT {columns}, coalesce(player_text.chat, '') FROM players
+            LEFT JOIN player_text ON player_text.player = players.id"
+        )
+    } else {
+        format!("SELECT {columns} FROM players")
+    };
+    let mut statement = connection.prepare_cached(&sql)?;
     let mut rows = statement.query([])?;
     let mut players: HashMap<String, Vec<PlayerRow>> = HashMap::new();
+    let first_count = 5;
     while let Some(row) = rows.next()? {
         let steam_id: i64 = row.get(1)?;
         let names: String = row.get(2)?;
@@ -671,11 +691,22 @@ fn player_rows(connection: &Connection) -> rusqlite::Result<HashMap<String, Vec<
         for (seconds, chunk) in class_seconds.iter_mut().zip(chunks) {
             *seconds = f64::from_le_bytes(*chunk);
         }
+        let mut counts = [0; Count::ALL.len()];
+        for (index, count) in counts.iter_mut().enumerate() {
+            let value: i64 = row.get(first_count + index)?;
+            *count = u32::try_from(value).unwrap_or_default();
+        }
         players.entry(row.get(0)?).or_default().push(PlayerRow {
             steam_id: u64::try_from(steam_id).unwrap_or_default(),
             names: names.split('\n').map(str::to_owned).collect(),
             class_seconds,
             is_recorder: row.get(4)?,
+            counts,
+            chat: if chat {
+                row.get(first_count + Count::ALL.len())?
+            } else {
+                String::new()
+            },
         });
     }
     Ok(players)
@@ -713,6 +744,8 @@ impl DemoRow {
                 names: &player.names,
                 class_seconds: player.class_seconds,
                 is_recorder: player.is_recorder,
+                counts: player.counts,
+                chat: &player.chat,
             })
             .collect();
         // A failed parse knows no more than none, but for the players an earlier parse found,

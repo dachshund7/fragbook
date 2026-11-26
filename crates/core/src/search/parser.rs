@@ -7,8 +7,10 @@
 //! term   := field ':' op? value | field ':' '(' or ')'? | ('has' | 'type') ':' name | value
 //! ```
 //!
-//! In a field's parentheses, each bare value takes the field. NOT binds tighter than AND, and AND
-//! than OR. Whatever doesn't parse is left out or searched as text, as a search box is typed into.
+//! In a field's parentheses, each bare value takes the field. In `player:`'s, the fields that
+//! describe a player may go too, as in `player:(x class:spy)`; other fields can't go in a field's
+//! parentheses. NOT binds tighter than AND, and AND than OR. Whatever doesn't parse is left out or
+//! searched as text, as a search box is typed into.
 
 use std::ops::Range;
 
@@ -111,14 +113,16 @@ pub struct TypedTerm<'a> {
 }
 
 /// The field of the parentheses that the byte offset `at` of `text` is in, whose bare values take
-/// it, as `class:` is for the end of `class:(scout OR `. A field's name before parentheses inside
-/// another field's is an error to the parser, which keeps the outer field, and so does this.
+/// it, as `class:` is for the end of `class:(scout OR `. In `player:`'s parentheses, a field that
+/// describes a player has parentheses of its own, as in `player:(x class:(`. Another field's name
+/// before parentheses inside a field's is an error to the parser, which keeps the outer field, and
+/// so does this.
 #[must_use]
 pub fn group_at(text: &str, at: usize) -> Option<Field> {
     // Each pair of parentheses open before `at`, innermost last, with its field
     let mut groups: Vec<Option<Field>> = Vec::new();
     // The field of a word that's a field's name and its colon alone, just before
-    let mut named = None;
+    let mut named: Option<Field> = None;
     for Spanned { token, span } in tokens(text) {
         if span.end > at {
             break;
@@ -126,7 +130,10 @@ pub fn group_at(text: &str, at: usize) -> Option<Field> {
         match &token {
             Token::Open => {
                 let outer = groups.last().copied().flatten();
-                groups.push(outer.or(named));
+                groups.push(match (outer, named) {
+                    (Some(Field::Player), Some(named)) if named.is_attribute() => Some(named),
+                    (outer, named) => outer.or(named),
+                });
             }
             Token::Close => {
                 groups.pop();
@@ -326,6 +333,9 @@ impl Parser {
         }
         match (field, node) {
             (Some(Field::Player), node) if node != Node::All => Node::PlayerGroup(Box::new(node)),
+            (Some(field), node) if field.has_items() && node != Node::All => {
+                Node::ItemGroup(field, Box::new(node))
+            }
             (_, node @ Node::And(_)) => Node::Group(Box::new(node)),
             (_, node) => node,
         }
@@ -353,7 +363,10 @@ impl Parser {
         let value = word.after(name.len() + 1);
 
         if let Some(known) = Name::parse(name) {
-            if group_field.is_some() {
+            // In `player:( … )`, a field that describes the player is about them
+            let in_player = matches!(known, Name::Field(field) if field.is_attribute())
+                && group_field == Some(Field::Player);
+            if group_field.is_some() && !in_player {
                 self.problem(span, ProblemKind::FieldInGroup);
                 return Node::All;
             }

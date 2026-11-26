@@ -17,9 +17,13 @@ Linux and GNOME.
 - A new search language: words side by side all match, `OR` takes either, `-` or `NOT` leaves
   out, and parentheses group, as in `map:upward OR map:badwater -tag:scrim`. Its fields are
   `name:`, `map:`, `server:`, `client:`, `player:` (anyone in the demo, by any name they had or by
-  SteamID), `class:` (with a `player:`, the class that player played), `tag:`, `event:`,
-  `folder:`, `recorded:` (`recorded:2026`, `recorded:-30d`, `recorded:<2026-06`), `length:`
-  (`length:>20min`), `size:`, `type:` and `has:`. The search field completes names and values,
+  SteamID), `class:` (with a `player:`, the class that player played), `chat:` (what a player
+  said), `tag:`, `event:`, `folder:`, `recorded:` (`recorded:2026`, `recorded:-30d`,
+  `recorded:<2026-06`), `length:` (`length:>20min`), `size:`, `type:` and `has:`, and the counts
+  `kills:`, `deaths:`, `assists:`, `ubers:`, `headshots:`, `backstabs:`, `dominations:`,
+  `airshots:` and `streak:` (the most kills in one life), as in `client:me streak:>=10`. In
+  `player:( … )`, which is one player, they're all about that player:
+  `player:(class:sniper kills:>=30)`. The search field completes names and values,
   colors what it reads as syntax, says what's wrong with a search, with "did you mean" for a
   mistyped field, and Search Syntax explains it all
 - Keys for the library: Ctrl+F puts the cursor in the search, Ctrl+A selects the search's text

@@ -161,7 +161,10 @@ impl KnownValues {
                     )
                 })
                 .collect(),
-            Field::Recorded | Field::Length | Field::Size => Vec::new(),
+            // Nothing to pick from: what people said, and numbers
+            Field::Recorded | Field::Length | Field::Size | Field::Chat | Field::Count(_) => {
+                Vec::new()
+            }
         }
     }
 
@@ -326,7 +329,10 @@ fn complete_name(typed: &str, complete: impl Fn(&str) -> (String, usize)) -> Vec
 #[cfg(test)]
 #[expect(clippy::indexing_slicing, reason = "a test that indexes wrongly fails")]
 mod tests {
-    use fragbook_core::library::{self, KnownPlayer};
+    use fragbook_core::{
+        library::{self, KnownPlayer},
+        search::Field,
+    };
 
     use super::{KnownValues, MAX_SUGGESTIONS, Suggestion, suggest};
     use crate::{tests::random_text, text};
@@ -368,10 +374,11 @@ mod tests {
     fn test_names() {
         assert_eq!(labels("pla", None), ["player:"]);
         assert_eq!(labels("PLA", None), ["player:"]);
-        assert_eq!(labels("as", None), ["class:", "has:"]);
-        // Every name for a word not begun
-        assert_eq!(labels("", None).len(), 14);
-        assert_eq!(labels("map:x ", None).len(), 14);
+        assert_eq!(labels("as", None), ["class:", "assists:", "has:"]);
+        // Every name for a word not begun: the fields, has and type
+        let every = Field::ALL.len() + 2;
+        assert_eq!(labels("", None).len(), every);
+        assert_eq!(labels("map:x ", None).len(), every);
         // After a minus or NOT, which stay
         let suggestions = suggest("-ma", None, &known());
         assert_eq!(suggestions[0].query, "-map:");

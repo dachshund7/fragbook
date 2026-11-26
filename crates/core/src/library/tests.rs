@@ -528,6 +528,36 @@ fn test_a_parse_failed_by_another_version_is_still_to_come() {
     assert_eq!((result.unanalyzed, result.failed), (1, 0));
 }
 
+/// A parse that fails by this version leaves the players an earlier one found, so every search
+/// knows the demo as analyzed, whether or not it reads the players
+#[test]
+fn test_a_failed_parse_keeps_what_an_earlier_one_found() {
+    let fixture = Fixture::new();
+    // A POV demo whose start doesn't name the server, nor did its parse
+    let a = fixture.demo("a.dem");
+    fixture.scan();
+    let nameless = GameSummary {
+        server_name: String::new(),
+        ..summary()
+    };
+    fixture.set_parsed_as(&a, stamp(&a), "older", nameless);
+    fixture
+        .library
+        .set_failed(Path::new(&a), stamp(&a), version())
+        .recv()
+        .unwrap();
+
+    assert_eq!(fixture.find("player:watson"), ["a"]);
+    for query in ["player:moriarty", "server:seattle"] {
+        let result = fixture.search(query);
+        assert_eq!(
+            (result.hits.len(), result.unanalyzed, result.failed),
+            (0, 0, 0),
+            "{query}"
+        );
+    }
+}
+
 #[test]
 fn test_renames_and_deletes() {
     let fixture = Fixture::new();

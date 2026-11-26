@@ -585,6 +585,10 @@ struct DemoRow {
     /// parse the demo again: what [`Library::is_analyzed`] asks for, and the opposite of what
     /// [`Library::to_analyze`] does
     analysis_is_final: bool,
+    /// Whether the library has players of the demo, which a parse by this version that failed
+    /// leaves as an earlier one found them: a search that doesn't read the players knows the
+    /// demo as one that does
+    has_players: bool,
     hostname: Option<String>,
 }
 
@@ -593,7 +597,8 @@ fn demo_rows(connection: &Connection, version: &str) -> rusqlite::Result<Vec<Dem
     let mut statement = connection.prepare_cached(
         "SELECT path, folder, mtime_ns, size, name, server, client, map, playback_time, num_ticks,
             is_stv, events, tags, analysis, hostname, fingerprint,
-            analysis IS NOT NULL AND analysis_version IS ?1
+            analysis IS NOT NULL AND analysis_version IS ?1,
+            EXISTS (SELECT 1 FROM players WHERE players.demo = demos.path)
         FROM demos",
     )?;
     let rows = statement.query_map([version], |row| {
@@ -635,6 +640,7 @@ fn demo_rows(connection: &Connection, version: &str) -> rusqlite::Result<Vec<Dem
                 .and_then(Fingerprint::from_bytes),
             analysis: row.get(13)?,
             analysis_is_final: row.get(16)?,
+            has_players: row.get(17)?,
             hostname: row.get(14)?,
         })
     })?;
@@ -709,8 +715,9 @@ impl DemoRow {
                 is_recorder: player.is_recorder,
             })
             .collect();
-        // A failed parse knows no more than none
-        let analyzed = self.analysis == Some(db::ANALYZED) || !players.is_empty();
+        // A failed parse knows no more than none, but for the players an earlier parse found,
+        // which `players` has only when the query needs them
+        let analyzed = self.analysis == Some(db::ANALYZED) || self.has_players;
         let candidate = Candidate {
             name: &name,
             map: &map,

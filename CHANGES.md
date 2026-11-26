@@ -77,6 +77,8 @@ Linux and GNOME.
 - A `.json` half written, as when the app crashed while saving it, blocked every later change of
   the demo's tags and bookmarks; it's written in full or not at all now
 - A path too long for TF2's console, which TF2 ignored, is refused with a message
+- A name change showed in the timeline as a chat line from the old name, "old: new". It reads
+  "old changed name to new" now, with the player joins
 
 ### Removed
 

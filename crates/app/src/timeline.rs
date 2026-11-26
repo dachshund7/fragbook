@@ -63,7 +63,8 @@ impl Category {
             Highlight::PointCaptured { .. } => Self::Captures,
             Highlight::PlayerConnected { .. }
             | Highlight::PlayerDisconnected { .. }
-            | Highlight::PlayerTeamChange { .. } => Self::Connections,
+            | Highlight::PlayerTeamChange { .. }
+            | Highlight::NameChange { .. } => Self::Connections,
             Highlight::Message { .. }
             | Highlight::RoundStalemate { .. }
             | Highlight::SuddenDeath { .. }
@@ -94,7 +95,8 @@ pub fn involved_players(highlight: &Highlight) -> Vec<&HighlightPlayerSnapshot> 
         Highlight::KillStreak { player, .. }
         | Highlight::PlayerConnected { player }
         | Highlight::PlayerDisconnected { player, .. }
-        | Highlight::PlayerTeamChange { player, .. } => vec![player],
+        | Highlight::PlayerTeamChange { player, .. }
+        | Highlight::NameChange { player, .. } => vec![player],
         Highlight::KillStreakEnded { killer, victim, .. } => vec![killer, victim],
         Highlight::ChatMessage { sender, .. } => vec![sender],
         Highlight::Airshot { attacker, victim } => vec![attacker, victim],
@@ -262,6 +264,9 @@ pub(crate) mod tests {
             drop: false,
             airshot: false,
             feign: false,
+            victim_class: 0,
+            item: None,
+            weapon_id: 0,
         }
     }
 

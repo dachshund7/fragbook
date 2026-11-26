@@ -226,6 +226,9 @@ pub fn describe(highlight: &Highlight) -> Row {
                 vec![text(format!("{} left the game ({reason})", player.name))],
             )
         }
+        Highlight::NameChange { old, new, .. } => {
+            (Left, vec![text(format!("{old} changed name to {new}"))])
+        }
         Highlight::PlayerTeamChange { player, team } => (
             Left,
             vec![
@@ -560,6 +563,14 @@ mod tests {
                 text: "#TF_TeamsSwitched".into()
             }),
             "Teams have been switched."
+        );
+        assert_eq!(
+            row(Highlight::NameChange {
+                player: player(),
+                old: "p".into(),
+                new: "q".into()
+            }),
+            "p changed name to q"
         );
         assert_eq!(
             row(Highlight::PlayerDisconnected {

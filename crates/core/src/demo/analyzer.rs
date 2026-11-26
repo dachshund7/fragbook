@@ -23,18 +23,18 @@ use tf_demo_parser::{
     demo::{
         data::UserInfo,
         gameevent_gen::{
-            CrossbowHealEvent, ObjectDestroyedEvent, PlayerChargeDeployedEvent,
+            CrossbowHealEvent, GameEventType, ObjectDestroyedEvent, PlayerChargeDeployedEvent,
             PlayerConnectClientEvent, PlayerDeathEvent, PlayerDisconnectEvent, PlayerHurtEvent,
             PlayerSpawnEvent, PlayerTeamEvent, TeamPlayFlagEventEvent, TeamPlayPointCapturedEvent,
             TeamPlayRoundStalemateEvent, TeamPlayRoundStartEvent, TeamPlayRoundWinEvent,
         },
-        gamevent::GameEvent,
+        gamevent::{GameEvent, GameEventEntry, GameEventValueType},
         header::Header,
         message::{
             Message,
             gameevent::GameEventMessage,
             packetentities::{EntityId, PacketEntity, UpdateType},
-            usermessage::{HudTextLocation, UserMessage},
+            usermessage::{ChatMessageKind, HudTextLocation, UserMessage},
         },
         packet::{
             datatable::{ClassId, ParseSendTable, ServerClass},
@@ -59,7 +59,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 7;
+pub(crate) const ANALYZER_VERSION: u32 = 8;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -185,6 +185,23 @@ impl Charge {
 /// 99.75% that was still building is no uber, which the game's `medic_death` confirms.
 fn holds_uber(charge: f32, vaccinator: bool) -> bool {
     charge >= if vaccinator { VACCINATOR_CHUNK } else { 1.0 }
+}
+
+/// Whether the server's `player_death` event has `weapon_def_index`, which the parser reads as 0,
+/// the Bat's index, when it doesn't
+fn death_has_item(parser_state: &ParserState) -> bool {
+    let hash = GameEventEntry::new("weapon_def_index", GameEventValueType::Long).hash;
+    parser_state
+        .event_definitions
+        .iter()
+        .find(|definition| definition.event_type == GameEventType::PlayerDeath)
+        .is_some_and(|definition| definition.get_entry(hash).is_some())
+}
+
+/// An item definition index as `player_death` gives it, if it's one: the game's invalid index is
+/// 65535, `INVALID_ITEM_DEF_INDEX`, and items stay below it
+fn item_of(index: u32) -> Option<u32> {
+    (index < u32::from(u16::MAX)).then_some(index)
 }
 
 /// `object_type` of a sapper. Sappers are buildings to the game, but destroying one doesn't count.
@@ -347,6 +364,18 @@ pub enum Highlight {
         airshot: bool,
         /// A Dead Ringer's feign death, which the kill feed shows like any other, though nobody died
         feign: bool,
+        /// The victim's class as the game numbers it (`tf_demo_parser`'s `Class`), 0 if unknown.
+        /// A number, as that `Class` deserializes untagged, which postcard can't read.
+        victim_class: u8,
+        /// The item definition index the event gives (`weapon_def_index`): the weapon the killer
+        /// held as the victim died, which needn't be what killed, as for a projectile still in
+        /// flight, a sentry or bleeding. `None` if the server's event doesn't have it, since 0 is
+        /// the Bat, and for the invalid index.
+        item: Option<u32>,
+        /// The event's `weapon_id`: the kind of weapon that killed, a [`WeaponClass`], or the
+        /// projectile's (pipes have one of their own), 0 where the game doesn't say. Whether it
+        /// agrees with `item` tells whether that item made the kill.
+        weapon_id: u16,
     },
     KillStreak {
         player: HighlightPlayerSnapshot,
@@ -406,6 +435,12 @@ pub enum Highlight {
     },
     Pause {
         pause: bool,
+    },
+    /// A player took another name, which the game announces in the chat (`#TF_Name_Change`)
+    NameChange {
+        player: HighlightPlayerSnapshot,
+        old: String,
+        new: String,
     },
     // TODO:
     // Multikill?
@@ -1025,6 +1060,9 @@ pub(crate) struct GameDetailsAnalyzer {
 
     /// Events that some servers don't send to SourceTV
     seen_events: SeenEvents,
+    /// Whether the server's `player_death` has `weapon_def_index`, once the event definitions
+    /// have been seen
+    death_has_item: Option<bool>,
     map_name: String,
     match_state: MatchState,
     /// The latest medigun of each player
@@ -1195,6 +1233,9 @@ impl MessageHandler for GameDetailsAnalyzer {
                 // player spawn events with class=Other. We just ignore every game event that
                 // came before the initial PacketEntities message.
                 if self.initial_packet_entities_parsed {
+                    if self.death_has_item.is_none() {
+                        self.death_has_item = Some(death_has_item(parser_state));
+                    }
                     self.handle_game_event(event);
                 }
             }
@@ -1527,6 +1568,14 @@ impl GameDetailsAnalyzer {
 
     fn handle_usermessage(&mut self, message: &UserMessage) {
         match message {
+            // The game's own line, "* {old} changed name to {new}", from the old name and the new
+            UserMessage::SayText2(message) if message.kind == ChatMessageKind::NameChange => {
+                self.add_highlight(Highlight::NameChange {
+                    player: self.players.snapshot_by_entity_id(message.client),
+                    old: message.from.as_ref().map_or_default(ToString::to_string),
+                    new: message.plain_text(),
+                });
+            }
             UserMessage::SayText2(message) => {
                 self.add_highlight(Highlight::ChatMessage {
                     sender: self.players.snapshot_by_entity_id(message.client),
@@ -2156,6 +2205,10 @@ impl GameDetailsAnalyzer {
         self.count_death_stats(event, killer_id, maybe_assister_id, victim_id);
 
         let uses_vaccinator = self.uses_vaccinator(victim_id);
+        let victim_class = self
+            .players
+            .get(victim_id)
+            .map_or(0, |victim| victim.class as u8);
         let (drop, airshot) = match self.players.get_mut(victim_id) {
             Some(victim) if !feign => {
                 let flags = (
@@ -2278,6 +2331,13 @@ impl GameDetailsAnalyzer {
             drop,
             airshot,
             feign,
+            victim_class,
+            item: if self.death_has_item == Some(true) {
+                item_of(event.weapon_def_index)
+            } else {
+                None
+            },
+            weapon_id: event.weapon_id,
         });
 
         // Feign deaths included: the server adds them to the killer's and the assisting medic's
@@ -2773,6 +2833,95 @@ fn test_drops() {
         })
         .collect();
     assert_eq!(drops, [true, false, false, true, false, false]);
+}
+
+/// A kill keeps its victim's class, and the item the event names, if it names one
+#[test]
+fn test_kills_keep_the_class_and_item() {
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
+        .players
+        .insert_or_update_player(user_info("medic", 2, 5));
+    analyzer.handle_game_event(&GameEvent::PlayerSpawn(PlayerSpawnEvent {
+        user_id: 2,
+        team: 2,
+        class: Class::Medic as u16,
+    }));
+    let mut kill_with = |death_has_item, weapon_def_index| {
+        analyzer.death_has_item = death_has_item;
+        analyzer.handle_player_death_event(&PlayerDeathEvent {
+            weapon_def_index,
+            weapon_id: 7,
+            ..death_event(2, 0)
+        });
+    };
+    // The Black Rose
+    kill_with(Some(true), 727);
+    // The Bat, which is 0
+    kill_with(Some(true), 0);
+    // The invalid index, of a world or sentry kill
+    kill_with(Some(true), 65535);
+    // An event without `weapon_def_index`, which the parser reads as 0
+    kill_with(Some(false), 0);
+
+    let kills: Vec<_> = analyzer
+        .highlights
+        .iter()
+        .filter_map(|highlight| match highlight.event {
+            Highlight::Kill {
+                victim_class,
+                item,
+                weapon_id,
+                ..
+            } => Some((victim_class, item, weapon_id)),
+            _ => None,
+        })
+        .collect();
+    let medic = Class::Medic as u8;
+    assert_eq!(
+        kills,
+        [
+            (medic, Some(727), 7),
+            (medic, Some(0), 7),
+            (medic, None, 7),
+            (medic, None, 7)
+        ]
+    );
+}
+
+/// A name change is a line of its own, not chat
+#[test]
+fn test_name_change() {
+    use tf_demo_parser::demo::message::usermessage::SayText2Message;
+
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
+        .players
+        .insert_or_update_player(user_info("new", 2, 5));
+    let say = |kind, from: Option<&str>, text: &str| {
+        UserMessage::SayText2(Box::new(SayText2Message {
+            client: EntityId::from(5u32),
+            raw: 1,
+            kind,
+            from: from.map(Into::into),
+            text: text.into(),
+        }))
+    };
+    analyzer.handle_usermessage(&say(ChatMessageKind::NameChange, Some("old"), "new"));
+    analyzer.handle_usermessage(&say(ChatMessageKind::ChatAll, Some("new"), "gg"));
+
+    let events: Vec<&Highlight> = analyzer
+        .highlights
+        .iter()
+        .map(|highlight| &highlight.event)
+        .collect();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Highlight::NameChange { player, old, new },
+            Highlight::ChatMessage { text, .. },
+        ] if player.user_id == UserId::from(2u16) && old == "old" && new == "new" && text == "gg"
+    ));
 }
 
 /// The update emptying a dead medic's medigun can arrive a few ticks before the death event

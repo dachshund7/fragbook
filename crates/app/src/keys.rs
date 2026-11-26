@@ -7,10 +7,13 @@
 //!
 //! - Ctrl+A selects the field's text while it has text that isn't all selected, and else every
 //!   demo, so that a first press selects what was typed and the next the demos it found.
-//! - Delete deletes the selected demos while there are some, and is the field's while there are
-//!   none. Not whether the field has text to delete: it has all of its text selected whenever the
-//!   focus comes back to it, as after every dialog, so Delete would clear the search rather than
-//!   delete the demos the page shows as selected.
+//! - Delete deletes the selected demos while there are some, unless the field would delete part
+//!   of its text: a character after the caret, or a selection that isn't all of it, where the
+//!   caret was put to edit the search. Not when it would delete all of it: it has all of its text
+//!   selected whenever the focus comes back to it, as after every dialog, so Delete would clear
+//!   the search rather than delete the demos the page shows as selected. Nor when it would delete
+//!   nothing, as with the caret at the end, where typing the search left it. While no demos are
+//!   selected, it's the field's.
 //!
 //! - Escape clears the selection while there is one. It comes to the page last instead, only if
 //!   the widget with the focus has no use for it: the search's completions and an open menu close
@@ -37,7 +40,8 @@ impl Key {
     pub fn goes_to_page(self, field: Option<TextField>, selecting: bool) -> bool {
         match self {
             Self::SelectAll => field.is_none_or(TextField::is_all_selected),
-            Self::Delete | Self::Deselect => selecting,
+            Self::Delete => selecting && !field.is_some_and(TextField::deletes_part),
+            Self::Deselect => selecting,
         }
     }
 }
@@ -60,6 +64,16 @@ impl TextField {
         let (anchor, caret) = self.selection;
 
         anchor.min(caret).min(self.len) == 0 && anchor.max(caret) >= self.len
+    }
+
+    /// Whether Delete would delete part of its text: the character after the caret, or a
+    /// selection that isn't all of it. Not all of it, nor nothing, as with the caret at the end.
+    #[must_use]
+    pub fn deletes_part(self) -> bool {
+        let (anchor, caret) = self.selection;
+        let (start, end) = (anchor.min(caret), anchor.max(caret).min(self.len));
+
+        !self.is_all_selected() && (start < end || end < self.len)
     }
 }
 
@@ -103,19 +117,43 @@ mod tests {
 
     #[test]
     fn test_delete_deletes_the_demos_while_some_are_selected() {
-        // Whatever the field has: its text is all selected each time it gets the focus back
+        // No text field, or one where Delete would delete all of its text, as it's all selected
+        // each time it gets the focus back, or nothing
         let fields = [
             None,
             Some(field(0, 0, 0)),
-            Some(field(5, 0, 0)),
-            Some(field(5, 2, 2)),
-            Some(field(5, 5, 5)),
-            Some(field(5, 1, 3)),
             Some(field(5, 0, 5)),
+            Some(field(5, 5, 0)),
+            Some(field(5, 5, 5)),
+            Some(field(5, 9, 9)),
         ];
         for field in fields {
             assert!(Key::Delete.goes_to_page(field, true), "{field:?}");
             assert!(!Key::Delete.goes_to_page(field, false), "{field:?}");
+        }
+    }
+
+    #[test]
+    fn test_delete_edits_the_text_where_the_caret_was_put() {
+        // A character after the caret, or a selection that isn't all of the text
+        let edits = [
+            (0, 0),
+            (2, 2),
+            (4, 4),
+            (1, 3),
+            (3, 1),
+            (0, 4),
+            (2, 5),
+            (2, 9),
+        ];
+        for (anchor, caret) in edits {
+            let field = Some(field(5, anchor, caret));
+            for selecting in [false, true] {
+                assert!(
+                    !Key::Delete.goes_to_page(field, selecting),
+                    "{anchor}..{caret}"
+                );
+            }
         }
     }
 

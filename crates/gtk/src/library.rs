@@ -1079,7 +1079,9 @@ fn add_actions(
 /// taken: the search's completions and an open menu close with it first.
 ///
 /// On the page rather than the window, so that they're the page's only while the focus is in it,
-/// and not while a dialog or another page has it.
+/// and not while a dialog or another page has it. Nor do they fire while one of the page's
+/// popovers has it, such as a demo's menu: GTK takes a key pressed in one through the popover's
+/// widgets only.
 fn add_shortcuts(
     page: &LibraryPage,
     emit: &Emit,

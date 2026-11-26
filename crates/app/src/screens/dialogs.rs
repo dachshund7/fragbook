@@ -10,6 +10,7 @@ use fragbook_core::demo::Demo;
 use crate::{
     TriState,
     batch::{self, Failure},
+    format,
     request::{Reply, Request},
     tags::{self, BatchTagger},
     validate,
@@ -341,15 +342,17 @@ pub struct DeleteEach {
 impl DeleteEach {
     #[must_use]
     pub fn title(&self) -> String {
-        format!("Delete {} demos", self.demos.len())
+        format!("Delete {}", self.demos())
     }
 
     #[must_use]
     pub fn body(&self) -> String {
-        format!(
-            "You are about to delete {} demos. Are you sure?",
-            self.demos.len()
-        )
+        format!("You are about to delete {}. Are you sure?", self.demos())
+    }
+
+    /// "1 demo", "3 demos"
+    fn demos(&self) -> String {
+        format::count(self.demos.len(), "demo", "demos")
     }
 
     /// The heading and the failures, once the deletes ran and some failed
@@ -393,7 +396,7 @@ pub struct TagEach {
 impl TagEach {
     #[must_use]
     pub fn title(&self) -> String {
-        format!("Tag {} demos", self.demos.len())
+        format!("Tag {}", format::count(self.demos.len(), "demo", "demos"))
     }
 
     #[must_use]
@@ -578,6 +581,36 @@ pub(crate) mod tests {
                 path: "/demos/match.dem".into(),
                 trash: true,
             })
+        );
+    }
+
+    #[test]
+    fn test_a_batch_counts_its_demos() {
+        let titles = |count: usize| {
+            let demos: Vec<_> = (0..count).map(|_| demo("a", 1, &[])).collect();
+            let Dialog::DeleteEach(delete) = Dialog::delete_each(demos.clone()) else {
+                unreachable!()
+            };
+            let (Dialog::TagEach(tag), _) = Dialog::tag_each(demos) else {
+                unreachable!()
+            };
+            (delete.title(), delete.body(), tag.title())
+        };
+        assert_eq!(
+            titles(1),
+            (
+                "Delete 1 demo".into(),
+                "You are about to delete 1 demo. Are you sure?".into(),
+                "Tag 1 demo".into()
+            )
+        );
+        assert_eq!(
+            titles(3),
+            (
+                "Delete 3 demos".into(),
+                "You are about to delete 3 demos. Are you sure?".into(),
+                "Tag 3 demos".into()
+            )
         );
     }
 

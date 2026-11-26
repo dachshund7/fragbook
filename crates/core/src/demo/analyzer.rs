@@ -60,7 +60,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 8;
+pub(crate) const ANALYZER_VERSION: u32 = 9;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -368,15 +368,22 @@ pub enum Highlight {
         /// The victim's class as the game numbers it (`tf_demo_parser`'s `Class`), 0 if unknown.
         /// A number, as that `Class` deserializes untagged, which postcard can't read.
         victim_class: u8,
-        /// The item definition index the event gives (`weapon_def_index`): the weapon the killer
-        /// held as the victim died, which needn't be what killed, as for a projectile still in
-        /// flight, a sentry or bleeding. `None` if the server's event doesn't have it, since 0 is
-        /// the Bat, and for the invalid index.
+        /// The item definition index the event gives (`weapon_def_index`): the killer's weapon of
+        /// the kind `weapon_id` names, if they have one, else the one they held as the victim died
+        /// (`CTFGameRules::DeathNotice`), which needn't be what killed, as for stickies, which are
+        /// a kind of their own, a sentry or bleeding. `None` if the server's event doesn't have
+        /// it, since 0 is the Bat, and for the invalid index.
         item: Option<u32>,
         /// The event's `weapon_id`: the kind of weapon that killed, a [`WeaponClass`], or the
         /// projectile's (pipes have one of their own), 0 where the game doesn't say. Whether it
         /// agrees with `item` tells whether that item made the kill.
         weapon_id: u16,
+        /// How many times the killer had spawned, by the spawn events: the kills of one life have
+        /// the same, and those made after dying (a sentry's, a rocket that landed later) that of
+        /// the life that ended. The game's streak counts them from the death until the next spawn
+        /// (`CTFPlayer::Event_Killed` and `ForceRespawn` reset it), so they don't add to the next
+        /// life's.
+        killer_life: u32,
     },
     KillStreak {
         player: HighlightPlayerSnapshot,
@@ -600,6 +607,9 @@ pub(crate) struct PlayerState {
     // Demo ticks continue running while the game is paused,
     // making the class play durations inaccurate
     last_spawn_tick: Option<DemoTick>,
+    /// The spawn events the player had, which number their lives (see `Highlight::Kill`'s
+    /// `killer_life`)
+    spawns: u32,
 
     // Track time (ticks) spent on each class/team
     time_on_class: Classes<usize>,
@@ -2339,6 +2349,10 @@ impl GameDetailsAnalyzer {
                 None
             },
             weapon_id: event.weapon_id,
+            killer_life: self
+                .players
+                .get(killer_id)
+                .map_or(0, |killer| killer.spawns),
         });
 
         // Feign deaths included: the server adds them to the killer's and the assisting medic's
@@ -2456,6 +2470,7 @@ impl GameDetailsAnalyzer {
             player.class = Class::new(event.class);
             player.team = Team::new(event.team);
             player.last_spawn_tick = Some(self.demo_tick);
+            player.spawns = player.spawns.saturating_add(1);
             // A new life starts without an ubercharge (the Vitasaw keeps at most 20% of one), even
             // where the medigun isn't in view to say so
             player.medigun_charge.clear();
@@ -2888,6 +2903,57 @@ fn test_kills_keep_the_class_and_item() {
             (medic, None, 7)
         ]
     );
+}
+
+/// A kill has the number of the killer's life, by their spawns: one made after they died has that
+/// of the life that ended
+#[test]
+fn test_kills_number_the_killers_life() {
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
+        .players
+        .insert_or_update_player(user_info("engineer", 3, 4));
+    analyzer
+        .players
+        .insert_or_update_player(user_info("victim", 2, 5));
+    let spawn = |analyzer: &mut GameDetailsAnalyzer, user_id| {
+        analyzer.handle_game_event(&GameEvent::PlayerSpawn(PlayerSpawnEvent {
+            user_id,
+            team: 2,
+            class: Class::Engineer as u16,
+        }));
+    };
+    // Killed by user 3, `death_event`'s attacker
+    let kill = |analyzer: &mut GameDetailsAnalyzer| {
+        analyzer.handle_player_death_event(&death_event(2, 0));
+    };
+
+    // Before the engineer's first spawn the demo has, then in their first life
+    kill(&mut analyzer);
+    spawn(&mut analyzer, 3);
+    kill(&mut analyzer);
+    // Their sentry's, after they died
+    analyzer.handle_player_death_event(&PlayerDeathEvent {
+        attacker: 2,
+        ..death_event(3, 0)
+    });
+    kill(&mut analyzer);
+    spawn(&mut analyzer, 3);
+    kill(&mut analyzer);
+
+    let lives: Vec<_> = analyzer
+        .highlights
+        .iter()
+        .filter_map(|highlight| match &highlight.event {
+            Highlight::Kill {
+                killer,
+                killer_life,
+                ..
+            } if killer.user_id == UserId::from(3u16) => Some(*killer_life),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lives, [0, 1, 1, 2]);
 }
 
 /// A name change is a line of its own, not chat

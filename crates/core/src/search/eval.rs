@@ -134,8 +134,9 @@ fn items<'a>(field: Field, player: &Player<'a>) -> impl Iterator<Item = &'a str>
         Field::Kill => player.kill_kinds,
         _ => "",
     };
-    // An empty text has no lines, rather than an empty one
-    text.split('\n').filter(move |_| !text.is_empty())
+    // An empty text has no lines, rather than an empty one. The lines hold no `\r`, which folding
+    // makes a space.
+    text.lines()
 }
 
 /// The text a word is looked for in: the demo's own, not its players'

@@ -103,7 +103,7 @@ pub(crate) fn ordered(
         Kind::Size => sizes(field, op, value, at_end),
         Kind::Date => dates(field, op, value, at_end),
         Kind::Count => numbers(op, value, at_end, count, ProblemKind::NotACount(field)),
-        Kind::Text | Kind::Player | Kind::Class => return None,
+        Kind::Text | Kind::Player | Kind::Class | Kind::Kill => return None,
     };
     Some((test, end.opened.get()))
 }
@@ -238,10 +238,15 @@ pub(crate) fn size(s: &str) -> Option<Amount> {
 
 /// A count: digits, and nothing else, exactly
 fn count(s: &str) -> Option<Amount> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if !is_count(s) {
         return None;
     }
     s.parse().ok().map(|n| (n, 0))
+}
+
+/// Whether `s` is written as a count is, all digits
+pub(super) fn is_count(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether a size at the end of the search can still become one as it's typed, as `56.` on its

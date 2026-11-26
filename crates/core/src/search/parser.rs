@@ -132,7 +132,7 @@ pub fn group_at(text: &str, at: usize) -> Option<Field> {
             Token::Open => {
                 let outer = groups.last().copied().flatten();
                 groups.push(match (outer, named) {
-                    (Some(Field::Player), Some(named)) if named.is_attribute() => Some(named),
+                    (Some(outer), Some(named)) if outer.admits(named) => Some(named),
                     (outer, named) => outer.or(named),
                 });
             }
@@ -365,9 +365,9 @@ impl Parser {
 
         if let Some(known) = Name::parse(name) {
             // In `player:( … )`, a field that describes the player is about them
-            let in_player = matches!(known, Name::Field(field) if field.is_attribute())
-                && group_field == Some(Field::Player);
-            if group_field.is_some() && !in_player {
+            let admitted = matches!(known, Name::Field(field)
+                if group_field.is_some_and(|group| group.admits(field)));
+            if group_field.is_some() && !admitted {
                 self.problem(span, ProblemKind::FieldInGroup);
                 return Node::All;
             }
@@ -463,10 +463,10 @@ impl Parser {
         let test = match values::ordered(field, op, &raw, at_end) {
             // A range whose end is still being typed reads as open
             Some((test, _opened)) => test,
-            None if field == Field::Kill => kill_test(op, &raw),
             None => match field.kind() {
                 Kind::Player => player_test(op, &raw, field),
                 Kind::Class => class_test(op, &raw, at_end),
+                Kind::Kill => kill_test(op, &raw),
                 _ => text_test(op, &raw, field),
             },
         };
@@ -479,7 +479,7 @@ impl Parser {
                 return Node::All;
             }
         };
-        if field == Field::Kill && !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        if field == Field::Kill && values::is_count(&raw) {
             self.problem(span.clone(), ProblemKind::KillByNumber(raw.clone()));
         }
         self.terms.push(span);

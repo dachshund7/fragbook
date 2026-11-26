@@ -550,6 +550,7 @@ fn test_class_binds_to_the_player_beside_it() {
     // Anyone
     assert_eq!(which("class:spy"), [true, false, false]);
     assert_eq!(which("class:medic"), [true, true, false]);
+    assert_eq!(which("class:\"Médic \""), [true, true, false]);
     assert_eq!(which("-class:spy"), [false, true, false]);
     assert_eq!(which("class:scout class:medic"), [true, true, false]);
     // A class played for a second or less doesn't count
@@ -933,6 +934,9 @@ fn test_kills() {
     assert_eq!(which("kill:(spy -taunt)"), [false, false, false]);
     assert_eq!(which("kill:Engi"), [false, false, false]);
     assert_eq!(which("kill:medic"), [true, true, false]);
+    // Folded, as every value is
+    assert_eq!(which("kill:\"Medic \""), [true, true, false]);
+    assert_eq!(which("kill:Médic"), [true, true, false]);
     // A taunt kill named after its class, against a taunt kill of that class
     assert_eq!(which("kill:(taunt_spy spy)"), [false, false, false]);
     assert_eq!(which("kill:(taunt_spy soldier)"), [true, false, false]);

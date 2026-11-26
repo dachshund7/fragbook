@@ -6,14 +6,17 @@
 //! - `streak` is the most kills a player made in one life, counted from the kills, as the game's
 //!   own counter (`kill_streak_total`) counts only with a Killstreak Kit: about half the kills of
 //!   987 demos had it at 0. A life ends at the player's death, a round's start, their change of
-//!   team and their leaving. A feign death is neither a kill nor a death.
+//!   team and their leaving. Kills made after dying (a sentry's, a rocket that landed later)
+//!   count from the death until the player spawns again, as the game's counter has them, by the
+//!   kills' `killer_life`. A feign death is neither a kill nor a death.
 //! - Highlights name players by the user ID they had then, which [`GameSummary::aliases`] maps to
 //!   the one a player who reconnected has last. Highlights of no player in the summary, such as a
 //!   death to the world, count for no one.
 //! - Chat is each line a player said, folded, once.
 //! - The kinds of kill a player made are their kills but feign deaths and suicides, each kind
 //!   once: the victim's class, and the names `kill:` looks for, the kill icon, the weapon, the
-//!   item if it made the kill (see [`weapons`]), and the marks `drop` and `airshot`.
+//!   name of the weapon that made it, by the item held or the icon (see [`weapons`]), and the
+//!   marks `drop` and `airshot`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -50,12 +53,33 @@ pub(super) struct PlayerRecord {
 struct Tally {
     /// Kills in this life
     streak: u32,
+    /// The `killer_life` of the player's last kill
+    life: u32,
     longest_streak: u32,
     airshots: u32,
-    chat: Vec<String>,
-    said: HashSet<String>,
-    kill_kinds: Vec<String>,
-    seen_kinds: HashSet<String>,
+    chat: Unique,
+    kill_kinds: Unique,
+}
+
+/// Lines, each once, in the order first seen
+#[derive(Default)]
+struct Unique {
+    lines: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl Unique {
+    fn add(&mut self, line: String) {
+        if !self.seen.contains(&line) {
+            self.seen.insert(line.clone());
+            self.lines.push(line);
+        }
+    }
+
+    /// One per line
+    fn joined(&self) -> String {
+        self.lines.join("\n")
+    }
 }
 
 /// The players of `summary`, as the library keeps them
@@ -95,8 +119,8 @@ pub(super) fn records(summary: &GameSummary) -> Vec<PlayerRecord> {
                 class_seconds,
                 is_recorder: !summary.is_stv && player.user_id == summary.local_user_id,
                 counts,
-                chat: tally.chat.join("\n"),
-                kill_kinds: tally.kill_kinds.join("\n"),
+                chat: tally.chat.joined(),
+                kill_kinds: tally.kill_kinds.joined(),
             }
         })
         .collect()
@@ -133,6 +157,7 @@ fn tallies(summary: &GameSummary) -> Vec<Tally> {
                 victim_class,
                 item,
                 weapon_id,
+                killer_life,
                 ..
             } => {
                 let (killer, victim) = (player_of(killer), player_of(victim));
@@ -140,14 +165,22 @@ fn tallies(summary: &GameSummary) -> Vec<Tally> {
                     .filter(|_| killer != victim)
                     .and_then(|killer| tallies.get_mut(killer))
                 {
+                    // They spawned since their last kill
+                    if tally.life != *killer_life {
+                        tally.life = *killer_life;
+                        tally.streak = 0;
+                    }
                     tally.streak += 1;
                     tally.longest_streak = tally.longest_streak.max(tally.streak);
                     let item = kill_item_name(*item, *weapon_id, weapon);
-                    let kind =
-                        kind_of_kill(*victim_class, kill_icon, weapon, item, *drop, *airshot);
-                    if tally.seen_kinds.insert(kind.clone()) {
-                        tally.kill_kinds.push(kind);
-                    }
+                    tally.kill_kinds.add(kind_of_kill(
+                        *victim_class,
+                        kill_icon,
+                        weapon,
+                        item,
+                        *drop,
+                        *airshot,
+                    ));
                 }
                 if let Some(tally) = victim.and_then(|victim| tallies.get_mut(victim)) {
                     tally.streak = 0;
@@ -174,9 +207,8 @@ fn tallies(summary: &GameSummary) -> Vec<Tally> {
                 let line = fold(text);
                 if let Some(tally) = player_of(sender).and_then(|player| tallies.get_mut(player))
                     && !line.is_empty()
-                    && tally.said.insert(line.clone())
                 {
-                    tally.chat.push(line);
+                    tally.chat.add(line);
                 }
             }
             _ => {}
@@ -252,7 +284,17 @@ mod tests {
             victim_class: 0,
             item: None,
             weapon_id: 0,
+            killer_life: 0,
         }
+    }
+
+    /// A kill in the killer's `life`th life, by their spawns
+    fn kill_in_life(killer: u16, victim: u16, life: u32) -> Highlight {
+        let mut highlight = kill(killer, victim);
+        if let Highlight::Kill { killer_life, .. } = &mut highlight {
+            *killer_life = life;
+        }
+        highlight
     }
 
     fn feign(killer: u16, victim: u16) -> Highlight {
@@ -356,6 +398,44 @@ mod tests {
         );
         // A death to the world ends it too; the world isn't a player
         assert_eq!(streaks(vec![kill(1, 2), kill(0, 1), kill(1, 2)]), [1, 0, 0]);
+    }
+
+    #[test]
+    fn test_kills_made_while_dead_end_at_the_next_spawn() {
+        // Player 1 kills two in their first life and dies. Their sentry kills two, and once they
+        // spawn again, they kill one: neither adds to the next life's
+        assert_eq!(
+            streaks(vec![
+                kill_in_life(1, 2, 1),
+                kill_in_life(1, 3, 1),
+                kill(2, 1),
+                kill_in_life(1, 2, 1),
+                kill_in_life(1, 3, 1),
+                kill_in_life(1, 2, 2),
+            ]),
+            [2, 1, 0]
+        );
+        // The sentry's three are a streak of their own, as the game counts them
+        assert_eq!(
+            streaks(vec![
+                kill_in_life(1, 2, 1),
+                kill(2, 1),
+                kill_in_life(1, 2, 1),
+                kill_in_life(1, 3, 1),
+                kill_in_life(1, 2, 1),
+                kill_in_life(1, 3, 2),
+            ]),
+            [3, 1, 0]
+        );
+        // A life without kills between
+        assert_eq!(
+            streaks(vec![
+                kill_in_life(1, 2, 1),
+                kill_in_life(1, 3, 3),
+                kill_in_life(1, 2, 3),
+            ]),
+            [2, 0, 0]
+        );
     }
 
     #[test]

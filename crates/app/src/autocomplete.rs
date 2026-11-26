@@ -283,10 +283,10 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
     // The field, what's written before its value, and the value as typed so far. In a field's
     // parentheses, a bare value takes the field, so its name isn't written again; but in
     // `player:( … )`, a field about the player is a term of its own, as `player:(x class:sc`.
-    let group = group_at(query, start).filter(|&field| {
-        field != Field::Player
-            || !typed_term(typed)
-                .is_some_and(|term| Field::from_name(term.name).is_some_and(Field::is_attribute))
+    let group = group_at(query, start).filter(|&group| {
+        !typed_term(typed)
+            .and_then(|term| Field::from_name(term.name))
+            .is_some_and(|inner| group.admits(inner))
     });
     let (name, written, operator, value) = if let Some(field) = group {
         let name = field.name();

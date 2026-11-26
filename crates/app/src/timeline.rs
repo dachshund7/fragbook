@@ -267,6 +267,7 @@ pub(crate) mod tests {
             victim_class: 0,
             item: None,
             weapon_id: 0,
+            killer_life: 0,
         }
     }
 

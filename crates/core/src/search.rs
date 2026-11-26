@@ -359,6 +359,8 @@ enum Kind {
     /// A name, or a SteamID in any form
     Player,
     Class,
+    /// A class, which is the victim's, or else a kill's name (see [`kill_name`])
+    Kill,
     /// In whole seconds, written as `3:30` or `5min`
     Duration,
     /// In bytes, written as `56.2MB`
@@ -476,6 +478,13 @@ impl Field {
         }
     }
 
+    /// Whether a term of `inner` may stand inside this field's parentheses, as a term of its own
+    /// rather than a value of this field: the attributes, inside `player:( … )`
+    #[must_use]
+    pub fn admits(self, inner: Field) -> bool {
+        self == Self::Player && inner.is_attribute()
+    }
+
     /// Whether it describes a player, as the `player:` or `client:` beside it names them (see
     /// [`bind`]), rather than the demo
     #[must_use]
@@ -518,11 +527,11 @@ impl Field {
             | Self::Tag
             | Self::Event
             | Self::Folder
-            | Self::Chat
-            | Self::Kill => Kind::Text,
+            | Self::Chat => Kind::Text,
             // A name in the header, or the SteamID of the player who recorded the demo
             Self::Client | Self::Player => Kind::Player,
             Self::Class => Kind::Class,
+            Self::Kill => Kind::Kill,
             Self::Recorded => Kind::Date,
             Self::Length => Kind::Duration,
             Self::Size => Kind::Size,
@@ -579,13 +588,17 @@ impl Count {
     #[must_use]
     pub fn description(self) -> &'static str {
         match self {
-            Self::Kills => "A player's kills, as the scoreboard counts them, e.g. kills:>=30",
-            Self::Deaths => "A player's deaths, as the scoreboard counts them",
-            Self::Assists => "A player's assists, as the scoreboard counts them",
-            Self::Ubers => "A player's ÜberCharges, as the scoreboard counts them",
-            Self::Headshots => "A player's headshots, as the scoreboard counts them",
-            Self::Backstabs => "A player's backstabs, as the scoreboard counts them",
-            Self::Dominations => "A player's dominations, as the scoreboard counts them",
+            // In one row of the help
+            Self::Kills
+            | Self::Deaths
+            | Self::Assists
+            | Self::Ubers
+            | Self::Headshots
+            | Self::Backstabs
+            | Self::Dominations => {
+                "A player's kills, deaths and so on, as the scoreboard counts them, e.g. kills:>=30 \
+                    or ubers:2..5"
+            }
             Self::Airshots => {
                 "A player's hits with a rocket, grenade or crossbow bolt on an enemy blast jumping; in a POV demo, the recorder's only"
             }
@@ -724,19 +737,17 @@ impl Class {
         }
     }
 
-    /// The class named `name` or by one of the short names players use, ignoring ASCII case
+    /// The class named `name` or by one of the short names players use, folded as values are, so
+    /// that `"Medic "` and `médic` are the Medic as `medic` is
     fn from_name(name: &str) -> Option<Self> {
-        let alias = match name.to_ascii_lowercase().as_str() {
+        let name = fold(name);
+        let alias = match name.as_str() {
             "demo" => Some(Self::Demoman),
             "heavyweapons" | "hwg" => Some(Self::Heavy),
             "engi" | "engie" => Some(Self::Engineer),
             _ => None,
         };
-        alias.or_else(|| {
-            Self::ALL
-                .into_iter()
-                .find(|class| class.name().eq_ignore_ascii_case(name))
-        })
+        alias.or_else(|| Self::ALL.into_iter().find(|class| class.name() == name))
     }
 
     /// Its index in `PlayerSummary::time_on_class`, which follows the game's numbers for the

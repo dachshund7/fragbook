@@ -669,21 +669,30 @@ fn player_rows(
     connection: &Connection,
     needs: Needs,
 ) -> rusqlite::Result<HashMap<String, Vec<PlayerRow>>> {
+    // The columns read at fixed places: the counts, then the chat and the kinds of kill
+    const COUNTS_AT: usize = 5;
+    const CHAT_AT: usize = COUNTS_AT + Count::ALL.len();
+
     // Only what the search looks at, as reading every column of 30,000 players takes a while: the
-    // text is read only for a search of it, which is all `player_text` is apart for
-    let mut columns = String::from("demo, steam_id, names, class_seconds, is_recorder");
-    let mut next = 5;
-    let mut add = |wanted: bool, column: &str, width: usize| {
-        wanted.then(|| {
-            columns.push_str(", ");
-            columns.push_str(column);
-            next += width;
-            next - width
-        })
+    // text is read only for a search of it, which is all `player_text` is apart for. What it
+    // doesn't look at is a constant in its place, so that each column has its index.
+    let counts = if needs.counts {
+        db::count_columns()
+    } else {
+        ["0"; Count::ALL.len()].join(", ")
     };
-    let counts_at = add(needs.counts, &db::count_columns(), Count::ALL.len());
-    let chat_at = add(needs.chat, "coalesce(player_text.chat, '')", 1);
-    let kill_kinds_at = add(needs.kill_kinds, "coalesce(player_text.kill_kinds, '')", 1);
+    let text = |wanted: bool, column: &str| {
+        if wanted {
+            format!("coalesce(player_text.{column}, '')")
+        } else {
+            "''".to_owned()
+        }
+    };
+    let columns = format!(
+        "demo, steam_id, names, class_seconds, is_recorder, {counts}, {}, {}",
+        text(needs.chat, "chat"),
+        text(needs.kill_kinds, "kill_kinds"),
+    );
     let join = if needs.chat || needs.kill_kinds {
         " LEFT JOIN player_text ON player_text.player = players.id"
     } else {
@@ -693,8 +702,6 @@ fn player_rows(
         connection.prepare_cached(&format!("SELECT {columns} FROM players{join}"))?;
     let mut rows = statement.query([])?;
     let mut players: HashMap<String, Vec<PlayerRow>> = HashMap::new();
-    let text =
-        |row: &rusqlite::Row, at: Option<usize>| at.map_or(Ok(String::new()), |at| row.get(at));
     while let Some(row) = rows.next()? {
         let steam_id: i64 = row.get(1)?;
         let names: String = row.get(2)?;
@@ -705,11 +712,9 @@ fn player_rows(
             *seconds = f64::from_le_bytes(*chunk);
         }
         let mut counts = [0; Count::ALL.len()];
-        if let Some(first) = counts_at {
-            for (index, count) in counts.iter_mut().enumerate() {
-                let value: i64 = row.get(first + index)?;
-                *count = u32::try_from(value).unwrap_or_default();
-            }
+        for (index, count) in counts.iter_mut().enumerate() {
+            let value: i64 = row.get(COUNTS_AT + index)?;
+            *count = u32::try_from(value).unwrap_or_default();
         }
         players.entry(row.get(0)?).or_default().push(PlayerRow {
             steam_id: u64::try_from(steam_id).unwrap_or_default(),
@@ -717,8 +722,8 @@ fn player_rows(
             class_seconds,
             is_recorder: row.get(4)?,
             counts,
-            chat: text(row, chat_at)?,
-            kill_kinds: text(row, kill_kinds_at)?,
+            chat: row.get(CHAT_AT)?,
+            kill_kinds: row.get(CHAT_AT + 1)?,
         });
     }
     Ok(players)

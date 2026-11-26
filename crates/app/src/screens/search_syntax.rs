@@ -113,8 +113,7 @@ fn scoreboard_counts() -> Row {
             .map(|count| format!("{}:", count.name()))
             .collect::<Vec<_>>()
             .join(", "),
-        "A player's kills, deaths and so on, as the scoreboard counts them, e.g. kills:>=30 or \
-            ubers:2..5",
+        Count::Kills.description(),
     )
 }
 

@@ -901,6 +901,7 @@ fn summary_with_highlights() -> GameSummary {
         victim_class: 8,
         item: None,
         weapon_id: 0,
+        killer_life: 0,
     };
     let chat = |sender, text: &str| Highlight::ChatMessage {
         sender: snapshot(sender),

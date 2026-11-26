@@ -307,8 +307,9 @@ impl Library {
     }
 
     /// What the bottom bar says about the demos the search couldn't look at, as it's about what
-    /// only their analysis knows: those that aren't analyzed yet, and why if nothing will change
-    /// it soon, and those whose parse failed
+    /// only their analysis knows: those that aren't analyzed yet, with why if nothing will change
+    /// it soon, and those whose parse failed, which analysis won't change, so the reason follows
+    /// the demos it's about
     #[must_use]
     pub fn unanalyzed_text(&self, context: &Context) -> Option<String> {
         let Listed {
@@ -317,6 +318,13 @@ impl Library {
         if (unanalyzed == 0 && failed == 0) || !self.query.needs().analysis() {
             return None;
         }
+        let why = if !context.settings.background_analysis {
+            " (background analysis is off in Preferences)"
+        } else if context.pause == Some(AnalysisPause::Tf2Running) {
+            " (background analysis waits until TF2 closes)"
+        } else {
+            ""
+        };
         let not_yet = format::count(
             unanalyzed,
             "demo isn't analyzed yet",
@@ -328,20 +336,11 @@ impl Library {
                 "demo couldn't be analyzed",
                 "demos couldn't be analyzed",
             ),
-            (_, 0) => not_yet,
-            (_, failed) => format!("{not_yet} and {failed} couldn't be analyzed"),
-        };
-        let why = if unanalyzed == 0 {
-            ""
-        } else if !context.settings.background_analysis {
-            "; background analysis is off in Preferences"
-        } else if context.pause == Some(AnalysisPause::Tf2Running) {
-            "; background analysis waits until TF2 closes"
-        } else {
-            ""
+            (_, 0) => format!("{not_yet}{why}"),
+            (_, failed) => format!("{not_yet}{why} and {failed} couldn't be analyzed"),
         };
         Some(format!(
-            "{demos}, so the search can't tell whether they match{why}"
+            "{demos}, so the search can't tell whether they match"
         ))
     }
 
@@ -1009,10 +1008,12 @@ mod tests {
         let text = library.unanalyzed_text(&context).unwrap();
         assert!(text.starts_with("3 demos aren't analyzed yet"), "{text}");
         context.settings.background_analysis = false;
-        let text = library.unanalyzed_text(&context).unwrap();
-        assert!(
-            text.ends_with("background analysis is off in Preferences"),
-            "{text}"
+        assert_eq!(
+            library.unanalyzed_text(&context).as_deref(),
+            Some(
+                "3 demos aren't analyzed yet (background analysis is off in Preferences), so the \
+                 search can't tell whether they match"
+            )
         );
 
         // And those whose parse failed, which analysis won't change
@@ -1029,11 +1030,12 @@ mod tests {
             );
             library.unanalyzed_text(&context)
         };
+        // The reason is only the ones' that aren't analyzed yet
         assert_eq!(
             show(3, 2).as_deref(),
             Some(
-                "3 demos aren't analyzed yet and 2 couldn't be analyzed, so the search can't tell \
-                 whether they match; background analysis is off in Preferences"
+                "3 demos aren't analyzed yet (background analysis is off in Preferences) and 2 \
+                 couldn't be analyzed, so the search can't tell whether they match"
             )
         );
         assert_eq!(

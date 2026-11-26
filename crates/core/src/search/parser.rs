@@ -379,7 +379,7 @@ impl Parser {
         }
 
         // Not a name the syntax knows, so it's text, as in "Re: x" or "STEAM_0:1:5"
-        if let Some(field) = near_name(name) {
+        if let Some(field) = near_name(name, value.unquoted_start()) {
             self.problem(
                 span.clone(),
                 ProblemKind::DidYouMean {
@@ -530,13 +530,22 @@ enum Flag {
     Type,
 }
 
-/// The test of a field of text
+/// The test of a field of text. A value that folds to nothing, as `chat:"` while its phrase is
+/// typed, or `chat:" "`, is as unfinished as `chat:`: every line contains it, so that it would
+/// find every demo where a player said something.
 fn text_test(op: Op, value: &str, field: Field) -> Result<Test, ProblemKind> {
-    match op {
-        Op::Contains => Ok(Test::Contains(fold(value))),
-        Op::Equals => Ok(Test::Equals(fold(value))),
-        _ => Err(ProblemKind::CantCompare(field)),
+    if !matches!(op, Op::Contains | Op::Equals) {
+        return Err(ProblemKind::CantCompare(field));
     }
+    let value = fold(value);
+    if value.is_empty() {
+        return Err(ProblemKind::Incomplete);
+    }
+    Ok(if op == Op::Equals {
+        Test::Equals(value)
+    } else {
+        Test::Contains(value)
+    })
 }
 
 /// The test of `kill:`: a class, which is the victim's, or else a kill's name (see [`kill_name`])
@@ -592,7 +601,8 @@ fn class_test(op: Op, value: &str, at_end: bool) -> Result<Test, ProblemKind> {
         "engi",
         "engie",
     ]);
-    if at_end && being_typed(value, names) {
+    // Folded, as `Class::from_name` reads it, so that `Méd` is on its way to `Médic`
+    if at_end && being_typed(&fold(value), names) {
         Err(ProblemKind::Incomplete)
     } else {
         Err(ProblemKind::NotAClass(value.to_owned()))
@@ -658,18 +668,29 @@ pub(super) fn not(node: Node) -> Node {
     }
 }
 
-/// The name of a field close to what was typed, as "player" is to "playr", for a hint
-fn near_name(typed: &str) -> Option<&'static str> {
+/// The name of a field close to what was typed, as "player" is to "playr", for a hint. Of names
+/// as close, one whose values have an order goes first for a `value` that starts as a number or
+/// a comparison does, so that `kils:>5` is `kills:` rather than `kill:`, and one of another kind
+/// for another value.
+fn near_name(typed: &str, value: &str) -> Option<&'static str> {
     let typed = typed.to_ascii_lowercase();
     let len = typed.chars().count();
     if len < 4 {
         return None;
     }
     let most = if len >= 7 { 2 } else { 1 };
+    let numeric = value.starts_with(|c: char| c.is_ascii_digit() || c == '<' || c == '>');
+    let ordered = |name: &str| {
+        matches!(Name::parse(name), Some(Name::Field(field)) if matches!(
+            field.kind(),
+            Kind::Duration | Kind::Size | Kind::Date | Kind::Count
+        ))
+    };
     Name::all()
         .map(|name| (distance(&typed, name), name))
         .filter(|(distance, _)| *distance <= most)
-        .min_by_key(|(distance, _)| *distance)
+        // The first of the closest, those of the value's kind first
+        .min_by_key(|&(distance, name)| (distance, ordered(name) != numeric))
         .map(|(_, name)| name)
 }
 
@@ -775,11 +796,18 @@ mod tests {
 
     #[test]
     fn test_near_names() {
-        assert_eq!(near_name("playr"), Some("player"));
-        assert_eq!(near_name("Sever"), Some("server"));
-        assert_eq!(near_name("recroded"), Some("recorded"));
+        assert_eq!(near_name("playr", "x"), Some("player"));
+        assert_eq!(near_name("Sever", "x"), Some("server"));
+        assert_eq!(near_name("recroded", "x"), Some("recorded"));
         // Too short to guess
-        assert_eq!(near_name("mpa"), None);
-        assert_eq!(near_name("steam"), None);
+        assert_eq!(near_name("mpa", "x"), None);
+        assert_eq!(near_name("steam", "x"), None);
+        // As close to two names, the one that takes the value goes first
+        assert_eq!(near_name("kils", ">5"), Some("kills"));
+        assert_eq!(near_name("kils", "30"), Some("kills"));
+        assert_eq!(near_name("kils", "medic"), Some("kill"));
+        assert_eq!(near_name("kils", ""), Some("kill"));
+        // Of one name, that name, whatever the value
+        assert_eq!(near_name("playr", ">5"), Some("player"));
     }
 }

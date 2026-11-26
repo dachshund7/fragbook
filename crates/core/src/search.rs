@@ -488,7 +488,7 @@ impl Field {
     /// Whether it describes a player, as the `player:` or `client:` beside it names them (see
     /// [`bind`]), rather than the demo
     #[must_use]
-    pub fn is_attribute(self) -> bool {
+    pub(crate) fn is_attribute(self) -> bool {
         match self {
             Self::Class | Self::Chat | Self::Kill | Self::Count(_) => true,
             Self::Name

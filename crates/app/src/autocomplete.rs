@@ -6,8 +6,9 @@
 //! operator typed kept and the value quoted if it must be (see [`query::quote_value`]). In a
 //! field's parentheses, as in `class:(scout OR s`, every word is a value of that field (see
 //! [`group_at`]), and completes without the field's name, also quoted where it would be read as
-//! syntax there (see [`query::quote_group_value`]). A player whose SteamID starts with the
-//! digits typed is offered by it, and not again by their name.
+//! syntax there (see [`query::quote_group_value`]); in `player:( … )`, a word begun completes
+//! first to the names of the fields about the player that start with it. A player whose SteamID
+//! starts with the digits typed is offered by it, and not again by their name.
 //!
 //! A completion replaces the whole word the caret is in, the part after the caret too. After a
 //! value it adds a space, and swallows one space that already followed the word, so that
@@ -304,12 +305,28 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
             value,
         }) = typed_term(typed)
         else {
-            return complete_name(typed, |label| complete(label, after));
+            return complete_name(typed, names(), |label| complete(label, after));
         };
         if !names().any(|known_name| known_name.eq_ignore_ascii_case(name)) {
             return Vec::new();
         }
         (name, format!("{name}:"), operator, value)
+    };
+
+    // In `player:( … )`, a word begun may also be the name of a field about the player, as
+    // `player:(x cla` on its way to `class:`. Those names go first, as they're few, and only
+    // the ones it starts, so that a player's name isn't crowded out by every name it's part of.
+    let fields = match group {
+        Some(group) if !typed.is_empty() => {
+            let start = typed.to_ascii_lowercase();
+            let admitted = Field::ALL
+                .into_iter()
+                .filter(|&field| group.admits(field))
+                .map(Field::name)
+                .filter(|name| name.starts_with(&start));
+            complete_name(typed, admitted, |label| complete(label, after))
+        }
+        _ => Vec::new(),
     };
 
     let wanted = fold(&value);
@@ -325,34 +342,40 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
     };
 
     // What's inserted: a player's name, not the SteamID3 that every label has
-    values
+    let values = values.into_iter().map(|(inserted, player)| {
+        // Without a name or an operator before it, a value starts a term
+        let quoted = if group.is_some() && operator.is_empty() {
+            query::quote_group_value(&inserted)
+        } else {
+            query::quote_value(&inserted)
+        };
+        let completion = format!("{written}{operator}{quoted} ");
+        let (query, caret) = complete(&completion, after);
+        Suggestion {
+            label: player.map_or_else(|| inserted.into_owned(), player_label),
+            query,
+            caret,
+        }
+    });
+    fields
         .into_iter()
-        .map(|(inserted, player)| {
-            // Without a name or an operator before it, a value starts a term
-            let quoted = if group.is_some() && operator.is_empty() {
-                query::quote_group_value(&inserted)
-            } else {
-                query::quote_value(&inserted)
-            };
-            let completion = format!("{written}{operator}{quoted} ");
-            let (query, caret) = complete(&completion, after);
-            Suggestion {
-                label: player.map_or_else(|| inserted.into_owned(), player_label),
-                query,
-                caret,
-            }
-        })
+        .chain(values)
+        .take(MAX_SUGGESTIONS)
         .collect()
 }
 
-/// The names of fields that contain `typed`, a name being typed, as `name:`, each completed by
+/// The names of `names` that contain `typed`, a name being typed, as `name:`, each completed by
 /// `complete`, which returns the new search and caret; nothing if it isn't letters only
-fn complete_name(typed: &str, complete: impl Fn(&str) -> (String, usize)) -> Vec<Suggestion> {
+fn complete_name<'a>(
+    typed: &str,
+    names: impl Iterator<Item = &'a str>,
+    complete: impl Fn(&str) -> (String, usize),
+) -> Vec<Suggestion> {
     if !typed.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Vec::new();
     }
     let typed = typed.to_ascii_lowercase();
-    names()
+    names
         .filter(|name| name.contains(&typed))
         .map(|name| {
             let label = format!("{name}:");
@@ -455,6 +478,21 @@ mod tests {
         assert_eq!(suggestions[0].query, "player:(x class:scout ");
         // A bare value is a player's name, as before
         assert_eq!(labels("player:(sher", None), labels("player:sher", None));
+        // Or the name of a field about the player, which goes first, by its start
+        assert_eq!(labels("player:(x cla", None), ["class:"]);
+        let suggestions = suggest("player:(x cla", None, &known());
+        assert_eq!(suggestions[0].query, "player:(x class:");
+        assert_eq!(suggestions[0].caret, "player:(x class:".len());
+        let players = labels("player:s", None);
+        assert_eq!(players.len(), 1);
+        assert_eq!(
+            labels("player:(x s", None),
+            [vec!["streak:".to_owned()], players].concat()
+        );
+        assert_eq!(labels("player:(x KILL", None), ["kill:", "kills:"]);
+        // But not the demo's fields, nor any name before a word is begun
+        assert_eq!(labels("player:(x ma", None), Vec::<String>::new());
+        assert!(!labels("player:(", None).contains(&"class:".to_owned()));
     }
 
     #[test]

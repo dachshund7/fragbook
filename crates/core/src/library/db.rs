@@ -203,7 +203,16 @@ fn prepare(mut connection: Connection) -> rusqlite::Result<Connection> {
             .collect::<rusqlite::Result<_>>()?;
         for table in tables {
             let quoted = table.replace('"', "\"\"");
-            transaction.execute_batch(&format!("DROP TABLE \"{quoted}\""))?;
+            // A virtual table's own tables go with it, so one listed can be gone by its turn. One
+            // that can't be dropped, as a virtual table of a module this SQLite lacks, stays,
+            // since this version never reads it, unless the error ended the transaction; one in
+            // the way of this version's tables fails their `CREATE TABLE` below.
+            match transaction.execute_batch(&format!("DROP TABLE IF EXISTS \"{quoted}\"")) {
+                Err(error) if !transaction.is_autocommit() => {
+                    log::warn!("Could not drop the library's table {table}, leaving it: {error}");
+                }
+                result => result?,
+            }
         }
         transaction.execute_batch(SCHEMA)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -310,6 +319,41 @@ mod tests {
                 DELETE FROM demos;",
             )
             .unwrap();
+    }
+
+    /// Another version's virtual tables go too, whose own tables go with them, and one this
+    /// SQLite can't drop stays, rather than the library not opening
+    #[test]
+    fn test_another_versions_virtual_tables_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let connection = open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE VIRTUAL TABLE words USING fts5(text);
+                PRAGMA writable_schema = ON;
+                INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql)
+                VALUES ('table', 'ghost', 'ghost', 0, 'CREATE VIRTUAL TABLE ghost USING nowhere()');
+                PRAGMA writable_schema = OFF;
+                PRAGMA user_version = 99;",
+            )
+            .unwrap();
+        drop(connection);
+
+        let connection = open(&path).unwrap();
+        let mut statement = connection
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        let tables: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tables, ["demos", "ghost", "player_text", "players"]);
+        let version: i32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

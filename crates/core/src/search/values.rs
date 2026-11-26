@@ -102,7 +102,7 @@ pub(crate) fn ordered(
         Kind::Duration => durations(field, op, value, at_end),
         Kind::Size => sizes(field, op, value, at_end),
         Kind::Date => dates(field, op, value, at_end),
-        Kind::Count => numbers(op, value, at_end, count, ProblemKind::NotACount(field)),
+        Kind::Count => counts(field, op, value, at_end),
         Kind::Text | Kind::Player | Kind::Class | Kind::Kill => return None,
     };
     Some((test, end.opened.get()))
@@ -247,6 +247,17 @@ fn count(s: &str) -> Option<Amount> {
 /// Whether `s` is written as a count is, all digits
 pub(super) fn is_count(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The test of a field of counts. A count has no fraction, so the only one still being typed at
+/// the end of the search is `10.` on its way to the range `10..20`, which is `Incomplete`.
+fn counts(field: Field, op: Op, value: &str, at_end: Option<&AtEnd>) -> Result<Test, ProblemKind> {
+    let range_begun =
+        matches!(op, Op::Contains | Op::Equals) && value.strip_suffix('.').is_some_and(is_count);
+    if at_end.is_some() && range_begun {
+        return Err(ProblemKind::Incomplete);
+    }
+    numbers(op, value, at_end, count, ProblemKind::NotACount(field))
 }
 
 /// Whether a size at the end of the search can still become one as it's typed, as `56.` on its

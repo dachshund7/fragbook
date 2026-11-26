@@ -420,7 +420,13 @@ fn test_values_still_being_typed_are_left_out() {
         "upward length:5m",
         "upward length:3:",
         "upward size:56.",
+        "upward kills:10.",
         "upward class:sc",
+        "upward class:Méd",
+        "upward class:\" med",
+        "upward map:\"",
+        "upward chat:\"",
+        "upward player:\"",
         "upward has:ta",
         "upward type:s",
         "upward map:",
@@ -432,6 +438,9 @@ fn test_values_still_being_typed_are_left_out() {
     }
     // But not before more text, nor what can't become a value
     assert!(Query::parse("class:sc upward").has_errors());
+    assert!(Query::parse("class:Méd upward").has_errors());
+    assert!(Query::parse("kills:10. upward").has_errors());
+    assert!(Query::parse("kills:>10.").has_errors());
     assert!(Query::parse("recorded:2026-13").has_errors());
     // A range whose end is being typed reads as open
     assert_eq!(which("length:20min..3"), [true, true, false]);
@@ -448,6 +457,14 @@ fn test_hints_dont_change_what_matches() {
         [ProblemKind::DidYouMean {
             typed: "playr".into(),
             field: "player"
+        }]
+    );
+    // The name that takes the value, of two as close
+    assert_eq!(
+        problems("kils:>5"),
+        [ProblemKind::DidYouMean {
+            typed: "kils".into(),
+            field: "kills"
         }]
     );
     // Searched as text
@@ -786,6 +803,10 @@ fn test_chat() {
     assert_eq!(which("chat:luck"), [true, false, false]);
     assert_eq!(which("chat:=\"good game\""), [false, true, false]);
     assert_eq!(which("chat:=good"), [false, false, false]);
+    // A value that folds to nothing is unfinished, rather than in every line, wherever it is
+    assert_eq!(which("chat:\""), [true, true, true]);
+    assert_eq!(which("-chat:\" \" upward"), which("upward"));
+    assert!(!Query::parse("player:\"\" upward").needs().analysis());
     // Folded, as typed
     assert_eq!(which("chat:GOOD"), [true, true, false]);
     // Who said it

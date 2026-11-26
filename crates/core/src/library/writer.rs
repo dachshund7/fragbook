@@ -456,8 +456,9 @@ fn parsed(
                 .collect::<Vec<_>>()
                 .join(", ")
         ))?;
-        let mut insert_text =
-            transaction.prepare_cached("INSERT INTO player_text (player, chat) VALUES (?1, ?2)")?;
+        let mut insert_text = transaction.prepare_cached(
+            "INSERT INTO player_text (player, chat, kill_kinds) VALUES (?1, ?2, ?3)",
+        )?;
         for player in &players {
             let mut values: Vec<&dyn ToSql> = vec![
                 &path,
@@ -469,9 +470,9 @@ fn parsed(
             ];
             values.extend(player.counts.iter().map(|count| count as &dyn ToSql));
             insert.execute(values.as_slice())?;
-            if !player.chat.is_empty() {
+            if !player.chat.is_empty() || !player.kill_kinds.is_empty() {
                 let id = transaction.last_insert_rowid();
-                insert_text.execute(params![id, player.chat])?;
+                insert_text.execute(params![id, player.chat, player.kill_kinds])?;
             }
         }
     }

@@ -34,6 +34,8 @@ struct TestPlayer {
     counts: [u32; Count::ALL.len()],
     /// Folded lines, one per line
     chat: String,
+    /// As `Player::kill_kinds` has them
+    kill_kinds: String,
 }
 
 impl TestPlayer {
@@ -49,7 +51,27 @@ impl TestPlayer {
             .join("\n");
         self
     }
+
+    /// The player, with these kinds of kill: the victim's class as the game numbers it, and the
+    /// kill's names as the library keeps them
+    fn killed(mut self, kinds: &[(u8, &[&str])]) -> Self {
+        self.kill_kinds = kinds
+            .iter()
+            .map(|(class, names)| {
+                let names: Vec<String> = names.iter().map(|name| super::kill_name(name)).collect();
+                format!("{class}\t{}", names.join("\t"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self
+    }
 }
+
+// Classes as the game numbers them, as kills keep their victims'
+const GAME_SCOUT: u8 = 1;
+const GAME_SOLDIER: u8 = 3;
+const GAME_MEDIC: u8 = 5;
+const GAME_SPY: u8 = 8;
 
 const SHERLOCK: u64 = 76_561_197_970_669_109;
 const WATSON: u64 = 76_561_197_960_278_073;
@@ -76,16 +98,27 @@ const SPY: usize = 7;
 
 /// A POV demo recorded by Sherlock, playing Spy, with Watson as Medic and Moriarty as Scout.
 /// Sherlock got 25 kills and a streak of 8, Watson 7 ubers, and Moriarty 31 kills and a streak of
-/// 12. Watson said "good luck" and Moriarty "game on".
+/// 12. Watson said "good luck" and Moriarty "game on". Sherlock backstabbed a Medic with the
+/// Black Rose, a drop, killed a Scout with the Spy-cicle and a Soldier with his taunt; Moriarty
+/// killed a Spy with his.
 fn pov() -> Demo {
-    let mut sherlock = player(SHERLOCK, "Sherlock", &[(SPY, 1200.0), (SCOUT, 0.5)]).did(
-        &[
-            (Count::Kills, 25),
-            (Count::Streak, 8),
-            (Count::Backstabs, 6),
-        ],
-        &["gl hf"],
-    );
+    let mut sherlock = player(SHERLOCK, "Sherlock", &[(SPY, 1200.0), (SCOUT, 0.5)])
+        .did(
+            &[
+                (Count::Kills, 25),
+                (Count::Streak, 8),
+                (Count::Backstabs, 6),
+            ],
+            &["gl hf"],
+        )
+        .killed(&[
+            (
+                GAME_MEDIC,
+                &["backstab", "black_rose", "Black Rose", "drop"],
+            ),
+            (GAME_SCOUT, &["spy_cicle", "Spy-cicle"]),
+            (GAME_SOLDIER, &["taunt_spy"]),
+        ]);
     sherlock.is_recorder = true;
     sherlock.names.push(fold("Sherlock (2)"));
     Demo {
@@ -108,7 +141,8 @@ fn pov() -> Demo {
                 &["Good luck", "nice shot"],
             ),
             player(MORIARTY, "Moriarty", &[(SCOUT, 900.0), (SOLDIER, 300.0)])
-                .did(&[(Count::Kills, 31), (Count::Streak, 12)], &["game on"]),
+                .did(&[(Count::Kills, 31), (Count::Streak, 12)], &["game on"])
+                .killed(&[(GAME_SPY, &["taunt_scout"])]),
             player(0, "BOT Gentlemanne", &[(SPY, 10.0)]),
         ]),
         ..Demo::default()
@@ -116,7 +150,8 @@ fn pov() -> Demo {
 }
 
 /// A SourceTV demo with Watson as Scout and Moriarty as Medic, which the POV demo's recorder
-/// isn't in. Watson got 30 kills and said "good game".
+/// isn't in. Watson got 30 kills and said "good game", backstabbed a Scout with the Festive Knife
+/// and killed a Medic with a scattergun, an airshot.
 fn stv() -> Demo {
     Demo {
         name: "20251026-214229-pl_borneo".into(),
@@ -132,7 +167,12 @@ fn stv() -> Demo {
         is_stv: true,
         played: true,
         players: Some(vec![
-            player(WATSON, "Watson", &[(SCOUT, 1500.0)]).did(&[(Count::Kills, 30)], &["good game"]),
+            player(WATSON, "Watson", &[(SCOUT, 1500.0)])
+                .did(&[(Count::Kills, 30)], &["good game"])
+                .killed(&[
+                    (GAME_SCOUT, &["backstab", "knife", "Festive Knife"]),
+                    (GAME_MEDIC, &["scattergun", "airshot"]),
+                ]),
             player(MORIARTY, "Moriarty", &[(MEDIC, 1600.0)]),
         ]),
         ..Demo::default()
@@ -170,6 +210,7 @@ fn truth(query: &str, demo: &Demo) -> Truth {
                 is_recorder: player.is_recorder,
                 counts: player.counts,
                 chat: &player.chat,
+                kill_kinds: &player.kill_kinds,
             })
             .collect()
     });
@@ -686,7 +727,11 @@ fn test_counts() {
     assert_eq!(which("kills:!=0"), [false, false, false]);
     assert_eq!(which("-kills:0"), [false, false, false]);
     assert!(Query::parse("kills:>3").needs().players);
+    assert!(Query::parse("kills:>3").needs().counts);
+    assert!(Query::parse("player:(x -streak:0)").needs().counts);
     assert!(!Query::parse("kills:>3").needs().chat);
+    // Only a count's field reads the counts
+    assert!(!Query::parse("class:spy kill:x chat:y").needs().counts);
     assert!(unknown_unparsed("kills:>3"));
     assert!(unknown_unparsed("-kills:>3"));
 }
@@ -829,9 +874,9 @@ fn test_count_errors() {
 /// Random text from a small alphabet of what the syntax treats specially, as `fragbook-app`'s
 /// property tests make it
 fn random_text(count: usize) -> Vec<String> {
-    const ALPHABET: [&str; 26] = [
+    const ALPHABET: [&str; 27] = [
         " ", "\"", "\\", ":", "!", "-", "(", ")", "=", "<", ">", ".", "OR", "AND", "NOT", "map",
-        "class", "player", "chat", "kills", "é", "\u{301}", "€", "😀", "\t", "1",
+        "class", "player", "chat", "kill", "kills", "é", "\u{301}", "€", "😀", "\t", "1",
     ];
     let mut rng = fastrand::Rng::with_seed(0x005e_a7c4);
     (0..count)
@@ -861,4 +906,101 @@ fn test_any_text_parses() {
         }
         let _ = which(&text);
     }
+}
+
+#[test]
+fn test_kills() {
+    assert_eq!(which("kill:backstab"), [true, true, false]);
+    assert_eq!(which("kill:=backstab"), [true, true, false]);
+    assert_eq!(which("kill:=back"), [false, false, false]);
+    assert_eq!(which("kill:drop"), [true, false, false]);
+    assert_eq!(which("kill:airshot"), [false, true, false]);
+    // By the kill feed's name or the game's, which a reskin has of its own
+    for query in [
+        "kill:black_rose",
+        "kill:\"black rose\"",
+        "kill:=\"Black Rose\"",
+        "kill:spy-cicle",
+        "kill:spy_cicle",
+        "kill:\"spy cicle\"",
+    ] {
+        assert_eq!(which(query), [true, false, false], "{query}");
+    }
+    assert_eq!(which("kill:\"festive knife\""), [false, true, false]);
+    assert_eq!(which("kill:knife"), [false, true, false]);
+    // A class is the victim's, whole: the Spy-cicle killed a Scout
+    assert_eq!(which("kill:spy"), [true, false, false]);
+    assert_eq!(which("kill:(spy -taunt)"), [false, false, false]);
+    assert_eq!(which("kill:Engi"), [false, false, false]);
+    assert_eq!(which("kill:medic"), [true, true, false]);
+    // A taunt kill named after its class, against a taunt kill of that class
+    assert_eq!(which("kill:(taunt_spy spy)"), [false, false, false]);
+    assert_eq!(which("kill:(taunt_spy soldier)"), [true, false, false]);
+    assert_eq!(which("kill:(taunt spy)"), [true, false, false]);
+    assert!(Query::parse("kill:x").needs().kill_kinds);
+    assert!(Query::parse("kill:x").needs().players);
+    assert!(!Query::parse("kill:x").needs().chat);
+    assert!(!Query::parse("kills:3").needs().kill_kinds);
+    assert!(unknown_unparsed("kill:backstab"));
+    assert!(unknown_unparsed("-kill:(backstab medic)"));
+    // A name that folds to nothing is left out, rather than finding every kill
+    assert_eq!(which("map:upward kill:_"), [true, false, false]);
+    assert_eq!(which("map:upward kill:\"-\""), [true, false, false]);
+}
+
+#[test]
+fn test_a_group_of_kill_is_one_kill() {
+    assert_eq!(which("kill:(backstab medic)"), [true, false, false]);
+    assert_eq!(which("kill:(backstab scout)"), [false, true, false]);
+    // Watson's backstab was of a Scout, his kill of a Medic another
+    assert_eq!(which("kill:backstab kill:medic"), [true, true, false]);
+    assert_eq!(
+        which("kill:((backstab OR headshot) medic)"),
+        [true, false, false]
+    );
+    assert_eq!(which("kill:(backstab -medic)"), [false, true, false]);
+    assert_eq!(which("-kill:(backstab medic)"), [false, true, false]);
+    // Bound to a player
+    assert_eq!(
+        which("player:sherlock kill:(backstab medic)"),
+        [true, false, false]
+    );
+    assert_eq!(which("player:watson kill:backstab"), [false, true, false]);
+    assert_eq!(which("player:moriarty -kill:backstab"), [true, true, false]);
+    assert_eq!(
+        which("player:sherlock -kill:backstab"),
+        [false, false, false]
+    );
+    assert_eq!(
+        which("player:(class:spy kill:(black_rose drop))"),
+        [true, false, false]
+    );
+    assert_eq!(
+        which("client:sherlock kill:(drop black_rose)"),
+        [true, false, false]
+    );
+}
+
+#[test]
+fn test_kill_and_kills_point_at_each_other() {
+    assert_eq!(
+        problems("kill:>=20 upward"),
+        [ProblemKind::CantCompare(Field::Kill)]
+    );
+    // A hint, which leaves the search as it is
+    assert_eq!(
+        problems("kill:20"),
+        [ProblemKind::KillByNumber("20".into())]
+    );
+    assert!(!Query::parse("kill:20").has_errors());
+    let message = |query: &str| {
+        Query::parse(query)
+            .problems()
+            .first()
+            .map_or_default(super::Problem::message)
+    };
+    assert!(message("kill:>=20 upward").contains("kills:"));
+    assert!(message("kill:20").contains("kills:20"));
+    assert!(message("kills:backstab upward").contains("kill:backstab"));
+    assert!(!message("deaths:backstab upward").contains("kill:"));
 }

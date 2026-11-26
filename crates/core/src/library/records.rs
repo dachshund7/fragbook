@@ -11,12 +11,18 @@
 //!   the one a player who reconnected has last. Highlights of no player in the summary, such as a
 //!   death to the world, count for no one.
 //! - Chat is each line a player said, folded, once.
+//! - The kinds of kill a player made are their kills but feign deaths and suicides, each kind
+//!   once: the victim's class, and the names `kill:` looks for, the kill icon, the weapon, the
+//!   item if it made the kill (see [`weapons`]), and the marks `drop` and `airshot`.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    demo::analyzer::{GameSummary, Highlight, HighlightPlayerSnapshot, UserId, tick_seconds},
-    search::{Count, fold},
+    demo::analyzer::{
+        GameSummary, Highlight, HighlightPlayerSnapshot, UserId, tick_seconds,
+        weapons::kill_item_name,
+    },
+    search::{Count, fold, kill_name},
 };
 
 /// A player's row in `players`, with their `player_text`
@@ -35,6 +41,8 @@ pub(super) struct PlayerRecord {
     pub(super) counts: [u32; Count::ALL.len()],
     /// The lines they said, folded, each once, one per line
     pub(super) chat: String,
+    /// The kinds of kill they made, each once, one per line, as `search::Player::kill_kinds` has them
+    pub(super) kill_kinds: String,
 }
 
 /// What a player did through the highlights
@@ -46,10 +54,56 @@ struct Tally {
     airshots: u32,
     chat: Vec<String>,
     said: HashSet<String>,
+    kill_kinds: Vec<String>,
+    seen_kinds: HashSet<String>,
 }
 
 /// The players of `summary`, as the library keeps them
 pub(super) fn records(summary: &GameSummary) -> Vec<PlayerRecord> {
+    let tick_seconds = tick_seconds(summary.interval_per_tick);
+    summary
+        .players
+        .iter()
+        .zip(tallies(summary))
+        .map(|(player, tally)| {
+            let names: Vec<String> = player.names.iter().map(|name| fold(name)).collect();
+            let mut class_seconds = Vec::with_capacity(9 * 8);
+            for ticks in player.time_on_class {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a count of ticks, far below 2^52"
+                )]
+                let seconds = ticks as f64 * tick_seconds;
+                class_seconds.extend_from_slice(&seconds.to_le_bytes());
+            }
+            let scoreboard = &player.scoreboard;
+            let counts = Count::ALL.map(|count| match count {
+                Count::Kills => scoreboard.kills,
+                Count::Deaths => scoreboard.deaths,
+                Count::Assists => scoreboard.assists,
+                Count::Ubers => scoreboard.ubercharges,
+                Count::Headshots => scoreboard.headshots,
+                Count::Backstabs => scoreboard.backstabs,
+                Count::Dominations => scoreboard.dominations,
+                Count::Airshots => tally.airshots,
+                Count::Streak => tally.longest_streak,
+            });
+            PlayerRecord {
+                steam_id: player.steam_id.parse().unwrap_or_default(),
+                name: player.name.clone(),
+                names: names.join("\n"),
+                class_seconds,
+                is_recorder: !summary.is_stv && player.user_id == summary.local_user_id,
+                counts,
+                chat: tally.chat.join("\n"),
+                kill_kinds: tally.kill_kinds.join("\n"),
+            }
+        })
+        .collect()
+}
+
+/// What each player of `summary` did through its highlights, in the order of its players
+fn tallies(summary: &GameSummary) -> Vec<Tally> {
     let index: HashMap<UserId, usize> = summary
         .players
         .iter()
@@ -69,7 +123,18 @@ pub(super) fn records(summary: &GameSummary) -> Vec<PlayerRecord> {
     for highlight in &summary.highlights {
         match &highlight.event {
             Highlight::Kill { feign: true, .. } => {}
-            Highlight::Kill { killer, victim, .. } => {
+            Highlight::Kill {
+                killer,
+                victim,
+                weapon,
+                kill_icon,
+                drop,
+                airshot,
+                victim_class,
+                item,
+                weapon_id,
+                ..
+            } => {
                 let (killer, victim) = (player_of(killer), player_of(victim));
                 if let Some(tally) = killer
                     .filter(|_| killer != victim)
@@ -77,6 +142,12 @@ pub(super) fn records(summary: &GameSummary) -> Vec<PlayerRecord> {
                 {
                     tally.streak += 1;
                     tally.longest_streak = tally.longest_streak.max(tally.streak);
+                    let item = kill_item_name(*item, *weapon_id, weapon);
+                    let kind =
+                        kind_of_kill(*victim_class, kill_icon, weapon, item, *drop, *airshot);
+                    if tally.seen_kinds.insert(kind.clone()) {
+                        tally.kill_kinds.push(kind);
+                    }
                 }
                 if let Some(tally) = victim.and_then(|victim| tallies.get_mut(victim)) {
                     tally.streak = 0;
@@ -111,46 +182,37 @@ pub(super) fn records(summary: &GameSummary) -> Vec<PlayerRecord> {
             _ => {}
         }
     }
+    tallies
+}
 
-    let tick_seconds = tick_seconds(summary.interval_per_tick);
-    summary
-        .players
-        .iter()
-        .zip(tallies)
-        .map(|(player, tally)| {
-            let names: Vec<String> = player.names.iter().map(|name| fold(name)).collect();
-            let mut class_seconds = Vec::with_capacity(9 * 8);
-            for ticks in player.time_on_class {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "a count of ticks, far below 2^52"
-                )]
-                let seconds = ticks as f64 * tick_seconds;
-                class_seconds.extend_from_slice(&seconds.to_le_bytes());
-            }
-            let scoreboard = &player.scoreboard;
-            let counts = Count::ALL.map(|count| match count {
-                Count::Kills => scoreboard.kills,
-                Count::Deaths => scoreboard.deaths,
-                Count::Assists => scoreboard.assists,
-                Count::Ubers => scoreboard.ubercharges,
-                Count::Headshots => scoreboard.headshots,
-                Count::Backstabs => scoreboard.backstabs,
-                Count::Dominations => scoreboard.dominations,
-                Count::Airshots => tally.airshots,
-                Count::Streak => tally.longest_streak,
-            });
-            PlayerRecord {
-                steam_id: player.steam_id.parse().unwrap_or_default(),
-                name: player.name.clone(),
-                names: names.join("\n"),
-                class_seconds,
-                is_recorder: !summary.is_stv && player.user_id == summary.local_user_id,
-                counts,
-                chat: tally.chat.join("\n"),
-            }
-        })
-        .collect()
+/// A kind of kill as `search::Player::kill_kinds` has it: the victim's class, then its names
+fn kind_of_kill(
+    victim_class: u8,
+    kill_icon: &str,
+    weapon: &str,
+    item: Option<&str>,
+    drop: bool,
+    airshot: bool,
+) -> String {
+    let mut names = vec![kill_name(kill_icon)];
+    let mut add = |name: String| {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    add(kill_name(weapon));
+    if let Some(item) = item {
+        add(kill_name(item));
+    }
+    if drop {
+        add("drop".to_owned());
+    }
+    if airshot {
+        add("airshot".to_owned());
+    }
+    // A class as the game numbers them is a digit
+    let victim_class = if victim_class <= 9 { victim_class } else { 0 };
+    format!("{victim_class}\t{}", names.join("\t"))
 }
 
 #[cfg(test)]
@@ -326,6 +388,41 @@ mod tests {
             },
         ]));
         assert_eq!(records[0].counts[Count::Airshots.index()], 1);
+    }
+
+    #[test]
+    fn test_the_kinds_of_kill() {
+        let kill_of = |victim_class, item, weapon_id, drop| {
+            let mut highlight = kill(1, 2);
+            if let Highlight::Kill {
+                victim_class: class,
+                item: kill_item,
+                weapon_id: id,
+                drop: kill_drop,
+                ..
+            } = &mut highlight
+            {
+                (*class, *kill_item, *id, *kill_drop) = (victim_class, item, weapon_id, drop);
+            }
+            highlight
+        };
+        let records = records(&summary(vec![
+            // A backstab of a medic with the Black Rose, as the Knife's kind, a drop, twice
+            kill_of(5, Some(727), 7, true),
+            kill_of(5, Some(727), 7, true),
+            // Without a kind of weapon, whose item isn't named
+            kill_of(1, Some(4), 0, false),
+            // Neither a feign death nor a suicide is a kill
+            feign(1, 3),
+            kill(1, 1),
+            kill(2, 1),
+        ]));
+        assert_eq!(
+            records[0].kill_kinds,
+            "5\tbackstab\tknife\tblack rose\tdrop\n1\tbackstab\tknife"
+        );
+        assert_eq!(records[1].kill_kinds, "0\tbackstab\tknife");
+        assert_eq!(records[2].kill_kinds, "");
     }
 
     #[test]

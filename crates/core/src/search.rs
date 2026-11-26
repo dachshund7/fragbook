@@ -6,8 +6,8 @@
 //!
 //! - The lexer works on the raw text, and only ASCII `-`, `"`, `(` and `)` are syntax. Values are
 //!   folded afterwards ([`fold::fold`]), so a pasted minus sign never negates.
-//! - A term on something the demo doesn't have, such as the players of a demo that hasn't been
-//!   analyzed, is false, and `-` makes it true. `field:!=x` is `-field:=x`.
+//! - A term on what only a demo's analysis knows, such as its players, is unknown for a demo that
+//!   hasn't been analyzed, and so is its negation (see [`Truth`]). `field:!=x` is `-field:=x`.
 //! - While the text has an error, such as `recorded:abc`, the query matches nothing, and the
 //!   problem says why. A hint, such as "did you mean", doesn't change what it matches.
 //! - Terms about players bind to the players named beside them: `player:x class:scout` finds
@@ -209,6 +209,10 @@ pub struct Needs {
     pub plays: bool,
     /// What the players said, from the demo's parse, which a search reads only for `chat:`
     pub chat: bool,
+    /// The kinds of kill the players made, from the demo's parse, read only for `kill:`
+    pub kill_kinds: bool,
+    /// The players' counts, from the demo's parse, read only for a count's field
+    pub counts: bool,
 }
 
 impl Needs {
@@ -245,12 +249,12 @@ enum Node {
     /// `player:( … )`: terms that are all about one player, as `player:(mad max)` is a player
     /// with both words in a name. Gone once bound.
     PlayerGroup(Box<Node>),
-    /// `chat:( … )`: terms that are all about one of a player's items of the field, as
-    /// `chat:(good game)` is a line with both words. Gone once bound.
+    /// `chat:( … )` or `kill:( … )`: terms that are all about one of a player's items of the
+    /// field, as `chat:(good game)` is a line with both words. Gone once bound.
     ItemGroup(Field, Box<Node>),
-    /// True if some item of the field (a line of chat) of the player makes the node true. Terms
-    /// of the field inside it are about that item. Only inside [`Self::AnyPlayer`]; made by
-    /// [`bind`].
+    /// True if some item of the field (a line of chat, a kind of kill) of the player makes the
+    /// node true. Terms of the field inside it are about that item. Only inside
+    /// [`Self::AnyPlayer`]; made by [`bind`].
     AnyItem(Field, Box<Node>),
 }
 
@@ -343,7 +347,8 @@ enum Test {
     Dates(DateRange),
     /// The player has this 64-bit SteamID
     SteamId(u64),
-    /// The player played the class for more than a second
+    /// For `class:`, the player played the class for more than a second; for `kill:`, the
+    /// victim's class
     Class(Class),
 }
 
@@ -373,6 +378,7 @@ pub enum Field {
     Player,
     Class,
     Chat,
+    Kill,
     Tag,
     Event,
     Folder,
@@ -384,7 +390,7 @@ pub enum Field {
 
 impl Field {
     /// Every field, in the order the help lists them
-    pub const ALL: [Self; 13 + Count::ALL.len()] = [
+    pub const ALL: [Self; 14 + Count::ALL.len()] = [
         Self::Name,
         Self::Map,
         Self::Server,
@@ -392,6 +398,7 @@ impl Field {
         Self::Player,
         Self::Class,
         Self::Chat,
+        Self::Kill,
         Self::Tag,
         Self::Event,
         Self::Folder,
@@ -420,6 +427,7 @@ impl Field {
             Self::Player => "player",
             Self::Class => "class",
             Self::Chat => "chat",
+            Self::Kill => "kill",
             Self::Tag => "tag",
             Self::Event => "event",
             Self::Folder => "folder",
@@ -455,6 +463,9 @@ impl Field {
             Self::Chat => {
                 "What a player said in the chat, e.g. chat:gg; chat:(good game) is one line with both words"
             }
+            Self::Kill => {
+                "A kill a player made: its weapon as the kill feed or the game names it (kill:black_rose, kill:\"festive knife\"), the victim's class (kill:medic), or drop or airshot; kill:(backstab medic) is one kill"
+            }
             Self::Tag => "A tag",
             Self::Event => "The text of a bookmark or killstreak",
             Self::Folder => "The folder's label or path",
@@ -470,7 +481,7 @@ impl Field {
     #[must_use]
     pub fn is_attribute(self) -> bool {
         match self {
-            Self::Class | Self::Chat | Self::Count(_) => true,
+            Self::Class | Self::Chat | Self::Kill | Self::Count(_) => true,
             Self::Name
             | Self::Map
             | Self::Server
@@ -485,16 +496,18 @@ impl Field {
         }
     }
 
-    /// Whether its values are about items a player has several of, lines of chat, so that its
-    /// parentheses are one item: `chat:(good game)` is a line with both words
+    /// Whether its values are about items a player has several of, lines of chat or kinds of
+    /// kill, so that its parentheses are one item: `chat:(good game)` is a line with both words
     fn has_items(self) -> bool {
-        self == Self::Chat
+        matches!(self, Self::Chat | Self::Kill)
     }
 
     /// What a search with a term of the field needs of a demo
     fn add_needs(self, needs: &mut Needs) {
         needs.players |= self.is_attribute();
         needs.chat |= self == Self::Chat;
+        needs.kill_kinds |= self == Self::Kill;
+        needs.counts |= matches!(self, Self::Count(_));
     }
 
     fn kind(self) -> Kind {
@@ -505,7 +518,8 @@ impl Field {
             | Self::Tag
             | Self::Event
             | Self::Folder
-            | Self::Chat => Kind::Text,
+            | Self::Chat
+            | Self::Kill => Kind::Text,
             // A name in the header, or the SteamID of the player who recorded the demo
             Self::Client | Self::Player => Kind::Player,
             Self::Class => Kind::Class,
@@ -657,6 +671,14 @@ impl DemoType {
     }
 }
 
+/// A kill's name as the library keeps it and `kill:` looks for it: folded, with `_` and `-` as
+/// spaces, so that `black_rose`, `"black rose"` and `spy-cicle` are found as the kill feed
+/// names them
+#[must_use]
+pub fn kill_name(name: &str) -> String {
+    fold(&fold(name).replace(['_', '-'], " "))
+}
+
 /// A class, as `class:` takes it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
@@ -785,6 +807,8 @@ pub enum ProblemKind {
         typed: String,
         field: &'static str,
     },
+    /// `kill:20`, which looks for a weapon by that name, where `kills:20` counts kills
+    KillByNumber(String),
     TooDeep,
     /// Something not finished, which a search leaves out, as while it's being typed
     Incomplete,
@@ -811,6 +835,7 @@ impl Problem {
             K::LoneBang
             | K::NoFieldToCompare
             | K::DidYouMean { .. }
+            | K::KillByNumber(_)
             | K::TooDeep
             | K::Incomplete => false,
         }
@@ -837,10 +862,18 @@ impl Problem {
             K::NotAClass(value) => format!(
                 "class:{value} isn't a class; class: takes scout, soldier, pyro, demoman, heavy, engineer, medic, sniper or spy"
             ),
+            K::NotACount(Field::Count(Count::Kills)) => {
+                "kills: takes a number, e.g. kills:>=20 or kills:10..20; kill:backstab finds a kind of kill"
+                    .to_owned()
+            }
             K::NotACount(field) => format!(
                 "{0} takes a number, e.g. {0}>=20 or {0}10..20",
                 name(field)
             ),
+            K::CantCompare(Field::Kill) => {
+                "kill: finds a kind of kill, and can't be compared with < or >; kills: counts them, e.g. kills:>=20"
+                    .to_owned()
+            }
             K::CantCompare(field) => {
                 format!("{} can't be compared with < or >", name(field))
             }
@@ -855,9 +888,9 @@ impl Problem {
                 "A custom profile address can't be searched for; use the player's SteamID, which their profile shows"
                     .to_owned()
             }
-            K::FieldInGroup => {
-                "A field can't go inside the parentheses of another field".to_owned()
-            }
+            K::FieldInGroup => "A field can't go inside another field's parentheses, but for \
+                class:, chat:, kill: and the counts inside player:( … )"
+                .to_owned(),
             K::Reserved => {
                 "“::” is kept for regular expressions, which aren't supported yet".to_owned()
             }
@@ -869,6 +902,9 @@ impl Problem {
             }
             K::DidYouMean { typed, field } => {
                 format!("{typed}: isn't a field, and is searched as text; did you mean {field}:?")
+            }
+            K::KillByNumber(value) => {
+                format!("kill:{value} looks for a weapon by that name; kills:{value} counts kills")
             }
             K::TooDeep => {
                 "Too many parentheses inside each other; the inner ones are ignored".to_owned()

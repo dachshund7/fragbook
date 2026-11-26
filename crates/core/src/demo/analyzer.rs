@@ -3,6 +3,7 @@ mod damage_flag;
 mod player_condition;
 mod scoreboard;
 mod weapon_class;
+pub mod weapons;
 
 use std::{
     borrow::Cow,

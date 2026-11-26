@@ -15,7 +15,7 @@ use crate::demo::FileStamp;
 
 /// The version of [`SCHEMA`]. Bump it whenever the schema, or what goes into a column, changes:
 /// the database is then made again, and filled by the next scan.
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 /// The demos, by path, and their players. `STRICT`, so that a value of the wrong type fails
 /// rather than being kept as whatever it is.
@@ -36,14 +36,12 @@ const SCHEMA_VERSION: i32 = 4;
 ///   seconds they played as each class, as nine little-endian `f64`s in the order of
 ///   `PlayerSummary::time_on_class`. The counts after them are named after
 ///   [`crate::search::Count`]'s fields, in its order (see `records`).
-/// - `player_text` has what a player said, the lines folded and joined by `\n`, for the players who
-///   said something. It's a table of its own because SQLite keeps a row of less than about 4 KB
-///   whole in its b-tree's page, so that in `players` it would make every search of the players
-///   read every player's text.
+/// - `player_text` has what a player said, the lines folded and joined by `\n`, and the kinds of
+///   kill they made, as `search::Player::kill_kinds` has them, for the players who said or killed
+///   something. It's a table of its own because SQLite keeps a row of less than about 4 KB whole
+///   in its b-tree's page, so that in `players` it would make every search of the players read
+///   every player's text.
 const SCHEMA: &str = "
-    DROP TABLE IF EXISTS player_text;
-    DROP TABLE IF EXISTS players;
-    DROP TABLE IF EXISTS demos;
     CREATE TABLE demos (
         path TEXT PRIMARY KEY NOT NULL,
         folder TEXT NOT NULL,
@@ -87,7 +85,8 @@ const SCHEMA: &str = "
     CREATE INDEX players_demo ON players (demo);
     CREATE TABLE player_text (
         player INTEGER PRIMARY KEY REFERENCES players (id) ON DELETE CASCADE,
-        chat TEXT NOT NULL
+        chat TEXT NOT NULL,
+        kill_kinds TEXT NOT NULL
     ) STRICT;
 ";
 
@@ -117,9 +116,9 @@ pub(super) fn connect(path: &Path) -> rusqlite::Result<Connection> {
 ///
 /// It deletes the database's files only when SQLite says the database is damaged or isn't one:
 /// an error such as `SQLITE_BUSY` or an I/O error may come from another instance using it.
-/// Opening reads only the first page, so it checks the rest with `quick_check` (about 0.2 s for a
-/// library of 10,000 demos): one damaged further in would otherwise fail every search, and every
-/// start after.
+/// Opening reads only the first page, so it checks the rest with `quick_check` (about 0.1 s for a
+/// library of 1,000 analyzed demos, 20 MB with their players' chat and kills): one damaged further
+/// in would otherwise fail every search, and every start after.
 pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
     match open_at(path).and_then(check) {
         Err(error)
@@ -187,16 +186,30 @@ fn prepare(mut connection: Connection) -> rusqlite::Result<Connection> {
         return Ok(connection);
     }
 
+    // Every table goes, not only this version's: one another version has may reference one of
+    // those, which would then fail every delete. Dropping a table deletes its rows, which a
+    // reference to a table of another shape fails too, so foreign keys are off meanwhile, as
+    // they can't be turned off in a transaction.
+    connection.pragma_update(None, "foreign_keys", "OFF")?;
     // Another instance can be opening the database too, so the version is checked again once
     // this one has it to itself
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != SCHEMA_VERSION {
         log::info!("Library schema version {version}, making it again");
+        let tables: Vec<String> = transaction
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for table in tables {
+            let quoted = table.replace('"', "\"\"");
+            transaction.execute_batch(&format!("DROP TABLE \"{quoted}\""))?;
+        }
         transaction.execute_batch(SCHEMA)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     transaction.commit()?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
 
     Ok(connection)
 }
@@ -255,6 +268,48 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(columns.join(", "), super::count_columns());
+    }
+
+    /// Another version's tables go too, such as one referencing a column this version's tables
+    /// don't have, and foreign keys are on again after
+    #[test]
+    fn test_another_versions_tables_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let connection = open(&path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE player_text;
+                DROP TABLE players;
+                CREATE TABLE players (demo TEXT, name TEXT);
+                CREATE TABLE future (player INTEGER REFERENCES players (rank) ON DELETE CASCADE);
+                INSERT INTO players VALUES ('a', 'x');
+                PRAGMA user_version = 99;",
+            )
+            .unwrap();
+        drop(connection);
+
+        let connection = open(&path).unwrap();
+        let future: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name = 'future'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(future, 0);
+        let foreign_keys: i64 = connection
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        connection
+            .execute_batch(
+                "INSERT INTO demos (path, folder, mtime_ns, size, fingerprint, name, server,
+                    client, map, playback_time, num_ticks, is_stv, events, tags)
+                VALUES ('a', 'f', 0, 0, x'00', 'a', '', '', '', 0, 0, 0, '[]', '[]');
+                DELETE FROM demos;",
+            )
+            .unwrap();
     }
 
     #[test]

@@ -21,8 +21,11 @@ Linux and GNOME.
   said), `tag:`, `event:`, `folder:`, `recorded:` (`recorded:2026`, `recorded:-30d`,
   `recorded:<2026-06`), `length:` (`length:>20min`), `size:`, `type:` and `has:`, and the counts
   `kills:`, `deaths:`, `assists:`, `ubers:`, `headshots:`, `backstabs:`, `dominations:`,
-  `airshots:` and `streak:` (the most kills in one life), as in `client:me streak:>=10`. In
-  `player:( … )`, which is one player, they're all about that player:
+  `airshots:` and `streak:` (the most kills in one life), as in `client:me streak:>=10`, and
+  `kill:`, a kill a player made, by its weapon as the kill feed or the game names it, the
+  victim's class, or `drop` or `airshot`: `kill:(backstab medic)` is one kill, a backstab of a
+  Medic, and most reskins, which have the icon of the weapon they're of, are found by their own
+  names, as in `kill:"festive knife"`. In `player:( … )`, which is one player, they're all about that player:
   `player:(class:sniper kills:>=30)`. The search field completes names and values,
   colors what it reads as syntax, says what's wrong with a search, with "did you mean" for a
   mistyped field, and Search Syntax explains it all

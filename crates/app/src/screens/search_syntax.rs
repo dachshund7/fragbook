@@ -122,9 +122,9 @@ fn players() -> Section {
     Section {
         title: "Players",
         description: "Only a demo's analysis knows its players, what they played, did and said, \
-                so the search can't tell for a demo that isn't analyzed yet. A class, a count or \
-                chat describes the player named beside it, or in player:( … ) the player of the \
-                parentheses",
+                so the search can't tell for a demo that isn't analyzed yet. A class, a kill, a \
+                count or chat describes the player named beside it, or in player:( … ) the \
+                player of the parentheses",
         rows: vec![
             row(
                 "player:76561197970669109 class:scout",
@@ -156,6 +156,32 @@ fn players() -> Section {
             row(
                 "class:sniper kills:>=30",
                 "Someone played Sniper, and someone, maybe another player, got 30 kills or more",
+            ),
+            row(
+                "player:hassium kill:(backstab medic)",
+                "Hassium backstabbed a Medic",
+            ),
+            row(
+                "kill:backstab kill:medic",
+                "A backstab, and a Medic killed, maybe in two kills; kill:(backstab medic) is one",
+            ),
+            row(
+                "kill:(backstab drop)",
+                "A backstab of a medic with an ÜberCharge ready",
+            ),
+            row(
+                "kill:black_rose, kill:\"festive knife\"",
+                "A weapon, as the kill feed or the game names it, so that most reskins, which \
+                    have the kill icon of the weapon they're of, are found by their own names",
+            ),
+            row(
+                "kill:taunt_spy",
+                "The Spy's taunt kill, where kill:(taunt spy) is a taunt kill on a Spy",
+            ),
+            row(
+                "kill:airshot, airshots:>0",
+                "A kill of a player blast jumping, by any weapon; a hit on one with a rocket, \
+                    grenade or crossbow bolt, the recorder's only in a POV demo",
             ),
             row("player:x chat:gg", "x said gg in the chat"),
             row(

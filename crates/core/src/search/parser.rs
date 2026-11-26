@@ -18,6 +18,7 @@ use super::{
     Class, DemoType, Field, Has, Highlight, HighlightKind, Kind, MAX_DEPTH, Needs, Node, Op,
     Problem, ProblemKind, Query, Term, Test, bind,
     fold::fold,
+    kill_name,
     lexer::{Spanned, Token, Word, keyword, tokens},
     steam_id::{self, Shape},
     values,
@@ -462,6 +463,7 @@ impl Parser {
         let test = match values::ordered(field, op, &raw, at_end) {
             // A range whose end is still being typed reads as open
             Some((test, _opened)) => test,
+            None if field == Field::Kill => kill_test(op, &raw),
             None => match field.kind() {
                 Kind::Player => player_test(op, &raw, field),
                 Kind::Class => class_test(op, &raw, at_end),
@@ -477,6 +479,9 @@ impl Parser {
                 return Node::All;
             }
         };
+        if field == Field::Kill && !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            self.problem(span.clone(), ProblemKind::KillByNumber(raw.clone()));
+        }
         self.terms.push(span);
         let term = Node::Term(Term { field, test });
         if negated { not(term) } else { term }
@@ -532,6 +537,26 @@ fn text_test(op: Op, value: &str, field: Field) -> Result<Test, ProblemKind> {
         Op::Equals => Ok(Test::Equals(fold(value))),
         _ => Err(ProblemKind::CantCompare(field)),
     }
+}
+
+/// The test of `kill:`: a class, which is the victim's, or else a kill's name (see [`kill_name`])
+fn kill_test(op: Op, value: &str) -> Result<Test, ProblemKind> {
+    if !matches!(op, Op::Contains | Op::Equals) {
+        return Err(ProblemKind::CantCompare(Field::Kill));
+    }
+    if let Some(class) = Class::from_name(value) {
+        return Ok(Test::Class(class));
+    }
+    let name = kill_name(value);
+    // `kill:_`, which would find every kill, is as unfinished as `kill:`
+    if name.is_empty() {
+        return Err(ProblemKind::Incomplete);
+    }
+    Ok(if op == Op::Equals {
+        Test::Equals(name)
+    } else {
+        Test::Contains(name)
+    })
 }
 
 /// The test of `player:`: a SteamID, in any form, or else a name

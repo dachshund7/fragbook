@@ -942,6 +942,12 @@ fn test_what_the_players_did_and_said() {
         ("chat:(good gg)", vec![]),
         ("-chat:good", vec!["b"]),
         ("player:watson -kills:0", vec!["a"]),
+        // Watson backstabbed Sherlock, a Spy
+        ("kill:(backstab spy)", vec!["a"]),
+        ("player:watson kill:knife", vec!["a"]),
+        ("player:sherlock kill:backstab", vec![]),
+        ("kill:(backstab medic)", vec![]),
+        ("kill:backstab chat:gg", vec!["a"]),
     ] {
         assert_eq!(fixture.find(query), found, "{query}");
     }

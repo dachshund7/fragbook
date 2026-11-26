@@ -2,7 +2,8 @@
 //!
 //! Terms about players are of two kinds. Identities name a player: `player:` (a name or a
 //! SteamID), a bare SteamID, `player:( … )`, and `client:`, the player who recorded the demo.
-//! Attributes describe one: `class:`, `chat:` and the counts, such as `kills:`. The rules:
+//! Attributes describe one: `class:`, `chat:`, `kill:` and the counts, such as `kills:`. The
+//! rules:
 //!
 //! - In terms joined by AND, the attributes describe each player that the identities beside them
 //!   name. So `player:x class:scout` is x playing Scout, and `player:x -class:medic` is x, not
@@ -21,14 +22,16 @@
 //! - A negated identity, `-player:x`, names no one: the demo doesn't have x.
 //! - Attributes inside `player:( … )` are about that player: `player:(class:sniper kills:>=30)`
 //!   is one player who did both, where `class:sniper kills:>=30` at the top can be two.
-//! - `chat:` is about one line of the player's: `chat:(good game)` is a line with both words, and
-//!   `chat:good chat:game` can be two. A group inside its parentheses stays about that line.
+//! - `chat:` is about one line of the player's, and `kill:` about one kind of kill they made:
+//!   `chat:(good game)` is a line with both words, and `chat:good chat:game` can be two;
+//!   `kill:(backstab medic)` is a backstab of a Medic, and `kill:backstab kill:medic` can be two
+//!   kills. A group inside their parentheses stays about that item.
 //! - `client:` with a name and no attribute stays a test of the demo's header, which needs no
 //!   analysis.
 //!
 //! The result is a tree in which every term about a player is inside a [`Node::AnyPlayer`], where
-//! it's tested on each player in turn, every term about a line inside a [`Node::AnyItem`], and
-//! without groups.
+//! it's tested on each player in turn, every term about an item (a line, a kind of kill) inside a
+//! [`Node::AnyItem`], and without groups.
 
 use super::{
     Field, Node, Term, Test,

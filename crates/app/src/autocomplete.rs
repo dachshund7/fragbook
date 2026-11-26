@@ -14,13 +14,14 @@
 //! completing in the middle of a search doesn't double it. A `-` or `NOT` before a word stays, and
 //! the keywords `AND`, `OR` and `NOT` complete to nothing.
 
-use std::{borrow::Cow, fmt::Write as _};
+use std::{borrow::Cow, fmt::Write as _, sync::LazyLock};
 
 use fragbook_core::{
+    demo::analyzer::weapons,
     library::KnownPlayer,
     search::{
-        Class, DemoType, Field, Has, TypedTerm, fold, group_at, names, steam3_text, typed_term,
-        words,
+        Class, DemoType, Field, Has, TypedTerm, fold, group_at, kill_name, names, steam3_text,
+        typed_term, words,
     },
 };
 
@@ -30,8 +31,32 @@ use crate::{query, text};
 /// all
 pub const MAX_SUGGESTIONS: usize = 50;
 
-/// The values that autocompletion offers for each field. Those of `type:`, `has:` and `class:`
-/// are fixed; the others come from the library, and the folders from the settings.
+/// What `kill:` offers: its marks, the classes, every weapon's name as the game has it, then
+/// every kill icon, each with the name `kill:` looks for (see [`kill_name`]), and once for each
+/// such name
+static KILL_VALUES: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|| {
+    // Beside the images in `crates/assets`, as `capture_points.json` is
+    let icons = include_str!("../../assets/kill_icons.tsv")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split('\t').next());
+    let mut values: Vec<(&'static str, String)> = Vec::new();
+    for value in ["drop", "airshot"]
+        .into_iter()
+        .chain(Class::ALL.iter().map(|class| class.name()))
+        .chain(weapons::names())
+        .chain(icons)
+    {
+        let name = kill_name(value);
+        if !values.iter().any(|(_, known)| *known == name) {
+            values.push((value, name));
+        }
+    }
+    values
+});
+
+/// The values that autocompletion offers for each field. Those of `type:`, `has:`, `class:` and
+/// `kill:` are fixed; the others come from the library, and the folders from the settings.
 ///
 /// Each value is kept with its folded form, which completions look in, so that a keystroke folds
 /// only what was typed.
@@ -149,6 +174,16 @@ impl KnownValues {
             Field::Event => plain(&self.events),
             Field::Folder => plain(&self.folders),
             Field::Class => fixed(&mut Class::ALL.iter().map(|class| class.name())),
+            // As `kill:` reads them, so that "black rose" finds black_rose
+            Field::Kill => {
+                let wanted = kill_name(wanted);
+                KILL_VALUES
+                    .iter()
+                    .filter(|(_, name)| name.contains(&wanted))
+                    .take(limit)
+                    .map(|(value, _)| (Cow::Borrowed(*value), None))
+                    .collect()
+            }
             Field::Player => self
                 .players
                 .iter()
@@ -246,8 +281,13 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
     };
 
     // The field, what's written before its value, and the value as typed so far. In a field's
-    // parentheses, a bare value takes the field, so its name isn't written again.
-    let group = group_at(query, start);
+    // parentheses, a bare value takes the field, so its name isn't written again; but in
+    // `player:( … )`, a field about the player is a term of its own, as `player:(x class:sc`.
+    let group = group_at(query, start).filter(|&field| {
+        field != Field::Player
+            || !typed_term(typed)
+                .is_some_and(|term| Field::from_name(term.name).is_some_and(Field::is_attribute))
+    });
     let (name, written, operator, value) = if let Some(field) = group {
         let name = field.name();
         let Some(TypedTerm {
@@ -387,6 +427,34 @@ mod tests {
         // Not a keyword, nor what can't be a name
         assert_eq!(labels("OR", None), Vec::<String>::new());
         assert_eq!(labels("5\"9", None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_kills() {
+        // The marks and classes, then the weapons, then the kill icons
+        assert_eq!(labels("kill:dro", None)[0], "drop");
+        assert_eq!(labels("kill:medi", None)[0], "medic");
+        // Not what can't kill
+        assert!(!labels("kill:medi", None).contains(&"Medi Gun".to_owned()));
+        // As kill: reads them, and the icon of the same name not again
+        assert_eq!(labels("kill:\"black rose", None), ["Black Rose"]);
+        assert_eq!(labels("kill:black_ro", None), ["Black Rose"]);
+        assert!(labels("kill:backst", None).contains(&"backstab".to_owned()));
+        assert_eq!(labels("kill:festive kn", None), Vec::<String>::new());
+        assert_eq!(labels("kill:\"festive kn", None), ["Festive Knife"]);
+        // In its parentheses too
+        assert!(labels("kill:(backstab med", None).contains(&"medic".to_owned()));
+    }
+
+    #[test]
+    fn test_fields_in_player_parentheses() {
+        // A field about the player is its own term there
+        assert_eq!(labels("player:(x class:sc", None), ["scout"]);
+        assert!(labels("player:(hassium kill:backst", None).contains(&"backstab".to_owned()));
+        let suggestions = suggest("player:(x class:sc", None, &known());
+        assert_eq!(suggestions[0].query, "player:(x class:scout ");
+        // A bare value is a player's name, as before
+        assert_eq!(labels("player:(sher", None), labels("player:sher", None));
     }
 
     #[test]

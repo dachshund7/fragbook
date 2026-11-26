@@ -44,7 +44,7 @@ use crate::{
         compare_demos_by, error::Result,
     },
     plays::PlayStats,
-    search::{Candidate, Count, Player, Query, Truth, fold},
+    search::{Candidate, Count, Needs, Player, Query, Truth, fold},
 };
 
 /// How many demos a scan has the writer read in one go
@@ -278,7 +278,7 @@ impl Library {
             let transaction = connection.transaction()?;
             let rows = demo_rows(&transaction, version)?;
             let players = if needs.players && !errors {
-                player_rows(&transaction, needs.chat)?
+                player_rows(&transaction, needs)?
             } else {
                 HashMap::new()
             };
@@ -655,33 +655,46 @@ struct PlayerRow {
     names: Vec<String>,
     class_seconds: [f64; 9],
     is_recorder: bool,
+    /// All 0 unless the search reads the counts
     counts: [u32; Count::ALL.len()],
     /// Folded lines, one per line; empty unless the search reads the chat
     chat: String,
+    /// As `search::Player::kill_kinds` has them; empty unless the search reads them
+    kill_kinds: String,
 }
 
-/// Every player of the library, by the path of their demo, with what they said if `chat`
+/// Every player of the library, by the path of their demo, with what they said and the kinds of
+/// kill they made if the search `needs` them
 fn player_rows(
     connection: &Connection,
-    chat: bool,
+    needs: Needs,
 ) -> rusqlite::Result<HashMap<String, Vec<PlayerRow>>> {
-    let columns = format!(
-        "demo, steam_id, names, class_seconds, is_recorder, {}",
-        db::count_columns()
-    );
-    // The text is read only for a search of it, which is all `player_text` is apart for
-    let sql = if chat {
-        format!(
-            "SELECT {columns}, coalesce(player_text.chat, '') FROM players
-            LEFT JOIN player_text ON player_text.player = players.id"
-        )
-    } else {
-        format!("SELECT {columns} FROM players")
+    // Only what the search looks at, as reading every column of 30,000 players takes a while: the
+    // text is read only for a search of it, which is all `player_text` is apart for
+    let mut columns = String::from("demo, steam_id, names, class_seconds, is_recorder");
+    let mut next = 5;
+    let mut add = |wanted: bool, column: &str, width: usize| {
+        wanted.then(|| {
+            columns.push_str(", ");
+            columns.push_str(column);
+            next += width;
+            next - width
+        })
     };
-    let mut statement = connection.prepare_cached(&sql)?;
+    let counts_at = add(needs.counts, &db::count_columns(), Count::ALL.len());
+    let chat_at = add(needs.chat, "coalesce(player_text.chat, '')", 1);
+    let kill_kinds_at = add(needs.kill_kinds, "coalesce(player_text.kill_kinds, '')", 1);
+    let join = if needs.chat || needs.kill_kinds {
+        " LEFT JOIN player_text ON player_text.player = players.id"
+    } else {
+        ""
+    };
+    let mut statement =
+        connection.prepare_cached(&format!("SELECT {columns} FROM players{join}"))?;
     let mut rows = statement.query([])?;
     let mut players: HashMap<String, Vec<PlayerRow>> = HashMap::new();
-    let first_count = 5;
+    let text =
+        |row: &rusqlite::Row, at: Option<usize>| at.map_or(Ok(String::new()), |at| row.get(at));
     while let Some(row) = rows.next()? {
         let steam_id: i64 = row.get(1)?;
         let names: String = row.get(2)?;
@@ -692,9 +705,11 @@ fn player_rows(
             *seconds = f64::from_le_bytes(*chunk);
         }
         let mut counts = [0; Count::ALL.len()];
-        for (index, count) in counts.iter_mut().enumerate() {
-            let value: i64 = row.get(first_count + index)?;
-            *count = u32::try_from(value).unwrap_or_default();
+        if let Some(first) = counts_at {
+            for (index, count) in counts.iter_mut().enumerate() {
+                let value: i64 = row.get(first + index)?;
+                *count = u32::try_from(value).unwrap_or_default();
+            }
         }
         players.entry(row.get(0)?).or_default().push(PlayerRow {
             steam_id: u64::try_from(steam_id).unwrap_or_default(),
@@ -702,11 +717,8 @@ fn player_rows(
             class_seconds,
             is_recorder: row.get(4)?,
             counts,
-            chat: if chat {
-                row.get(first_count + Count::ALL.len())?
-            } else {
-                String::new()
-            },
+            chat: text(row, chat_at)?,
+            kill_kinds: text(row, kill_kinds_at)?,
         });
     }
     Ok(players)
@@ -746,6 +758,7 @@ impl DemoRow {
                 is_recorder: player.is_recorder,
                 counts: player.counts,
                 chat: &player.chat,
+                kill_kinds: &player.kill_kinds,
             })
             .collect();
         // A failed parse knows no more than none, but for the players an earlier parse found,

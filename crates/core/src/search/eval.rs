@@ -51,6 +51,10 @@ pub struct Player<'a> {
     /// The lines they said in the chat, folded, one per line, so that a folded value, which has
     /// no line break, is found within one
     pub chat: &'a str,
+    /// The kinds of kill they made, one per line: the victim's class as the game numbers it, 0
+    /// if unknown, then the kill's names (`kill_name`s of its kill icon, weapon and item, and
+    /// `drop` and `airshot` for its marks), each after a tab
+    pub kill_kinds: &'a str,
 }
 
 /// What the terms inside the nodes around a node are about
@@ -58,7 +62,7 @@ pub struct Player<'a> {
 struct Scope<'p, 'a> {
     /// Inside a [`Node::AnyPlayer`]
     player: Option<&'p Player<'a>>,
-    /// Inside a [`Node::AnyItem`]: the player's item, a line of their chat
+    /// Inside a [`Node::AnyItem`]: the player's item, a line of their chat or a kind of kill
     item: Option<&'a str>,
 }
 
@@ -123,10 +127,11 @@ fn eval<'a>(node: &Node, demo: &Candidate<'a>, scope: Scope<'_, 'a>) -> Truth {
     }
 }
 
-/// The items of the field that `player` has: the lines they said
+/// The items of the field that `player` has: the lines they said, the kinds of kill they made
 fn items<'a>(field: Field, player: &Player<'a>) -> impl Iterator<Item = &'a str> {
     let text = match field {
         Field::Chat => player.chat,
+        Field::Kill => player.kill_kinds,
         _ => "",
     };
     // An empty text has no lines, rather than an empty one
@@ -207,6 +212,17 @@ fn eval_term(term: &Term, demo: &Candidate, scope: Scope) -> Truth {
         Field::Chat => scope
             .item
             .is_some_and(|line| text_matches(&term.test, [line].into_iter())),
+        // A kind of kill of the player's, as `items` gives it
+        Field::Kill => scope.item.is_some_and(|kill| {
+            let (victim, names) = kill.split_once('\t').unwrap_or((kill, ""));
+            match &term.test {
+                Test::Class(class) => victim.parse() == Ok(class.index() + 1),
+                // A folded value has no tab, so it's found within one name, and needn't be looked
+                // for in each
+                Test::Contains(wanted) => names.contains(wanted.as_str()),
+                test => text_matches(test, names.split('\t')),
+            }
+        }),
         Field::Count(count) => player.is_some_and(|player| {
             player
                 .counts

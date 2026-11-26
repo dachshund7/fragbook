@@ -51,6 +51,13 @@ before they ship:
   two weeks old: pinned to the release's commit, with the release in the comment. The Advisories
   workflow's zizmor job checks each commit against the release its comment names; to check them
   before pushing, run `GH_TOKEN=$(gh auth token) zizmor .github/workflows/`
+- [ ] Make the weapon table again, for the weapons TF2 added: fetch `tf/scripts/items/items_game.txt`
+  and `tf/resource/tf_english.txt` from [GameTracking-TF2](https://github.com/SteamDatabase/GameTracking-TF2)
+  at its latest commit, into an empty directory, and run `python3 -I
+  crates/assets/translations/weapon_names.py items_game.txt tf_english.txt "GameTracking-TF2 commit
+  <commit>" > crates/assets/translations/weapon_names.tsv`. If the table changed, bump
+  `SCHEMA_VERSION` in `crates/core/src/library/db.rs`, as the library keeps the weapons' names of
+  the kills it has
 
 When the Advisories workflow fails, read the advisory:
 

@@ -1,6 +1,7 @@
 [files]
-# The vendored parser isn't ours to spell-check, as clippy and rustfmt skip it too
-extend-exclude = ["vendor/*"]
+# The vendored parser isn't ours to spell-check, as clippy and rustfmt skip it too, and the
+# weapon table is TF2's names, as the game spells them (Chargin' Targe)
+extend-exclude = ["vendor/*", "crates/assets/translations/weapon_names.tsv"]
 
 [default.extend-identifiers]
 # "PNGs", which typos splits into PN and Gs

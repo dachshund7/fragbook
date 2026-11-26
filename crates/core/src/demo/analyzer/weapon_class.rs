@@ -1,6 +1,6 @@
 use num_derive::FromPrimitive;
 
-#[derive(Debug, Default, FromPrimitive)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, FromPrimitive)]
 #[expect(
     non_camel_case_types,
     reason = "named after the constants in the TF2 source code"
@@ -111,4 +111,39 @@ pub(crate) enum WeaponClass {
     TF_WEAPON_GRAPPLINGHOOK,
     TF_WEAPON_PASSTIME_GUN,
     TF_WEAPON_CHARGED_SMG,
+    // As the SDK goes on; the kills of 987 demos have 104, the Neon Annihilator, and 106, the Hot
+    // Hand
+    TF_WEAPON_BREAKABLE_SIGN,
+    TF_WEAPON_ROCKETPACK,
+    TF_WEAPON_SLAP,
+    TF_WEAPON_JAR_GAS,
+    TF_WEAPON_GRENADE_JAR_GAS,
+    TF_WEAPON_FLAME_BALL,
+}
+
+impl WeaponClass {
+    /// Whether it's a melee weapon's, of which a player has one
+    pub(crate) fn is_melee(self) -> bool {
+        matches!(
+            self,
+            Self::TF_WEAPON_BAT
+                | Self::TF_WEAPON_BAT_WOOD
+                | Self::TF_WEAPON_BAT_FISH
+                | Self::TF_WEAPON_BAT_GIFTWRAP
+                | Self::TF_WEAPON_BOTTLE
+                | Self::TF_WEAPON_FIREAXE
+                | Self::TF_WEAPON_CLUB
+                | Self::TF_WEAPON_CROWBAR
+                | Self::TF_WEAPON_KNIFE
+                | Self::TF_WEAPON_FISTS
+                | Self::TF_WEAPON_SHOVEL
+                | Self::TF_WEAPON_WRENCH
+                | Self::TF_WEAPON_BONESAW
+                | Self::TF_WEAPON_SWORD
+                | Self::TF_WEAPON_STICKBOMB
+                | Self::TF_WEAPON_HARVESTER_SAW
+                | Self::TF_WEAPON_BREAKABLE_SIGN
+                | Self::TF_WEAPON_SLAP
+        )
+    }
 }

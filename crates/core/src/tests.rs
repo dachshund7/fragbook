@@ -72,6 +72,44 @@ pub fn make_stv_header(header: &mut [u8]) {
     header[NICK.start..NICK.start + nick.len()].copy_from_slice(nick);
 }
 
+/// `demo`, which starts as [`test_demo_header`] does, made the start of a demo a player recorded
+/// while watching a SourceTV relay: a POV demo's header, and a `svc_ServerInfo` flagged as a
+/// SourceTV server's, which names the relay
+pub fn make_relay_server_info(demo: &mut [u8]) {
+    use bitbuffer::BitRead;
+    use tf_demo_parser::demo::{header::Header, message::ServerInfoMessage};
+
+    use crate::demo::{HEADER_SIZE, read_server_info};
+
+    let protocol = Header::read(&mut tf_demo_parser::Demo::new(demo).get_stream())
+        .unwrap()
+        .protocol;
+    let info = |demo: &[u8]| {
+        let mut stream = tf_demo_parser::Demo::new(demo.get(HEADER_SIZE..).unwrap()).get_stream();
+        let info = read_server_info(&mut stream, protocol).unwrap().unwrap();
+        (info, stream.pos())
+    };
+    let (pov, end) = info(demo);
+    assert!(!pov.stv, "the fixture demo is a POV demo");
+    // Counted back from the message's end: the replay flag, the null-terminated strings, the
+    // one-byte platform, the rest of the second part (the tick interval, the player count and the
+    // slot), the map's hash, then the first part's fields after the flag (`max_classes`,
+    // `max_crc`, `dedicated`) and the flag itself
+    let strings: usize = [&pov.game, &pov.map, &pov.skybox, &pov.server_name]
+        .iter()
+        .map(|text| (text.len() + 1) * 8)
+        .sum();
+    let hash = if protocol > 17 { 16 * 8 } else { 4 * 8 };
+    let flag =
+        end - usize::from(protocol > 15) - strings - 8 - (8 + 8 + 32) - hash - (1 + 32 + 16) - 1;
+    *demo.get_mut(HEADER_SIZE + flag / 8).unwrap() |= 1 << (flag % 8);
+    assert_eq!(
+        info(demo).0,
+        ServerInfoMessage { stv: true, ..pov },
+        "only the flag changed"
+    );
+}
+
 /// How old the demos of a [`SummariesFixture`] are: old enough for background analysis
 pub const DEMO_AGE: Duration = Duration::from_hours(1);
 
@@ -254,9 +292,14 @@ fn test_the_server_name_is_read_from_the_start() {
     }
 
     // A SourceTV demo's names its relay, not the server
-    let mut stv = named;
+    let mut stv = named.clone();
     make_stv_header(&mut stv);
     fs::write(&path, &stv).unwrap();
+    assert_eq!(start(&path).2, None);
+    // So does that of a demo recorded on a relay, whose header is a POV demo's
+    let mut relay = named;
+    make_relay_server_info(&mut relay);
+    fs::write(&path, &relay).unwrap();
     assert_eq!(start(&path).2, None);
 }
 

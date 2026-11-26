@@ -196,6 +196,8 @@ pub(crate) fn read_demo_header(path: &str) -> Result<(Header, Fingerprint)> {
 /// has only its address, from the `svc_ServerInfo` at the start of the demo's first signon packet.
 /// A SourceTV demo has none: its header names the server, and its `svc_ServerInfo` the SourceTV
 /// relay (`tv_name`, `SourceTV` as often as not), which a search shouldn't take for the server.
+/// Nor does a demo a player recorded while watching a relay: its header is a POV demo's, but its
+/// `svc_ServerInfo` is the relay's, flagged as SourceTV's, which the parse goes by too.
 ///
 /// The name is read on a best-effort basis: a demo it can't be read from has none, as does one
 /// that names no server.
@@ -230,10 +232,13 @@ pub(crate) fn read_demo_start(path: &str) -> Result<(Header, Fingerprint, Option
     Ok((header, fingerprint, hostname))
 }
 
-/// The server's name in `start`, the bytes after the header of a demo of `protocol`
+/// The server's name in `start`, the bytes after the header of a demo of `protocol`, unless it's
+/// a SourceTV relay's
 fn read_server_name(start: &[u8], protocol: u32) -> tf_demo_parser::Result<Option<String>> {
     let mut stream = tf_demo_parser::Demo::new(start).get_stream();
-    Ok(read_server_info(&mut stream, protocol)?.map(|info| info.server_name))
+    Ok(read_server_info(&mut stream, protocol)?
+        .filter(|info| !info.stv)
+        .map(|info| info.server_name))
 }
 
 /// The `svc_ServerInfo` of the first signon packet, which `stream` is at the start of, in a demo of

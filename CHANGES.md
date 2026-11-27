@@ -45,8 +45,9 @@ Linux and GNOME.
   the player it found on its players tab, rather than the one who recorded it: of several, the
   one the search names first, and of those that one term finds, the recorder if they're one, else
   the one with the most points
-- Keys for the library: Ctrl+F puts the cursor in the search, Ctrl+A selects the search's text
-  and, pressed again, every demo, Delete deletes the selected demos, and Escape deselects them
+- Keys: in the library, Ctrl+F puts the cursor in the search, Ctrl+A selects the search's text
+  and, pressed again, every demo, Delete deletes the selected demos, and Escape deselects them.
+  On a demo's timeline, Ctrl+F puts the cursor in the timeline's search
 - Background analysis: demos are parsed ahead of time, at a low priority, so that their details
   open at once and the players in them can be searched for. It pauses while TF2 is running, and
   can be turned off in the settings

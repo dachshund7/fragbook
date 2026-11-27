@@ -261,6 +261,7 @@ impl DetailsView {
         let timeline_halves = Halves::add_to(&imp.timeline_stack, timeline.widget());
 
         add_breakpoint(&page, players.tab(), timeline.tab());
+        add_shortcuts(&page, timeline.tab());
         imp.tabs.connect_visible_child_name_notify({
             let send = Rc::clone(&send);
             let rendering = rendering.clone();
@@ -828,6 +829,30 @@ fn add_breakpoint(page: &DetailsPage, players: &PlayersTab, timeline: &TimelineT
         Some(&adw::ViewSwitcherPolicy::Narrow.to_value()),
     );
     imp.breakpoint_bin.add_breakpoint(breakpoint);
+}
+
+/// The page's keys, in the capture phase as the library's are, so that the page sees them before
+/// the widget with the focus: Ctrl+F puts the focus in the timeline's search while the timeline
+/// shows, and goes on to the widget with the focus otherwise, as on another tab or while the
+/// parse loads.
+///
+/// On the page rather than the tab, which would see keys only while the focus is in it, and not
+/// while the switcher's button that showed it has it. They don't fire while a dialog or one of
+/// the page's popovers has the focus.
+fn add_shortcuts(page: &DetailsPage, timeline: &TimelineTab) {
+    let shortcuts = gtk::ShortcutController::new();
+    shortcuts.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    // The tab is the page's, and holds nothing of it, so this makes no cycle
+    let timeline = timeline.clone();
+    shortcuts.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Control>f"),
+        Some(gtk::CallbackAction::new(move |_widget, _args| {
+            // Stop if it took the focus, else on to the widget with the focus
+            glib::Propagation::from(timeline.focus_search())
+        })),
+    ));
+    page.add_controller(shortcuts);
 }
 
 /// The number of the demo's tags, on the tag button, which the narrow layout's follows

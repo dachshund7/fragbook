@@ -101,6 +101,18 @@ impl TimelineTab {
         self.label_categories();
     }
 
+    /// Puts the focus in the search with its text selected, as the library's search takes it, if
+    /// the tab shows, and says whether it did. A search entry takes the focus without selecting,
+    /// unlike the library's plain entry.
+    pub fn focus_search(&self) -> bool {
+        let search = &self.imp().search;
+        let focused = self.is_mapped() && search.grab_focus();
+        if focused {
+            search.select_region(0, -1);
+        }
+        focused
+    }
+
     /// Says on the categories button how many show, but on a narrow page, which has room for
     /// little more than Show, and says Matches there while only what the search found shows
     fn label_categories(&self) {

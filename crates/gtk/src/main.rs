@@ -20,6 +20,8 @@ mod breakpoint;
 #[cfg(target_os = "linux")]
 mod class_bar;
 #[cfg(target_os = "linux")]
+mod clip_bin;
+#[cfg(target_os = "linux")]
 mod demo_item;
 #[cfg(target_os = "linux")]
 mod details;

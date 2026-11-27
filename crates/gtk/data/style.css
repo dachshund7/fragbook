@@ -66,6 +66,18 @@ menubutton.filtering > button:checked {
   background-image: image(alpha(currentColor, 0.2));
 }
 
+/* A demo row's thumbnail, 16:9, smaller in a narrow window (`NARROW_BAR`), where the row has
+   little room for its name and its icons beside it */
+.demo-list .thumbnail-frame {
+  min-width: 160px;
+  min-height: 90px;
+}
+
+.demo-list.narrow .thumbnail-frame {
+  min-width: 120px;
+  min-height: 68px;
+}
+
 /* The help on the search syntax: each example as it's typed */
 row.syntax label.title {
   font-family: monospace;

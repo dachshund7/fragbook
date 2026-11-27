@@ -30,9 +30,11 @@ template $FragbookDemoRow: Gtk.Box {
     spacing: 4;
     valign: center;
 
+    // Its size is in `style.css`, smaller in a narrow window
     Gtk.Stack thumbnail_stack {
-      width-request: 160;
-      height-request: 90;
+      styles [
+        "thumbnail-frame",
+      ]
 
       Gtk.StackPage {
         name: "thumbnail";
@@ -101,8 +103,11 @@ template $FragbookDemoRow: Gtk.Box {
         icon-name: "object-select-symbolic";
       }
 
-      Gtk.Box tags {
-        spacing: 4;
+      // In the room the name and the icons leave, the last cut off where they don't all fit
+      $FragbookClipBin {
+        child: Gtk.Box tags {
+          spacing: 4;
+        };
       }
     }
 

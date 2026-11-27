@@ -166,6 +166,7 @@ mod imp {
         type ParentType = gtk::Box;
 
         fn class_init(class: &mut Self::Class) {
+            <crate::clip_bin::ClipBin as glib::prelude::StaticTypeExt>::ensure_type();
             class.bind_template();
         }
 
@@ -845,10 +846,17 @@ fn add_pickers(page: &LibraryPage, emit: &Emit) -> Vec<PickerButton> {
 
 /// Shows the bottom bar's buttons for `bar`: while selecting, the actions on the selection as
 /// buttons beside Select All, or in a narrow window as one menu that has Select All, so that the
-/// bar fits the window. A narrow window's header bar has no room for the pickers.
+/// bar fits the window. A narrow window's header bar has no room for the pickers, and its rows have
+/// smaller thumbnails.
 fn lay_out_bar(page: &LibraryPage, bar: BarLayout) {
     let imp = page.imp();
     imp.pickers.set_visible(!bar.narrow);
+    // Smaller thumbnails, so that a row has room for a name and its icons
+    if bar.narrow {
+        imp.list_view.add_css_class("narrow");
+    } else {
+        imp.list_view.remove_css_class("narrow");
+    }
     let buttons = bar.selecting && !bar.narrow;
     let menu = bar.selecting && bar.narrow;
     imp.tag_selected.set_visible(buttons);

@@ -35,6 +35,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::watch;
 
+pub use records::kill_names;
 use records::{PlayerRecord, Sources};
 pub use scan::normalize_folder;
 use writer::{Job, Writer};

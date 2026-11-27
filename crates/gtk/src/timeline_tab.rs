@@ -1,5 +1,5 @@
-//! The details page's timeline: the category toggles, the chat search, the player filter, and
-//! the highlights that pass them
+//! The details page's timeline: its search, the categories and players to show, the toggle of
+//! what the library's search found, and the highlights that pass them
 
 use std::{
     cell::{Cell, RefCell},
@@ -19,6 +19,8 @@ use gtk::{gio, glib};
 use crate::{images::Images, rendering::Rendering, segments};
 
 mod imp {
+    use std::cell::Cell;
+
     use adw::subclass::prelude::*;
     use gtk::{CompositeTemplate, glib};
 
@@ -26,25 +28,32 @@ mod imp {
     #[template(resource = "/io/github/dachshund7/Fragbook/ui/timeline.ui")]
     pub struct TimelineTab {
         #[template_child]
-        pub filters: gtk::TemplateChild<gtk::Box>,
+        pub search_row: gtk::TemplateChild<gtk::Box>,
         #[template_child]
-        pub categories: gtk::TemplateChild<gtk::FlowBox>,
+        pub search: gtk::TemplateChild<gtk::SearchEntry>,
         #[template_child]
         pub categories_button: gtk::TemplateChild<gtk::MenuButton>,
         #[template_child]
         pub popover_filters: gtk::TemplateChild<gtk::Box>,
         #[template_child]
-        pub search_row: gtk::TemplateChild<gtk::Box>,
-        #[template_child]
-        pub chat_search: gtk::TemplateChild<gtk::SearchEntry>,
-        #[template_child]
         pub players_button: gtk::TemplateChild<gtk::MenuButton>,
         #[template_child]
         pub players_list: gtk::TemplateChild<gtk::ListBox>,
         #[template_child]
-        pub found_check: gtk::TemplateChild<gtk::CheckButton>,
+        pub found_toggle: gtk::TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub list_stack: gtk::TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub empty_page: gtk::TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub reset: gtk::TemplateChild<gtk::Button>,
         #[template_child]
         pub list: gtk::TemplateChild<gtk::ListView>,
+        /// Whether the page is narrow, which puts the search's toggle in the Show popover
+        pub narrow: Cell<bool>,
+        /// What the categories button says: how many categories show, and whether only what the
+        /// search found does, which a narrow page has no toggle in the row for
+        pub shown: Cell<Option<(usize, bool)>>,
     }
 
     #[glib::object_subclass]
@@ -74,43 +83,45 @@ glib::wrapper! {
 }
 
 impl TimelineTab {
-    /// Puts the categories in the Show button's popover, one a line, for a narrow page, which
-    /// they would otherwise take several rows of, with the search's check button, which the row
-    /// of the chat search has no room for; or back above the chat search and in its row
+    /// Puts the toggle of what the search found in the Show button's popover, above the
+    /// categories, for a narrow page, whose row has no room for it; or back at the row's end
     pub fn set_narrow(&self, narrow: bool) {
         let imp = self.imp();
-        let categories = &*imp.categories;
-        let found = &*imp.found_check;
-        let popover = &*imp.popover_filters;
-        let in_popover = categories.parent().as_ref() == Some(popover.upcast_ref());
-        if narrow == in_popover {
+        if imp.narrow.replace(narrow) == narrow {
             return;
         }
+        let found = &*imp.found_toggle;
         if narrow {
-            imp.filters.remove(categories);
             imp.search_row.remove(found);
-            categories.set_max_children_per_line(1);
-            categories.set_min_children_per_line(1);
-            popover.append(found);
-            popover.append(categories);
+            imp.popover_filters.prepend(found);
         } else {
-            popover.remove(found);
-            popover.remove(categories);
-            in_one_line(categories);
-            imp.filters.prepend(categories);
-            // After the players' button
+            imp.popover_filters.remove(found);
             imp.search_row.append(found);
         }
-        // In line with the categories, which their flow box's children pad
-        found.set_margin_start(if narrow { 3 } else { 0 });
-        imp.categories_button.set_visible(narrow);
+        self.label_categories();
     }
-}
 
-/// Lets the categories' check buttons take one line, if they fit, as many as there are
-fn in_one_line(categories: &gtk::FlowBox) {
-    categories.set_min_children_per_line(2);
-    categories.set_max_children_per_line(categories.observe_children().n_items());
+    /// Says on the categories button how many show, but on a narrow page, which has room for
+    /// little more than Show, and says Matches there while only what the search found shows
+    fn label_categories(&self) {
+        let imp = self.imp();
+        let Some((shown, found_only)) = imp.shown.get() else {
+            return;
+        };
+        let label = if imp.narrow.get() {
+            (if found_only { "Matches" } else { "Show" }).to_owned()
+        } else if shown == Category::ALL.len() {
+            "All Categories".to_owned()
+        } else if shown == 1 {
+            "1 Category".to_owned()
+        } else {
+            format!("{shown} Categories")
+        };
+        // Only when it changes: a menu button builds its child anew for each label
+        if imp.categories_button.label().as_deref() != Some(label.as_str()) {
+            imp.categories_button.set_label(&label);
+        }
+    }
 }
 
 /// The tab and what it shows
@@ -123,9 +134,8 @@ pub struct Timeline {
     /// The indices of the highlights to mark as the search's finds, in order, read when a row is
     /// bound
     marked: Rc<RefCell<Vec<usize>>>,
-    /// The number of highlights the search found, which the found check button shows, and whether
-    /// only they show, which the Show button says
-    shown_found: Option<(usize, bool)>,
+    /// The number of highlights the search found, which the toggle shows
+    shown_found: Option<usize>,
     shown_revision: Option<u64>,
     all: gtk::CheckButton,
     categories: Vec<(Category, gtk::CheckButton)>,
@@ -154,7 +164,7 @@ impl Timeline {
                 }
             }
         });
-        imp.categories.append(&all);
+        imp.popover_filters.append(&all);
         let categories: Vec<(Category, gtk::CheckButton)> = Category::ALL
             .into_iter()
             .map(|category| {
@@ -168,26 +178,30 @@ impl Timeline {
                         }
                     }
                 });
-                imp.categories.append(&check);
+                imp.popover_filters.append(&check);
                 (category, check)
             })
             .collect();
-        in_one_line(&imp.categories);
 
         // Every change, not `search-changed`, which comes late enough for a render to undo
-        imp.chat_search.connect_changed({
+        imp.search.connect_changed({
             let send = Rc::clone(send);
-            move |search| send(Msg::ChatSearch(search.text().into()))
+            move |search| send(Msg::TimelineSearch(search.text().into()))
         });
 
-        imp.found_check.connect_toggled({
+        imp.found_toggle.connect_toggled({
             let send = Rc::clone(send);
             let rendering = rendering.clone();
-            move |check| {
+            move |toggle| {
                 if !rendering.is_on() {
-                    send(Msg::FoundOnly(check.is_active()));
+                    send(Msg::FoundOnly(toggle.is_active()));
                 }
             }
+        });
+
+        imp.reset.connect_clicked({
+            let send = Rc::clone(send);
+            move |_button| send(Msg::ResetFilters)
         });
 
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -272,27 +286,24 @@ impl Timeline {
         let imp = self.tab.imp();
         let found = details.found().len();
         let filter = details.filter();
-        let shown_found = (found, found > 0 && filter.found_only);
-        // Only when they change: a menu button builds its child anew for each label
-        if self.shown_found != Some(shown_found) {
-            let (found, found_only) = shown_found;
-            imp.found_check
-                .set_label(Some(&format!("Only search matches ({found})")));
-            imp.found_check.set_visible(found > 0);
+        if self.shown_found != Some(found) {
+            imp.found_toggle.set_label(&if found == 1 {
+                "1 Search Match".to_owned()
+            } else {
+                format!("{found} Search Matches")
+            });
+            imp.found_toggle.set_visible(found > 0);
             imp.categories_button.set_tooltip_text(Some(if found > 0 {
                 "Categories, and what the search found"
             } else {
                 "Categories"
             }));
-            // So that a narrow page, whose Show popover has the check button, says it's filtered
-            imp.categories_button
-                .set_label(if found_only { "Matches" } else { "Show" });
-            self.shown_found = Some(shown_found);
+            self.shown_found = Some(found);
         }
 
         if self.shown_filter.as_ref() != Some(filter) {
             self.rendering.during(|| {
-                imp.found_check.set_active(filter.found_only);
+                imp.found_toggle.set_active(filter.found_only);
                 let all = filter.all();
                 self.all.set_active(all == TriState::On);
                 self.all.set_inconsistent(all == TriState::Mixed);
@@ -309,12 +320,37 @@ impl Timeline {
                 1 => "1 Player".to_owned(),
                 count => format!("{count} Players"),
             });
-            if imp.chat_search.text() != filter.chat_search {
-                imp.chat_search.set_text(&filter.chat_search);
+            if imp.search.text() != filter.text {
+                imp.search.set_text(&filter.text);
             }
-            imp.chat_search
-                .set_sensitive(filter.is_visible(Category::Chat));
+            let shown = Category::ALL
+                .into_iter()
+                .filter(|category| filter.is_visible(*category))
+                .count();
+            imp.shown.set(Some((shown, found > 0 && filter.found_only)));
+            self.tab.label_categories();
             self.shown_filter = Some(filter.clone());
+        }
+
+        // Nothing shown: what the filters left out, unless there's nothing to leave out. A search
+        // waiting for the header data shows nothing yet, with the filters as they start.
+        let empty = details.highlights().is_empty()
+            && (!filter.is_reset() || summary.highlights.is_empty());
+        imp.list_stack
+            .set_visible_child_name(if empty { "empty" } else { "list" });
+        if empty {
+            let nothing = summary.highlights.is_empty();
+            imp.empty_page.set_title(if nothing {
+                "No Highlights"
+            } else {
+                "Nothing Matches"
+            });
+            imp.empty_page.set_description(if nothing {
+                None
+            } else {
+                Some("No highlights pass the filters")
+            });
+            imp.reset.set_visible(!filter.is_reset());
         }
     }
 

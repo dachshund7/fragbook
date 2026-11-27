@@ -59,6 +59,26 @@ pub struct Row {
     pub segments: Vec<Segment>,
 }
 
+impl Row {
+    /// What the row says, as plain text: its players' and teams' names, its notes and its
+    /// killstreak's count with the rest, but not its kill icons, which are only pictures
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for segment in &self.segments {
+            match segment {
+                Segment::Text(part) => text.push_str(part),
+                Segment::Player { name, .. } => text.push_str(name),
+                Segment::Team(team) => text.push_str(team_name(*team)),
+                Segment::Note { text: note, .. } => text.push_str(note),
+                Segment::Killstreak(streak) => text.push_str(&streak.to_string()),
+                Segment::KillIcon(_) => text.push(' '),
+            }
+        }
+        text
+    }
+}
+
 /// The name the game gives a team
 #[must_use]
 pub const fn team_name(team: Team) -> &'static str {

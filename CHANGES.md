@@ -27,15 +27,15 @@ Linux and GNOME.
   of the weapon they're of, are found by their own names, as in `kill:"festive knife"`. In
   `player:( … )`, which is one player, they're all about that player:
   `player:(class:sniper kills:>=30)`. `airshots:`, `streak:` and `kill:` leave the warm-up out, as
-  the scoreboard does. The search field completes names and values with Tab, which goes through them, so that its
-  completions don't cover the list while you type, colors what it reads as syntax, turns red and
-  says what's wrong with a search, with "did you mean" for a mistyped field, and Search Syntax
-  explains it all
+  the scoreboard does. The search field completes names and values with Tab, which goes through
+  them, so that its completions don't cover the list while you type, colors what it reads as
+  syntax, turns red and says what's wrong with a search, with "did you mean" for a mistyped field,
+  and Search Syntax explains it all
 - A demo opened from a search for chat, kills, airshots or streaks, such as `chat:gg`,
   `player:me kill:airshot` or `client:me streak:>=5`, opens on its timeline showing only what the
   search found: the lines, the kills, the airshots, and the kills of each streak of 5 or more.
-  Unchecking "Only search matches" shows the rest of the timeline again, with the matches marked,
-  keeping the one you were at in view
+  Turning its Search Matches button off shows the rest of the timeline again, with the matches
+  marked, keeping the one you were at in view
 - Keys for the library: Ctrl+F puts the cursor in the search, Ctrl+A selects the search's text
   and, pressed again, every demo, Delete deletes the selected demos, and Escape deselects them
 - Background analysis: demos are parsed ahead of time, at a low priority, so that their details
@@ -77,6 +77,10 @@ Linux and GNOME.
 - Drops are judged as the game judges them, only for medics with a full charge or a Vaccinator
   chunk, and most of those DemoMan missed are found. Dead Ringer feign deaths are marked in the
   timeline, and don't end the spy's life
+- The timeline's search finds any highlight, not only chat, by what it says: its players, chat,
+  capture points, and for a kill its weapon, as `kill:` names them, and the victim's class, as in
+  `scattergun medic`. Its categories are in one Show menu rather than a row of checkboxes, and
+  when the filters leave nothing, Reset Filters shows everything again
 - Demos parse about twice as fast; POV demos take half the time they did
 - Tag and bookmark changes are made to the demo's `.json` as it is when they're saved, so that
   bookmarks TF2 or another window added in the meantime stay

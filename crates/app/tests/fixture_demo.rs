@@ -10,7 +10,7 @@ use fragbook_app::{
     describe::{Segment, describe},
     players::{Teams, class_times, main_player, round_tabs},
     query::quote_value,
-    timeline::{Category, TimelineFilter, player_choices},
+    timeline::{Category, TimelineFilter, player_choices, search_texts},
 };
 use fragbook_core::{
     Backend,
@@ -18,8 +18,8 @@ use fragbook_core::{
         Demo,
         analyzer::{GameSummary, Highlight, HighlightPlayerSnapshot, UserId},
     },
-    library::{Folder, Listing, ParsedPlayers, found_highlights},
-    search::{Query, fold, kill_name},
+    library::{Folder, Listing, ParsedPlayers, found_highlights, kill_names},
+    search::{Class, Query, fold, kill_name},
 };
 
 /// The fixture demo's header data and summary
@@ -61,7 +61,8 @@ fn test_fixture_demo() {
     }
 
     // Hiding a category hides its highlights, and only them
-    let all = TimelineFilter::default().apply(&summary, &[]);
+    let texts = search_texts(&summary);
+    let all = TimelineFilter::default().apply(&summary, &[], &texts);
     assert_eq!(all.len(), summary.highlights.len());
     for category in Category::ALL {
         let mut filter = TimelineFilter::default();
@@ -72,7 +73,7 @@ fn test_fixture_demo() {
             .filter(|highlight| Category::of(&highlight.event) == category)
             .count();
         assert_eq!(
-            filter.apply(&summary, &[]).len(),
+            filter.apply(&summary, &[], &texts).len(),
             all.len() - hidden,
             "{category:?}"
         );
@@ -83,7 +84,7 @@ fn test_fixture_demo() {
     assert_eq!(player.user_id, summary.local_user_id);
     let mut filter = TimelineFilter::default();
     filter.players = vec![player.user_id];
-    let shown = filter.apply(&summary, &[]).len();
+    let shown = filter.apply(&summary, &[], &texts).len();
     assert!(0 < shown && shown < all.len());
 
     let teams = Teams::of(&summary);
@@ -182,5 +183,39 @@ fn test_the_highlights_a_search_found() {
             let highlight = &summary.highlights[index];
             matches!(highlight.event, Highlight::Kill { .. }) && !summary.in_warm_up(highlight.tick)
         }));
+    }
+}
+
+/// The timeline's search for a kind of kill shows every kill that `kill:` finds of it, as the
+/// search finds it on the timeline
+#[test]
+fn test_the_timeline_finds_what_kill_finds() {
+    let (demo, summary) = load();
+    let players = ParsedPlayers::new(&summary);
+    let texts = search_texts(&summary);
+    let mut names: Vec<String> = summary
+        .highlights
+        .iter()
+        .flat_map(|highlight| kill_names(&highlight.event))
+        .chain(Class::ALL.iter().map(|class| class.name().to_owned()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    assert!(names.len() > Class::ALL.len());
+
+    for name in &names {
+        let listing = Listing {
+            query: Query::parse(&format!("kill:{}", quote_value(name))),
+            folder: Folder::default(),
+            played: false,
+        };
+        let found = found_highlights(&listing, &demo, &players, 0);
+        let mut filter = TimelineFilter::default();
+        filter.text.clone_from(name);
+        let shown = filter.apply(&summary, &[], &texts);
+        assert!(
+            found.iter().all(|index| shown.contains(index)),
+            "{name}: {found:?} found, {shown:?} shown"
+        );
     }
 }

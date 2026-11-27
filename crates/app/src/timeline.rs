@@ -1,17 +1,27 @@
 //! The details view's timeline: which highlights it shows
 //!
-//! Highlights are shown by category, then for the chosen players, then, while chat is shown, the
-//! chat messages that match the search, and, while the page shows what the library's search found
-//! in the demo, only those (see `fragbook_core::library::found_highlights`). A highlight that
-//! involves no player, such as a round's end, passes the player filter.
+//! Highlights are shown by category, then for the chosen players, then those that have every word
+//! of the search, and, while the page shows what the library's search found in the demo, only
+//! those (see `fragbook_core::library::found_highlights`). A highlight that involves no player,
+//! such as a round's end, passes the player filter.
+//!
+//! The search looks in what each highlight's row says ([`SearchText`]): its players' names, a
+//! chat message, a capture point's name, as `describe` writes them, and for a kill, whose row
+//! shows its weapon as an icon, the names `kill:` finds it by and its victim's class. A word is
+//! found within them as the library finds a value, folded (`fold`), and in a kill's names as
+//! `kill:` reads its values (`kill_name`), so that `black_rose` finds the Black Rose and a player
+//! named `x_y` is found too. Words are only words: the library's fields and operators mean nothing
+//! here.
 
 use std::collections::HashMap;
 
-use fragbook_core::demo::analyzer::{
-    GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, UserId,
+use fragbook_core::{
+    demo::analyzer::{GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, UserId},
+    library::kill_names,
+    search::{Class, fold, kill_name},
 };
 
-use crate::TriState;
+use crate::{TriState, describe::describe};
 
 /// A kind of highlight that the timeline can hide
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,9 +139,8 @@ pub struct TimelineFilter {
     visible: [bool; Category::ALL.len()],
     /// The players whose highlights to show, or all if empty
     pub players: Vec<UserId>,
-    /// Text that shown chat messages contain, in their text or their sender's name, ignoring
-    /// case. Applies only while chat is shown.
-    pub chat_search: String,
+    /// The words that shown highlights have, in what they say (see [`SearchText`])
+    pub text: String,
     /// Whether to show only the highlights the library's search found. Applies only while it found
     /// some.
     pub found_only: bool,
@@ -143,7 +152,7 @@ impl Default for TimelineFilter {
         Self {
             visible: [true; Category::ALL.len()],
             players: Vec::new(),
-            chat_search: String::new(),
+            text: String::new(),
             found_only: false,
         }
     }
@@ -176,12 +185,33 @@ impl TimelineFilter {
         self.visible = [visible; Category::ALL.len()];
     }
 
-    /// The indices of the highlights of `summary` that pass the filter, in order, of which the
-    /// library's search found those at `found`, which are in order
+    /// Whether it shows everything it can: every category, for every player, without words. What
+    /// the library's search found isn't counted, which [`Self::reset`] leaves.
     #[must_use]
-    pub fn apply(&self, summary: &GameSummary, found: &[usize]) -> Vec<usize> {
-        let chat_search = (self.is_visible(Category::Chat) && !self.chat_search.is_empty())
-            .then(|| self.chat_search.to_lowercase());
+    pub fn is_reset(&self) -> bool {
+        self.all() == TriState::On && self.players.is_empty() && words(&self.text).is_empty()
+    }
+
+    /// Shows every category, for every player, without words, but only what the library's search
+    /// found while it did
+    pub fn reset(&mut self) {
+        *self = Self {
+            found_only: self.found_only,
+            ..Self::default()
+        };
+    }
+
+    /// The indices of the highlights of `summary` that pass the filter, in order, of which the
+    /// library's search found those at `found`, which are in order. `texts` are what the
+    /// highlights say, by index ([`search_texts`]).
+    #[must_use]
+    pub fn apply(
+        &self,
+        summary: &GameSummary,
+        found: &[usize],
+        texts: &[SearchText],
+    ) -> Vec<usize> {
+        let words = words(&self.text);
         let found_only = self.found_only && !found.is_empty();
 
         summary
@@ -192,9 +222,10 @@ impl TimelineFilter {
                 (!found_only || found.binary_search(index).is_ok())
                     && self.is_visible(Category::of(event))
                     && self.includes_players(event, &summary.aliases)
-                    && chat_search
-                        .as_deref()
-                        .is_none_or(|search| matches_chat(event, search))
+                    && (words.is_empty()
+                        || texts
+                            .get(*index)
+                            .is_some_and(|text| words.iter().all(|word| text.has(word))))
             })
             .map(|(index, _highlight)| index)
             .collect()
@@ -225,14 +256,67 @@ fn is_same_player(
     snapshot.user_id == user_id || aliases.get(&snapshot.user_id) == Some(&user_id)
 }
 
-/// Whether `highlight` isn't a chat message, or one that contains `search`, which is lowercase
-fn matches_chat(highlight: &Highlight, search: &str) -> bool {
-    match highlight {
-        Highlight::ChatMessage { sender, text } => {
-            sender.name.to_lowercase().contains(search) || text.to_lowercase().contains(search)
+/// What the timeline's search looks in for a highlight (see the module's docs)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchText {
+    /// What its row says, folded
+    text: String,
+    /// For a kill, the names `kill:` finds it by, then its victim's class, if known
+    kill_names: Vec<String>,
+}
+
+impl SearchText {
+    #[must_use]
+    pub fn of(highlight: &Highlight) -> Self {
+        let mut kill_names = kill_names(highlight);
+        if let Highlight::Kill { victim_class, .. } = highlight
+            && let Some(class) = Class::ALL
+                .into_iter()
+                .find(|class| class.index() + 1 == usize::from(*victim_class))
+        {
+            kill_names.push(class.name().to_owned());
         }
-        _ => true,
+        Self {
+            text: fold(&describe(highlight).text()),
+            kill_names,
+        }
     }
+
+    fn has(&self, word: &Word) -> bool {
+        self.text.contains(&word.folded)
+            || self
+                .kill_names
+                .iter()
+                .any(|name| name.contains(&word.kill_name))
+    }
+}
+
+/// What the timeline's search looks in for each highlight of `summary`, by index
+#[must_use]
+pub fn search_texts(summary: &GameSummary) -> Vec<SearchText> {
+    summary
+        .highlights
+        .iter()
+        .map(|highlight| SearchText::of(&highlight.event))
+        .collect()
+}
+
+/// A word of the timeline's search, as it's looked for
+struct Word {
+    folded: String,
+    /// As `kill:` reads a value
+    kill_name: String,
+}
+
+/// The words of `text`, but for those that fold to nothing, which would be found everywhere
+fn words(text: &str) -> Vec<Word> {
+    text.split_whitespace()
+        .map(|word| Word {
+            folded: fold(word),
+            kill_name: kill_name(word),
+        })
+        .filter(|word| !word.folded.is_empty() && !word.kill_name.is_empty())
+        .collect()
 }
 
 /// The players to choose from for the player filter, with their user IDs, sorted by name ignoring
@@ -258,7 +342,7 @@ pub(crate) mod tests {
         UserId,
     };
 
-    use super::{Category, TimelineFilter, player_choices};
+    use super::{Category, TimelineFilter, player_choices, search_texts};
     use crate::TriState;
 
     pub fn snapshot(user_id: u16, name: &str, team: Team) -> HighlightPlayerSnapshot {
@@ -310,7 +394,28 @@ pub(crate) mod tests {
     }
 
     fn shown(filter: &TimelineFilter, summary: &GameSummary) -> Vec<usize> {
-        filter.apply(summary, &[])
+        filter.apply(summary, &[], &search_texts(summary))
+    }
+
+    /// A kill by player 1 of player 2 with the Black Rose, as a backstab of a Medic
+    fn backstab() -> Highlight {
+        let mut highlight = kill(1, 2);
+        if let Highlight::Kill {
+            weapon,
+            kill_icon,
+            victim_class,
+            item,
+            weapon_id,
+            ..
+        } = &mut highlight
+        {
+            "knife".clone_into(weapon);
+            "backstab".clone_into(kill_icon);
+            *victim_class = 5;
+            *item = Some(727);
+            *weapon_id = 7;
+        }
+        highlight
     }
 
     #[test]
@@ -380,25 +485,81 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_chat_search() {
+    fn test_text_search() {
         let summary = summary(vec![
             chat(1, "Alice", "gg"),
             chat(2, "Bob", "GG WP"),
-            chat(3, "Carol", "hello"),
+            chat(3, "Carol", "hellö"),
             kill(1, 2),
+            backstab(),
+            Highlight::PointCaptured {
+                point_name: "#Gravelpit_cap_A".into(),
+                capturing_team: 2,
+                cappers: vec![snapshot(4, "Dan_the_man", Team::Red)],
+            },
+            Highlight::Pause { pause: true },
         ]);
+        let mut filter = TimelineFilter::default();
+        let mut search = |text: &str| {
+            filter.text = text.into();
+            shown(&filter, &summary)
+        };
+
+        // Nothing, or nothing but spaces: everything
+        assert_eq!(search(""), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(search("  "), [0, 1, 2, 3, 4, 5, 6]);
+        // Ignoring case and accents, in what was said or who said it
+        assert_eq!(search("gg"), [0, 1]);
+        assert_eq!(search("HELLO"), [2]);
+        assert_eq!(search("car"), [2]);
+        // Every word
+        assert_eq!(search("gg wp"), [1]);
+        assert_eq!(search("wp alice"), Vec::<usize>::new());
+        // The players a kill names, and its weapon, as `kill:` has it
+        assert_eq!(search("victim"), [3, 4]);
+        assert_eq!(search("rocket"), [3]);
+        assert_eq!(search("Black_Rose"), [4]);
+        assert_eq!(search("rose backstab"), [4]);
+        // The victim's class
+        assert_eq!(search("medic"), [4]);
+        // The point captured, and a capper by their name as it's written
+        assert_eq!(search("radio tower"), [5]);
+        assert_eq!(search("dan_the"), [5]);
+        // A pause, by what its row says
+        assert_eq!(search("paused"), [6]);
+        // Not the library's syntax
+        assert_eq!(search("kill:backstab"), Vec::<usize>::new());
+
+        // Whatever categories are shown
+        filter.text = "gg".into();
+        filter.set_visible(Category::Chat, false);
+        assert_eq!(shown(&filter, &summary), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn test_reset() {
         let mut filter = TimelineFilter {
-            chat_search: "gg".into(),
+            players: vec![1u16.into()],
+            text: "gg".into(),
+            found_only: true,
             ..TimelineFilter::default()
         };
-        // Ignoring case, in the text or the name, and other highlights pass
-        assert_eq!(shown(&filter, &summary), [0, 1, 3]);
-        filter.chat_search = "car".into();
-        assert_eq!(shown(&filter, &summary), [2, 3]);
-
-        // Only while chat is shown
         filter.set_visible(Category::Chat, false);
-        assert_eq!(shown(&filter, &summary), [3]);
+        assert!(!filter.is_reset());
+        filter.reset();
+        assert!(filter.is_reset());
+        // What the search found stays
+        assert!(filter.found_only);
+        assert_eq!(
+            filter,
+            TimelineFilter {
+                found_only: true,
+                ..TimelineFilter::default()
+            }
+        );
+        // Words that are only spaces are none
+        filter.text = " ".into();
+        assert!(filter.is_reset());
     }
 
     #[test]
@@ -413,19 +574,19 @@ pub(crate) mod tests {
             found_only: true,
             ..TimelineFilter::default()
         };
-        assert_eq!(filter.apply(&summary, &[0, 2]), [0, 2]);
+        assert_eq!(filter.apply(&summary, &[0, 2], &[]), [0, 2]);
         // With the other filters
         filter.players = vec![2u16.into()];
-        assert_eq!(filter.apply(&summary, &[0, 2]), [2]);
+        assert_eq!(filter.apply(&summary, &[0, 2], &[]), [2]);
         filter.players.clear();
         filter.set_visible(Category::Chat, false);
-        assert_eq!(filter.apply(&summary, &[0, 1, 2]), [1]);
+        assert_eq!(filter.apply(&summary, &[0, 1, 2], &[]), [1]);
 
         // Only while the search found some
         filter.set_visible(Category::Chat, true);
-        assert_eq!(filter.apply(&summary, &[]), [0, 1, 2, 3]);
+        assert_eq!(filter.apply(&summary, &[], &[]), [0, 1, 2, 3]);
         filter.found_only = false;
-        assert_eq!(filter.apply(&summary, &[0, 2]), [0, 1, 2, 3]);
+        assert_eq!(filter.apply(&summary, &[0, 2], &[]), [0, 1, 2, 3]);
     }
 
     #[test]

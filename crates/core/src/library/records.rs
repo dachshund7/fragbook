@@ -215,13 +215,7 @@ fn tallies(summary: &GameSummary) -> Vec<Tally> {
             Highlight::Kill {
                 killer,
                 victim,
-                weapon,
-                kill_icon,
-                drop,
-                airshot,
                 victim_class,
-                item,
-                weapon_id,
                 killer_life,
                 ..
             } => {
@@ -237,9 +231,7 @@ fn tallies(summary: &GameSummary) -> Vec<Tally> {
                     }
                     if !warm_up {
                         tally.streak.push(index);
-                        let item = kill_item_name(*item, *weapon_id, weapon);
-                        let kind =
-                            kind_of_kill(*victim_class, kill_icon, weapon, item, *drop, *airshot);
+                        let kind = kind_of_kill(*victim_class, &kill_names(&highlight.event));
                         tally.kill_kinds.add(kind, index);
                     }
                 }
@@ -281,15 +273,25 @@ fn tallies(summary: &GameSummary) -> Vec<Tally> {
     tallies
 }
 
-/// A kind of kill as `search::Player::kill_kinds` has it: the victim's class, then its names
-fn kind_of_kill(
-    victim_class: u8,
-    kill_icon: &str,
-    weapon: &str,
-    item: Option<&str>,
-    drop: bool,
-    airshot: bool,
-) -> String {
+/// The names `kill:` finds a kill by, each once, as [`kill_name`] folds them, in order: its kill
+/// icon's, its weapon's as the kill feed has it, the name of the weapon that made it, by the item
+/// held or the icon (see [`weapons`](crate::demo::analyzer::weapons)), and the marks `drop` and
+/// `airshot`. Empty for a highlight that isn't a kill. A feign death has them too, though it's no
+/// kind of kill a player made.
+#[must_use]
+pub fn kill_names(highlight: &Highlight) -> Vec<String> {
+    let Highlight::Kill {
+        weapon,
+        kill_icon,
+        drop,
+        airshot,
+        item,
+        weapon_id,
+        ..
+    } = highlight
+    else {
+        return Vec::new();
+    };
     let mut names = vec![kill_name(kill_icon)];
     let mut add = |name: String| {
         if !name.is_empty() && !names.contains(&name) {
@@ -297,15 +299,20 @@ fn kind_of_kill(
         }
     };
     add(kill_name(weapon));
-    if let Some(item) = item {
+    if let Some(item) = kill_item_name(*item, *weapon_id, weapon) {
         add(kill_name(item));
     }
-    if drop {
+    if *drop {
         add("drop".to_owned());
     }
-    if airshot {
+    if *airshot {
         add("airshot".to_owned());
     }
+    names
+}
+
+/// A kind of kill as `search::Player::kill_kinds` has it: the victim's class, then its names
+fn kind_of_kill(victim_class: u8, names: &[String]) -> String {
     // A class as the game numbers them is a digit
     let victim_class = if victim_class <= 9 { victim_class } else { 0 };
     format!("{victim_class}\t{}", names.join("\t"))

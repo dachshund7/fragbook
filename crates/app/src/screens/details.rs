@@ -40,7 +40,7 @@ use crate::{
     request::{Reply, Request},
     settings::SettingsChange,
     tags::{TagChange, TagPicker},
-    timeline::{Category, TimelineFilter},
+    timeline::{self, Category, SearchText, TimelineFilter},
 };
 
 /// The link the thumbnail's placeholder offers, to contribute one
@@ -67,7 +67,10 @@ pub enum Msg {
     AllCategories,
     /// The players the timeline is about, none for all
     TimelinePlayers(Vec<UserId>),
-    ChatSearch(String),
+    /// The timeline's search
+    TimelineSearch(String),
+    /// Shows every category, for every player, without words, as the empty timeline offers
+    ResetFilters,
     /// Shows only what the library's search found on the timeline, or everything
     FoundOnly(bool),
     /// A click on a play option: the main button's or the menu's
@@ -260,6 +263,9 @@ pub struct Details {
     search: Option<Listing>,
     /// The parse's players as the search reads them, made once for each parse
     parsed_players: Option<ParsedPlayers>,
+    /// What the parse's highlights say, by index, for the timeline's search, made once for each
+    /// parse
+    search_texts: Vec<SearchText>,
     /// The indices of the highlights the search found, in order
     found: Arc<[usize]>,
     /// Whether the page is on the timeline for the search, which it leaves if the search finds
@@ -297,6 +303,7 @@ impl Details {
             awaiting_found: finds,
             search,
             parsed_players: None,
+            search_texts: Vec::new(),
             found: Arc::new([]),
             highlights: Arc::new([]),
             highlights_revision: 0,
@@ -470,8 +477,12 @@ impl Details {
                 self.filter.players = players;
                 self.filter_highlights();
             }
-            Msg::ChatSearch(search) => {
-                self.filter.chat_search = search;
+            Msg::TimelineSearch(text) => {
+                self.filter.text = text;
+                self.filter_highlights();
+            }
+            Msg::ResetFilters => {
+                self.filter.reset();
                 self.filter_highlights();
             }
             Msg::FoundOnly(found_only) => {
@@ -612,22 +623,7 @@ impl Details {
                 }
             }
             Reply::Details { generation, result } if self.summary.is_current(generation) => {
-                match &result {
-                    Ok(summary) => {
-                        if self.player.is_none() {
-                            self.player =
-                                players::main_player(summary).map(|player| player.user_id);
-                        }
-                    }
-                    Err(error) => log::error!("Could not analyze {}: {error}", self.path),
-                }
-                self.parsed_players = self
-                    .search
-                    .as_ref()
-                    .and(result.as_ref().ok())
-                    .map(|summary| ParsedPlayers::new(summary));
-                self.summary.value = Some(result);
-                self.find();
+                self.parsed(result);
             }
             Reply::KnownTags(known) => self.tag_picker.set_known_tags(known),
             Reply::TagsSet { path, result } if path == self.path => {
@@ -715,10 +711,34 @@ impl Details {
         self.play.tick(now);
     }
 
+    /// The parse arrived, or failed
+    fn parsed(&mut self, result: Result<Arc<GameSummary>, String>) {
+        match &result {
+            Ok(summary) => {
+                if self.player.is_none() {
+                    self.player = players::main_player(summary).map(|player| player.user_id);
+                }
+            }
+            Err(error) => log::error!("Could not analyze {}: {error}", self.path),
+        }
+        self.parsed_players = self
+            .search
+            .as_ref()
+            .and(result.as_ref().ok())
+            .map(|summary| ParsedPlayers::new(summary));
+        self.search_texts = result.as_ref().map_or_else(
+            |_error| Vec::new(),
+            |summary| timeline::search_texts(summary),
+        );
+        self.summary.value = Some(result);
+        self.find();
+    }
+
     fn load_all(&mut self) -> Vec<Command> {
         let mut commands = self.load_demo();
         self.summary.value = None;
         self.parsed_players = None;
+        self.search_texts = Vec::new();
         commands.push(Command::Request(Request::Details {
             generation: self.summary.start(),
             path: self.path.clone(),
@@ -790,7 +810,9 @@ impl Details {
         let highlights: Arc<[usize]> = self
             .loaded_summary()
             .filter(|_summary| !waiting)
-            .map_or_else(Vec::new, |summary| self.filter.apply(summary, &self.found))
+            .map_or_else(Vec::new, |summary| {
+                self.filter.apply(summary, &self.found, &self.search_texts)
+            })
             .into();
         if highlights != self.highlights {
             self.highlights = highlights;
@@ -1650,6 +1672,21 @@ mod tests {
         assert_eq!(&**details.highlights(), [0, 1, 2, 3]);
         assert_eq!(details.marked(), [0, 3]);
         assert!(details.highlights_revision() > revision);
+
+        // The timeline's search, in what the highlights say: Alice's name, in the kill too
+        details.update(Msg::TimelineSearch("hello".into()), &context(), now);
+        assert_eq!(&**details.highlights(), [2]);
+        details.update(Msg::TimelineSearch("killer".into()), &context(), now);
+        assert_eq!(&**details.highlights(), [1]);
+        // Back to only what the library's search found, which the timeline's search narrows
+        details.update(Msg::FoundOnly(true), &context(), now);
+        assert_eq!(&**details.highlights(), Vec::<usize>::new());
+        // Reset Filters clears the timeline's, and keeps the library's search's
+        details.update(Msg::Category(super::Category::Chat, false), &context(), now);
+        details.update(Msg::ResetFilters, &context(), now);
+        assert!(details.filter().is_reset());
+        assert!(details.filter().found_only);
+        assert_eq!(&**details.highlights(), [0, 3]);
 
         // A search that can't find lines or kills opens the page as usual
         for listing in [None, search("map:badwater -chat:gg")] {

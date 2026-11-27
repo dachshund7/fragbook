@@ -1,85 +1,105 @@
 using Gtk 4.0;
+using Adw 1;
 
 // The timeline tab: its filters, and the highlights that pass them
 template $FragbookTimelineTab: Gtk.Box {
   orientation: vertical;
 
-  Gtk.Box filters {
-    orientation: vertical;
+  // One row, which keeps the details page's minimum height within a tiling window manager's
+  // shorter tiles
+  Gtk.Box search_row {
     spacing: 6;
     margin-top: 12;
     margin-bottom: 6;
     margin-start: 12;
     margin-end: 12;
 
-    // In one row when they fit, each as wide as its label, which keeps the window's minimum
-    // height within a tiling window manager's shorter tiles; they wrap in a narrower window,
-    // and go into the Show button's popover in the details page's narrow layout. The code lets
-    // them take as many to a line as there are (`in_one_line`).
-    Gtk.FlowBox categories {
-      selection-mode: none;
-      column-spacing: 12;
+    Gtk.SearchEntry search {
+      placeholder-text: "Search the timeline";
+      tooltip-text: "Find the highlights with every word: players, chat, weapons, classes and capture points. The library's fields and operators don't apply here.";
+      hexpand: true;
     }
 
-    Gtk.Box search_row {
-      spacing: 6;
+    // The categories, with the search's toggle in a narrow page, which the row has no room for
+    Gtk.MenuButton categories_button {
+      tooltip-text: "Categories";
 
-      Gtk.SearchEntry chat_search {
-        placeholder-text: "Filter chat messages";
-        hexpand: true;
-      }
+      popover: Gtk.Popover {
+        child: Gtk.Box popover_filters {
+          orientation: vertical;
+          spacing: 6;
+        };
+      };
+    }
 
-      Gtk.MenuButton categories_button {
-        label: "Show";
-        tooltip-text: "Categories";
-        visible: false;
+    Gtk.MenuButton players_button {
+      label: "All Players";
 
-        popover: Gtk.Popover {
-          child: Gtk.Box popover_filters {
-            orientation: vertical;
-            spacing: 6;
+      popover: Gtk.Popover {
+        child: Gtk.ScrolledWindow {
+          hscrollbar-policy: never;
+          // Else it takes the rows' narrowest width, and wraps each name a letter or two a line
+          propagate-natural-width: true;
+          propagate-natural-height: true;
+          max-content-height: 400;
+
+          child: Gtk.ListBox players_list {
+            selection-mode: none;
+
+            styles [
+              "navigation-sidebar",
+            ]
           };
         };
-      }
+      };
+    }
 
-      Gtk.MenuButton players_button {
-        label: "All Players";
-
-        popover: Gtk.Popover {
-          child: Gtk.ScrolledWindow {
-            hscrollbar-policy: never;
-            // Else it takes the rows' narrowest width, and wraps each name a letter or two a line
-            propagate-natural-width: true;
-            propagate-natural-height: true;
-            max-content-height: 400;
-
-            child: Gtk.ListBox players_list {
-              selection-mode: none;
-
-              styles [
-                "navigation-sidebar",
-              ]
-            };
-          };
-        };
-      }
-
-      // Shows only what the library's search found, when the page was opened from one that
-      // found some
-      Gtk.CheckButton found_check {
-        visible: false;
-      }
+    // Shows only what the library's search found, when the page was opened from one that found
+    // some, or everything with those marked
+    Gtk.ToggleButton found_toggle {
+      visible: false;
+      tooltip-text: "Show only what the library's search found";
     }
   }
 
-  Gtk.ScrolledWindow {
-    hscrollbar-policy: never;
+  Gtk.Stack list_stack {
     vexpand: true;
 
-    child: Gtk.ListView list {
-      styles [
-        "timeline",
-      ]
-    };
+    Gtk.StackPage {
+      name: "list";
+
+      child: Gtk.ScrolledWindow {
+        hscrollbar-policy: never;
+
+        child: Gtk.ListView list {
+          styles [
+            "timeline",
+          ]
+        };
+      };
+    }
+
+    // What the filters left nothing of
+    Gtk.StackPage {
+      name: "empty";
+
+      child: Adw.StatusPage empty_page {
+        icon-name: "edit-find-symbolic";
+
+        child: Gtk.Button reset {
+          label: "_Reset Filters";
+          use-underline: true;
+          halign: center;
+
+          styles [
+            "pill",
+          ]
+        };
+
+        styles [
+          "compact",
+        ]
+      };
+    }
   }
 }

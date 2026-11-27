@@ -27,7 +27,8 @@ Linux and GNOME.
   of the weapon they're of, are found by their own names, as in `kill:"festive knife"`. In
   `player:( … )`, which is one player, they're all about that player:
   `player:(class:sniper kills:>=30)`. `airshots:`, `streak:` and `kill:` leave the warm-up out, as
-  the scoreboard does. The search field completes names and values, colors what it reads as syntax,
+  the scoreboard does. The search field completes names and values with Tab, which goes through them, so that its
+  completions don't cover the list while you type, colors what it reads as syntax, turns red and
   says what's wrong with a search, with "did you mean" for a mistyped field, and Search Syntax
   explains it all
 - A demo opened from a search for chat, kills, airshots or streaks, such as `chat:gg`,

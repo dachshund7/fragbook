@@ -21,8 +21,8 @@ use fragbook_core::{
     demo::analyzer::weapons,
     library::KnownPlayer,
     search::{
-        Class, DemoType, Field, Has, TypedTerm, fold, group_at, kill_name, names, steam3_text,
-        typed_term, words,
+        Class, DemoType, Field, Has, TypedTerm, Word, fold, group_at, kill_name, names,
+        steam3_text, typed_term, words,
     },
 };
 
@@ -255,6 +255,23 @@ pub struct Suggestion {
     pub caret: usize,
 }
 
+/// Whether a word to complete has been begun at the byte offset `caret` of `query`: the caret is
+/// in a word, or at its end, after at least its first character. Between words or at the start
+/// of one, nothing has been typed, though [`suggest`] offers what a new word there could be; and
+/// the keywords `AND`, `OR` and `NOT` complete to nothing.
+#[must_use]
+pub fn begun(query: &str, caret: usize) -> bool {
+    word_at(query, text::floor_boundary(query, caret)).is_some_and(|word| !word.is_keyword)
+}
+
+/// The word the caret, a byte offset on a character boundary, is in or at the end of, but not at
+/// the start of
+fn word_at(query: &str, caret: usize) -> Option<Word> {
+    words(query)
+        .into_iter()
+        .find(|word| word.range.start < caret && caret <= word.range.end)
+}
+
 /// The completions of the word at the byte offset `caret` of `query`, or of the last word if
 /// `caret` is `None`
 ///
@@ -262,9 +279,7 @@ pub struct Suggestion {
 #[must_use]
 pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Suggestion> {
     let caret = text::floor_boundary(query, caret.unwrap_or(query.len()));
-    let word = words(query)
-        .into_iter()
-        .find(|word| word.range.start < caret && caret <= word.range.end);
+    let word = word_at(query, caret);
     let (start, end) = match &word {
         Some(word) if word.is_keyword => return Vec::new(),
         Some(word) => (word.range.start, word.range.end),
@@ -397,7 +412,7 @@ mod tests {
         search::Field,
     };
 
-    use super::{KnownValues, MAX_SUGGESTIONS, Suggestion, suggest};
+    use super::{KnownValues, MAX_SUGGESTIONS, Suggestion, begun, suggest};
     use crate::{tests::random_text, text};
 
     fn known() -> KnownValues {
@@ -450,6 +465,30 @@ mod tests {
         // Not a keyword, nor what can't be a name
         assert_eq!(labels("OR", None), Vec::<String>::new());
         assert_eq!(labels("5\"9", None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_begun() {
+        // Nothing typed: an empty search, between words, or at the start of one
+        assert!(!begun("", 0));
+        assert!(!begun("map:x ", 6));
+        assert!(!begun("map:x pla", 6));
+        assert!(!begun("a  b", 2));
+        // In a word, or at its end, its field's name and an operator included
+        assert!(begun("pla", 3));
+        assert!(begun("pla", 1));
+        assert!(begun("map:", 4));
+        assert!(begun("map:x pla", 5));
+        assert!(begun("map:x pla", 9));
+        assert!(begun("kills:>=", 8));
+        assert!(begun("-ma", 3));
+        // A keyword completes to nothing
+        assert!(!begun("a OR", 4));
+        assert!(!begun("NOT", 2));
+        // A caret past the end is at the end; one inside a character, before it
+        assert!(begun("pla", 99));
+        assert!(!begun("é", 1));
+        assert!(begun("é", 2));
     }
 
     #[test]
@@ -692,6 +731,7 @@ mod tests {
         let known = known();
         for query in random_text(1000) {
             for caret in 0..=query.len() + 1 {
+                let _ = begun(&query, caret);
                 for suggestion in suggest(&query, Some(caret), &known) {
                     assert!(
                         suggestion.query.is_char_boundary(suggestion.caret),

@@ -11,6 +11,7 @@
 pub mod autocomplete;
 pub mod batch;
 pub mod bookmarks;
+pub mod completion;
 #[cfg(target_os = "linux")]
 pub mod demoman_import;
 pub mod describe;

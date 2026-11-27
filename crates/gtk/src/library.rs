@@ -678,6 +678,7 @@ impl LibraryView {
             list.typed_problems(),
             list.suggestions(),
             list.suggestions_revision(),
+            list.completing(),
         );
         self.render_sort(list.sort());
         // Why a search that needs the play history found nothing comes first: the search's own

@@ -236,6 +236,13 @@ impl Library {
         self.suggestions_revision
     }
 
+    /// Whether a word to complete has been begun at the caret, which decides when the completions
+    /// open (see [`crate::completion`])
+    #[must_use]
+    pub fn completing(&self) -> bool {
+        autocomplete::begun(&self.text, self.caret)
+    }
+
     #[must_use]
     pub const fn sort(&self) -> Sort {
         self.sort

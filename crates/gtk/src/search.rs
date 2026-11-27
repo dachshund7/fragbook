@@ -1,16 +1,14 @@
 //! The library's search field: its terms and operators colored inside the entry, its errors
-//! underlined, and a popover of completions that leaves the focus in the entry
+//! underlined and the field red while it has one, and a popover of completions that leaves the
+//! focus in the entry
 //!
 //! The entry owns its text and caret. It reports both on every change, and is only set when a
 //! completion is applied.
 //!
-//! The popover opens when the user asks for it: an edit, a click in the entry, or the Down
-//! arrow. Focus alone doesn't open it, since the entry has the focus whenever the window opens
-//! or comes back, and the popover would cover the list. Escape and leaving the entry close it.
-//!
-//! Nothing is highlighted in the popover until an arrow key moves there, so Return and Tab do
-//! what they always do until then. A completion is reported with the revision of the list it
-//! was chosen from.
+//! The popover opens only when asked for, by Tab on a word begun or by Down, and Tab goes round
+//! its completions, as `fragbook_app::completion` decides; it follows the typing once open. An
+//! edit that leaves no word at the caret, Escape and leaving the entry close it. A completion is
+//! reported with the revision of the list it was chosen from.
 
 use std::{
     cell::{Cell, RefCell},
@@ -19,6 +17,7 @@ use std::{
 
 use fragbook_app::{
     autocomplete::Suggestion,
+    completion::{self, Action},
     query::{Highlight, HighlightKind, Problem},
     text,
 };
@@ -37,24 +36,36 @@ pub enum Event {
     },
 }
 
+/// What the popover and its keys go by, as the last render and the entry's signals left it
+#[derive(Default)]
+struct Flags {
+    /// Whether the popover was asked for since the entry got the focus or it was closed
+    wanted: Cell<bool>,
+    /// Whether the entry was typed in since it got the focus
+    edited: Cell<bool>,
+    /// Whether the entry was typed in since the last render
+    edited_since_render: Cell<bool>,
+    /// Whether a word to complete was begun at the caret, as of the last render
+    begun: Cell<bool>,
+    /// The revision of the suggestions shown
+    revision: Cell<u64>,
+}
+
 pub struct Search {
     entry: gtk::Entry,
     popover: gtk::Popover,
     suggestion_list: gtk::ListBox,
     nothing_found: gtk::Label,
     focus: gtk::EventControllerFocus,
-    /// Whether the user asked for the popover since the entry got the focus or Escape closed it
-    wanted: Rc<Cell<bool>>,
+    flags: Rc<Flags>,
     /// What the text shows as syntax, and the spans of its errors
     shown: (Vec<Highlight>, Vec<Problem>),
     shown_suggestions: Rc<RefCell<Vec<Suggestion>>>,
-    /// The revision of the suggestions shown
-    revision: Rc<Cell<u64>>,
 }
 
 impl Search {
     pub fn new(entry: &gtk::Entry, on_event: impl Fn(Event) + Clone + 'static) -> Self {
-        let (content, suggestion_list, nothing_found) = popover_content();
+        let (content, scrolled, suggestion_list, nothing_found) = popover_content();
 
         // Not focusable and without autohide, so that typing goes on in the entry
         let popover = gtk::Popover::builder()
@@ -71,9 +82,8 @@ impl Search {
             move |_entry| popover.unparent()
         });
 
-        let wanted = Rc::new(Cell::new(false));
+        let flags = Rc::new(Flags::default());
         let shown_suggestions = Rc::new(RefCell::new(Vec::new()));
-        let revision = Rc::new(Cell::new(0));
 
         let report = {
             let on_event = on_event.clone();
@@ -84,39 +94,27 @@ impl Search {
                 on_event(Event::Edited { text, caret });
             }
         };
-        // The render that follows the report opens the popover. A caret that moves alone, as
-        // when the focus comes back and the text is selected, doesn't ask for it.
         entry.connect_changed({
             let report = report.clone();
-            let wanted = Rc::clone(&wanted);
+            let flags = Rc::clone(&flags);
             move |entry| {
-                wanted.set(true);
+                flags.edited.set(true);
+                flags.edited_since_render.set(true);
                 report(entry);
             }
         });
         entry.connect_notify_local(Some("cursor-position"), move |entry, _| report(entry));
 
-        // In the capture phase, as the entry's text claims the clicks it gets. A click that
-        // doesn't move the caret reports nothing, so it opens the popover itself.
-        let click = gtk::GestureClick::builder()
-            .propagation_phase(gtk::PropagationPhase::Capture)
-            .build();
-        click.connect_pressed({
-            let popover = popover.clone();
-            let wanted = Rc::clone(&wanted);
-            move |_gesture, _presses, _x, _y| {
-                wanted.set(true);
-                popover.popup();
-            }
-        });
-        entry.add_controller(click);
-
         let focus = gtk::EventControllerFocus::new();
+        focus.connect_enter({
+            let flags = Rc::clone(&flags);
+            move |_controller| flags.edited.set(false)
+        });
         focus.connect_leave({
             let popover = popover.clone();
-            let wanted = Rc::clone(&wanted);
+            let flags = Rc::clone(&flags);
             move |_controller| {
-                wanted.set(false);
+                flags.wanted.set(false);
                 popover.popdown();
             }
         });
@@ -124,18 +122,19 @@ impl Search {
 
         entry.add_controller(keys(
             &popover,
+            &scrolled,
             &suggestion_list,
-            &wanted,
-            &revision,
+            &flags,
+            &shown_suggestions,
             on_event.clone(),
         ));
 
         suggestion_list.connect_row_activated({
-            let revision = Rc::clone(&revision);
+            let flags = Rc::clone(&flags);
             move |_list, row| {
                 if let Ok(index) = usize::try_from(row.index()) {
                     on_event(Event::Suggest {
-                        revision: revision.get(),
+                        revision: flags.revision.get(),
                         index,
                     });
                 }
@@ -148,23 +147,34 @@ impl Search {
             popover,
             suggestion_list,
             nothing_found,
-            wanted,
+            flags,
             shown: (Vec::new(), Vec::new()),
             shown_suggestions,
-            revision,
         }
     }
 
+    /// `begun` is whether a word to complete has been begun at the caret
     pub fn render(
         &mut self,
         highlights: &[Highlight],
         problems: &[Problem],
         suggestions: &[Suggestion],
         revision: u64,
+        begun: bool,
     ) {
-        self.revision.set(revision);
+        self.flags.revision.set(revision);
+        self.flags.begun.set(begun);
         if self.shown.0 != highlights || self.shown.1 != problems {
             self.entry.set_attributes(&attributes(highlights, problems));
+            if problems.iter().any(Problem::is_error) {
+                self.entry.add_css_class("error");
+                self.entry.update_state(&[gtk::accessible::State::Invalid(
+                    gtk::AccessibleInvalidState::True,
+                )]);
+            } else {
+                self.entry.remove_css_class("error");
+                self.entry.reset_state(gtk::AccessibleState::Invalid);
+            }
             self.shown = (highlights.to_vec(), problems.to_vec());
         }
 
@@ -183,8 +193,13 @@ impl Search {
             *self.shown_suggestions.borrow_mut() = suggestions.to_vec();
         }
 
-        if self.focus.contains_focus() && self.wanted.get() {
+        if self.flags.edited_since_render.take() && !completion::stays_open(begun) {
+            self.flags.wanted.set(false);
+        }
+        if self.focus.contains_focus() && self.flags.wanted.get() {
             self.popover.popup();
+        } else {
+            self.popover.popdown();
         }
     }
 
@@ -196,63 +211,83 @@ impl Search {
     }
 }
 
-/// The entry's keys: Down opens the popover, and while it's open the arrows move through the
-/// suggestions, Return and Tab apply the one they chose, and Escape closes it. Arrows with Shift,
-/// Control, Alt or Super are the entry's own.
+/// The entry's keys, which `completion::on_key` decides. Keys with Control, Alt or Super are the
+/// entry's own, and so are those with Shift but for Shift+Tab.
 fn keys(
     popover: &gtk::Popover,
+    scrolled: &gtk::ScrolledWindow,
     suggestion_list: &gtk::ListBox,
-    wanted: &Rc<Cell<bool>>,
-    revision: &Rc<Cell<u64>>,
+    flags: &Rc<Flags>,
+    shown_suggestions: &Rc<RefCell<Vec<Suggestion>>>,
     on_event: impl Fn(Event) + 'static,
 ) -> gtk::EventControllerKey {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
         let popover = popover.clone();
+        let scrolled = scrolled.clone();
         let list = suggestion_list.clone();
-        let wanted = Rc::clone(wanted);
-        let revision = Rc::clone(revision);
+        let flags = Rc::clone(flags);
+        let shown_suggestions = Rc::clone(shown_suggestions);
         move |_controller, key, _code, modifiers| {
-            let bare = !modifiers.intersects(
-                gdk::ModifierType::SHIFT_MASK
-                    | gdk::ModifierType::CONTROL_MASK
+            if modifiers.intersects(
+                gdk::ModifierType::CONTROL_MASK
                     | gdk::ModifierType::ALT_MASK
                     | gdk::ModifierType::SUPER_MASK
                     | gdk::ModifierType::META_MASK,
-            );
-            if !popover.is_visible() {
-                if key != gdk::Key::Down || !bare {
-                    return glib::Propagation::Proceed;
-                }
-                wanted.set(true);
-                popover.popup();
-                return glib::Propagation::Stop;
+            ) {
+                return glib::Propagation::Proceed;
             }
-            let selected = list.selected_row().map(|row| row.index());
-            match key {
-                gdk::Key::Down | gdk::Key::Up if bare => {
-                    let step = if key == gdk::Key::Down { 1 } else { -1 };
-                    let next = selected.map_or(0, |index| index + step);
-                    if let Some(row) = list.row_at_index(next) {
-                        list.select_row(Some(&row));
+            let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+            let key = match key {
+                // Shift+Tab, which X and Wayland both give as ISO_Left_Tab
+                gdk::Key::ISO_Left_Tab => completion::Key::BackTab,
+                gdk::Key::Tab | gdk::Key::KP_Tab if shift => completion::Key::BackTab,
+                _ if shift => return glib::Propagation::Proceed,
+                gdk::Key::Up | gdk::Key::KP_Up => completion::Key::Up,
+                gdk::Key::Down | gdk::Key::KP_Down => completion::Key::Down,
+                gdk::Key::Tab | gdk::Key::KP_Tab => completion::Key::Tab,
+                gdk::Key::Return | gdk::Key::KP_Enter => completion::Key::Return,
+                gdk::Key::Escape => completion::Key::Escape,
+                _ => return glib::Propagation::Proceed,
+            };
+            let choose = |index: usize| {
+                if let Some(row) = i32::try_from(index)
+                    .ok()
+                    .and_then(|index| list.row_at_index(index))
+                {
+                    list.select_row(Some(&row));
+                    show_row(&scrolled, &list, &row);
+                }
+            };
+            let state = completion::State {
+                open: popover.is_visible(),
+                chosen: list
+                    .selected_row()
+                    .and_then(|row| usize::try_from(row.index()).ok()),
+                count: shown_suggestions.borrow().len(),
+                begun: flags.begun.get(),
+                edited: flags.edited.get(),
+            };
+            match completion::on_key(key, state) {
+                Action::PassOn => return glib::Propagation::Proceed,
+                Action::Keep => {}
+                Action::Open(chosen) => {
+                    flags.wanted.set(true);
+                    popover.popup();
+                    if let Some(index) = chosen {
+                        choose(index);
                     }
                 }
-                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Tab => {
-                    // Only once an arrow key chose a suggestion
-                    let Some(index) = selected.and_then(|index| usize::try_from(index).ok()) else {
-                        return glib::Propagation::Proceed;
-                    };
-                    on_event(Event::Suggest {
-                        revision: revision.get(),
-                        index,
-                    });
-                }
-                gdk::Key::Escape => {
-                    wanted.set(false);
+                Action::Close => {
+                    flags.wanted.set(false);
                     popover.popdown();
                 }
-                _ => return glib::Propagation::Proceed,
+                Action::Choose(index) => choose(index),
+                Action::Apply(index) => on_event(Event::Suggest {
+                    revision: flags.revision.get(),
+                    index,
+                }),
             }
             glib::Propagation::Stop
         }
@@ -261,9 +296,25 @@ fn keys(
     keys
 }
 
+/// Scrolls `scrolled` as little as shows `row` of `list`, the list it scrolls, whole: a list box
+/// doesn't scroll to the row it selects
+fn show_row(scrolled: &gtk::ScrolledWindow, list: &gtk::ListBox, row: &gtk::ListBoxRow) {
+    let Some(bounds) = row.compute_bounds(list) else {
+        return;
+    };
+    let adjustment = scrolled.vadjustment();
+    let top = f64::from(bounds.y());
+    let bottom = f64::from(bounds.y() + bounds.height());
+    if top < adjustment.value() {
+        adjustment.set_value(top);
+    } else if bottom > adjustment.value() + adjustment.page_size() {
+        adjustment.set_value(bottom - adjustment.page_size());
+    }
+}
+
 /// The popover's content: the list of completions, "Nothing found" for none, and a button for
 /// the help on the syntax
-fn popover_content() -> (gtk::Box, gtk::ListBox, gtk::Label) {
+fn popover_content() -> (gtk::Box, gtk::ScrolledWindow, gtk::ListBox, gtk::Label) {
     let suggestion_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["navigation-sidebar"])
@@ -297,19 +348,18 @@ fn popover_content() -> (gtk::Box, gtk::ListBox, gtk::Label) {
         .orientation(gtk::Orientation::Vertical)
         .spacing(4)
         .build();
-    content.append(
-        &gtk::ScrolledWindow::builder()
-            .child(&suggestion_list)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_height(true)
-            .max_content_height(300)
-            .min_content_width(300)
-            .build(),
-    );
+    let scrolled = gtk::ScrolledWindow::builder()
+        .child(&suggestion_list)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(300)
+        .min_content_width(300)
+        .build();
+    content.append(&scrolled);
     content.append(&nothing_found);
     content.append(&footer);
 
-    (content, suggestion_list, nothing_found)
+    (content, scrolled, suggestion_list, nothing_found)
 }
 
 /// Terms on a tint of the accent color, operators in another color, and errors underlined.

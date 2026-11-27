@@ -111,7 +111,7 @@ Before committing, run the checks that CI runs:
 cargo fmt --check && cargo clippy --all-features --all-targets -- -D warnings && typos
 ```
 
-`CLAUDE.md` describes how the code is laid out and the rules it keeps, and `RELEASING.md` how a
+`AGENTS.md` describes how the code is laid out and the rules it keeps, and `RELEASING.md` how a
 release is made.
 
 # Contributing

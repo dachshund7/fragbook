@@ -2,7 +2,10 @@
 
 #![expect(clippy::indexing_slicing, reason = "tests index what they just built")]
 
-use super::{Candidate, Count, Field, Player, ProblemKind, Query, Truth, fold};
+use super::{
+    Candidate, Count, Field, Player, ProblemKind, Query, Truth, field_terms, fold, same_terms,
+    with_term,
+};
 use crate::tests::{nested_players, soon};
 
 /// A demo to match, with what tests set
@@ -1050,4 +1053,312 @@ fn test_players_inside_each_others_are_tested_once() {
     assert_eq!(soon(move || truth(&query, &tested)), Truth::False);
     let query = nested_players(10, "chat:zzz", "kills:>=0");
     assert_eq!(soon(move || truth(&query, &demo)), Truth::True);
+}
+
+/// A picked map, as the library's picker writes it
+const PICKED: &str = "map:=pl_borneo";
+
+fn pick(text: &str) -> String {
+    with_term(text, Field::Map, Some(PICKED))
+}
+
+#[test]
+fn test_a_pick_goes_first() {
+    assert_eq!(pick(""), PICKED);
+    assert_eq!(pick("  "), PICKED);
+    assert_eq!(pick("upward"), "map:=pl_borneo upward");
+    // Before what's still being typed, which is left out only at the end
+    assert_eq!(pick("upward class:sc"), "map:=pl_borneo upward class:sc");
+    assert_eq!(pick("-x"), "map:=pl_borneo -x");
+}
+
+#[test]
+fn test_a_pick_replaces_the_fields_terms() {
+    assert_eq!(pick("map:upward x"), "map:=pl_borneo x");
+    assert_eq!(pick("x map:upward"), "map:=pl_borneo x");
+    assert_eq!(pick("x Map:=pl_upward y"), "map:=pl_borneo x y");
+    assert_eq!(pick("map:a map:b"), PICKED);
+    assert_eq!(pick("map:\"pl upward\" x"), "map:=pl_borneo x");
+    assert_eq!(pick("(a)map:b(c)"), "map:=pl_borneo (a) (c)");
+    // After a stray `)`, which ends a part joined to the rest by AND
+    assert_eq!(pick("a ) map:b"), "map:=pl_borneo a )");
+    // Removed, for none
+    assert_eq!(with_term("map:a upward", Field::Map, None), "upward");
+    assert_eq!(with_term("upward map:a", Field::Map, None), "upward");
+    assert_eq!(with_term("map:a", Field::Map, None), "");
+}
+
+#[test]
+fn test_a_pick_keeps_the_terms_it_cant_replace() {
+    // Negated, compared otherwise, or in parentheses
+    assert_eq!(pick("-map:a"), "map:=pl_borneo -map:a");
+    assert_eq!(pick("NOT map:a"), "map:=pl_borneo NOT map:a");
+    assert_eq!(pick("map:!=a"), "map:=pl_borneo map:!=a");
+    assert_eq!(pick("map:(a OR b)"), "map:=pl_borneo map:(a OR b)");
+    assert_eq!(pick("(map:a x)"), "map:=pl_borneo (map:a x)");
+    // Right after a name and its colon alone, which taking it out would give it as a value:
+    // `class: map:a scout` is Scout, `class: scout` isn't. `has:` takes none, but is left out at
+    // the end, which `has: map:a` would leave it.
+    assert_eq!(
+        pick("class: map:a scout"),
+        "map:=pl_borneo class: map:a scout"
+    );
+    assert_eq!(pick("has: map:a"), "map:=pl_borneo has: map:a");
+    // Beside an OR
+    assert_eq!(pick("map:a OR x"), "map:=pl_borneo (map:a OR x)");
+    // Of another field, or unfinished
+    assert_eq!(pick("player:map:a"), "map:=pl_borneo player:map:a");
+    assert_eq!(pick("map:"), "map:=pl_borneo map:");
+    assert_eq!(pick("map: player:x"), "map:=pl_borneo map: player:x");
+    // Parentheses past the deepest the parser reads count for nothing: `a` is in 64 of them, and
+    // the OR outside them all
+    let deep = format!("{}a{} OR b", "(".repeat(65), ")".repeat(64));
+    assert!(
+        pick(&deep).starts_with("map:=pl_borneo (("),
+        "{}",
+        pick(&deep)
+    );
+}
+
+#[test]
+fn test_a_name_alone_and_its_value_are_a_term() {
+    // As a pasted "Map: badwater"
+    assert_eq!(pick("Map: badwater x"), "map:=pl_borneo x");
+    assert_eq!(pick("x map: \"pl b\""), "map:=pl_borneo x");
+    assert_eq!(with_term("map: badwater", Field::Map, None), "");
+    assert_eq!(pick("-map: badwater"), "map:=pl_borneo -map: badwater");
+}
+
+#[test]
+fn test_terms_are_the_same_by_what_they_find() {
+    assert!(same_terms("player:[U:1:5]", "player:=[U:1:5]"));
+    assert!(same_terms("player:[U:1:5]", "PLAYER:76561197960265733"));
+    assert!(same_terms("map:=koth", "MAP:==koth"));
+    assert!(!same_terms("map:koth", "map:=koth"));
+    assert!(!same_terms("class:sc map:x", "map:x"));
+}
+
+#[test]
+fn test_a_pick_doesnt_join_an_or() {
+    assert_eq!(pick("a OR b"), "map:=pl_borneo (a OR b)");
+    assert_eq!(pick("OR b"), "map:=pl_borneo (OR b)");
+    // Closed before a stray `)`, which ends the part joined by AND to the rest, so that an OR
+    // after it doesn't join the pick
+    assert_eq!(pick("a OR b ) c"), "map:=pl_borneo (a OR b) ) c");
+    assert_eq!(pick("a OR b ) c OR d"), "map:=pl_borneo (a OR b) ) c OR d");
+    // `map:c` is beside an OR in its part, so it stays
+    assert_eq!(
+        pick("a OR b ) map:c d OR e"),
+        "map:=pl_borneo (a OR b) ) map:c d OR e"
+    );
+    // Not closed where closing would change what they mean: a value still being typed, an
+    // unclosed phrase, or parentheses left open
+    assert_eq!(pick("a OR class:sc"), "map:=pl_borneo (a OR class:sc");
+    assert_eq!(pick("a OR \"b c"), "map:=pl_borneo (a OR \"b c");
+    // Nor where what's typed next goes with the end
+    assert_eq!(pick("a OR"), "map:=pl_borneo (a OR");
+    assert_eq!(pick("a OR b -"), "map:=pl_borneo (a OR b -");
+    assert_eq!(pick("a OR class:"), "map:=pl_borneo (a OR class:");
+    // A part after a stray `)` is joined to the rest by AND already
+    assert_eq!(pick("a ) b OR c"), "map:=pl_borneo a ) b OR c");
+}
+
+/// Random searches with terms of `map:` and `player:` among the words, which the picks replace or
+/// keep, words of the fields the search treats apart (the flags, the ordered values, what a
+/// player's binds to), and most words apart
+fn random_searches(count: usize) -> Vec<String> {
+    const WORDS: [&str; 46] = [
+        "(",
+        ")",
+        "(",
+        ")",
+        "-",
+        "OR",
+        "OR",
+        "OR",
+        "AND",
+        "NOT",
+        "\"",
+        "upward",
+        "borneo",
+        "pl",
+        "x",
+        "\"pl borneo\"",
+        "map:",
+        "map:upward",
+        "map:=pl_upward",
+        "MAP:koth",
+        "map:!=pl_borneo",
+        "map:pl",
+        "map:=pl_borneo",
+        "map:\"pl_\"",
+        "map:(upward OR borneo)",
+        "class:",
+        "class:sc",
+        "class:spy",
+        "class:medic",
+        "has:",
+        "has:played",
+        "has:ta",
+        "type:",
+        "type:stv",
+        "length:>10",
+        "length:20min..",
+        "kills:>=5",
+        "player:",
+        "player:watson",
+        "player:=[U:1:5]",
+        "player:sherlock",
+        "-player:moriarty",
+        "client:sherlock",
+        "tag:",
+        "name:",
+        ":",
+    ];
+    let mut rng = fastrand::Rng::with_seed(0x0e_d175);
+    (0..count)
+        .map(|_| {
+            let mut text = String::new();
+            for _ in 0..rng.usize(0..10) {
+                text.push_str(WORDS[rng.usize(0..WORDS.len())]);
+                if rng.u8(0..10) != 0 {
+                    text.push(' ');
+                }
+            }
+            text
+        })
+        .collect()
+}
+
+/// The demos that the property tests of picks match: the three, and a POV demo and an unparsed one
+/// on the picked map
+fn pick_demos() -> [Demo; 5] {
+    let on_borneo = |demo: Demo| Demo {
+        name: format!("{} on borneo", demo.name),
+        map: "pl_borneo".into(),
+        ..demo
+    };
+    [
+        pov(),
+        stv(),
+        unparsed(),
+        on_borneo(pov()),
+        on_borneo(unparsed()),
+    ]
+}
+
+/// Removing the terms a picker replaces leaves the rest meaning what it did: a search without
+/// errors finds what the rest and each term it took out find
+#[test]
+fn test_what_a_pick_takes_out_is_anded() {
+    let demos = pick_demos();
+    let mut took_out = 0;
+    for text in random_searches(20_000) {
+        let rest = with_term(&text, Field::Map, None);
+        assert!(
+            field_terms(&rest, Field::Map).is_empty(),
+            "{text:?} → {rest:?}"
+        );
+        if Query::parse(&text).has_errors() {
+            continue;
+        }
+        let terms: Vec<&str> = field_terms(&text, Field::Map)
+            .into_iter()
+            .filter_map(|span| text.get(span))
+            .collect();
+        took_out += usize::from(!terms.is_empty());
+        for demo in &demos {
+            assert_eq!(
+                truth(&text, demo),
+                Truth::all(
+                    std::iter::once(truth(&rest, demo))
+                        .chain(terms.iter().map(|term| truth(term, demo)))
+                ),
+                "{text:?} → {rest:?}, {terms:?}, {}",
+                demo.name
+            );
+        }
+    }
+    // Enough of them had terms to take out to tell
+    assert!(took_out > 2000, "{took_out}");
+}
+
+/// A pick finds what the rest of the search finds that the picked term finds, and is the one term
+/// the next pick replaces
+#[test]
+fn test_a_pick_is_anded_with_the_rest() {
+    let demos = pick_demos();
+    let (mut replaced, mut wrapped) = (0, 0);
+    for text in random_searches(20_000) {
+        let rest = with_term(&text, Field::Map, None);
+        let picked = pick(&text);
+        assert_eq!(
+            field_terms(&picked, Field::Map),
+            vec![0..PICKED.len()],
+            "{text:?} → {picked:?}"
+        );
+        assert_eq!(pick(&picked), picked, "{text:?}");
+        replaced += usize::from(!field_terms(&text, Field::Map).is_empty());
+        wrapped +=
+            usize::from(picked.starts_with(&format!("{PICKED} (")) && !rest.starts_with('('));
+        assert_eq!(
+            Query::parse(&rest).has_errors(),
+            Query::parse(&picked).has_errors(),
+            "{text:?} → {picked:?}"
+        );
+        if Query::parse(&rest).has_errors() {
+            continue;
+        }
+        for demo in &demos {
+            assert_eq!(
+                truth(&picked, demo),
+                Truth::all([truth(PICKED, demo), truth(&rest, demo)]),
+                "{text:?} → {picked:?}, {}",
+                demo.name
+            );
+        }
+    }
+    assert!(
+        replaced > 2000 && wrapped > 1000,
+        "{replaced} replaced, {wrapped} wrapped"
+    );
+}
+
+/// A picked player is the one term of `player:` the next pick replaces, and keeps the rest's
+/// errors. What it finds isn't the rest's and its own: the attributes beside it are about them.
+#[test]
+fn test_a_picked_player_is_its_one_term() {
+    const PLAYER: &str = "player:=[U:1:5]";
+    for text in random_searches(20_000) {
+        let picked = with_term(&text, Field::Player, Some(PLAYER));
+        let rest = with_term(&text, Field::Player, None);
+        assert_eq!(
+            field_terms(&picked, Field::Player),
+            vec![0..PLAYER.len()],
+            "{text:?} → {picked:?}"
+        );
+        assert_eq!(
+            with_term(&picked, Field::Player, Some(PLAYER)),
+            picked,
+            "{text:?}"
+        );
+        assert_eq!(
+            Query::parse(&rest).has_errors(),
+            Query::parse(&picked).has_errors(),
+            "{text:?} → {picked:?}"
+        );
+    }
+}
+
+#[test]
+fn test_any_text_can_be_picked_in() {
+    for text in random_text(5000) {
+        for field in [Field::Map, Field::Player] {
+            for span in field_terms(&text, field) {
+                assert!(text.get(span.clone()).is_some(), "{text:?}: {span:?}");
+            }
+            let _ = with_term(&text, field, Some("x:=y"));
+            let _ = with_term(&text, field, None);
+        }
+    }
 }

@@ -18,6 +18,7 @@ pub mod describe;
 pub mod format;
 pub mod keys;
 pub mod list;
+pub mod picker;
 pub mod play;
 pub mod players;
 pub mod progress;

@@ -23,6 +23,7 @@ use crate::{
     autocomplete::{self, KnownValues, Suggestion},
     format,
     list::{Listed, ListedDemo, Sort},
+    picker::{self, Picker},
     play,
     progress::{AnalysisPause, ProgressDisplay},
     query::{self, Highlight, Problem, Query},
@@ -50,6 +51,10 @@ pub enum Msg {
         revision: u64,
         index: usize,
     },
+    /// The text of a picker's search, which narrows what it offers
+    PickerSearch(Picker, String),
+    /// Picks a picker's term, one of its offers', or Any for `None`
+    Pick(Picker, Option<String>),
     Sort(Sort),
     /// A click on the checkbox of the row at `index` of the list of `revision`
     Select {
@@ -138,6 +143,8 @@ pub struct Library {
     suggestions: Vec<Suggestion>,
     /// Bumped whenever `suggestions` changes
     suggestions_revision: u64,
+    /// The text of each picker's search, by [`Picker::index`]
+    picker_texts: [String; Picker::ALL.len()],
     /// The search the list shows, or is loading, and its text
     query: Query,
     query_text: String,
@@ -176,6 +183,7 @@ impl Library {
         let mut library = Self {
             suggestions: autocomplete::suggest("", Some(0), &known),
             suggestions_revision: 0,
+            picker_texts: Default::default(),
             text: String::new(),
             caret: 0,
             typed: Query::parse(""),
@@ -234,6 +242,26 @@ impl Library {
     #[must_use]
     pub const fn suggestions_revision(&self) -> u64 {
         self.suggestions_revision
+    }
+
+    /// The text of `picker`'s search
+    #[must_use]
+    pub fn picker_text(&self, picker: Picker) -> &str {
+        self.picker_texts
+            .get(picker.index())
+            .map_or("", String::as_str)
+    }
+
+    /// What `picker` offers for its search, marking what the search field's text picked
+    #[must_use]
+    pub fn offers(&self, picker: Picker) -> Vec<picker::Offer> {
+        picker::offers(picker, &self.known, self.picker_text(picker), &self.text)
+    }
+
+    /// Whether the search field's text has a term that `picker` would replace
+    #[must_use]
+    pub fn is_picking(&self, picker: Picker) -> bool {
+        picker::is_picking(picker, &self.text)
     }
 
     /// Whether a word to complete has been begun at the caret, which decides when the completions
@@ -377,19 +405,14 @@ impl Library {
                 self.edited(text, caret, now);
                 Vec::new()
             }
-            Msg::Suggest { revision, index } => {
-                if revision != self.suggestions_revision {
-                    return Vec::new();
+            Msg::Suggest { revision, index } => self.apply_suggestion(revision, index, now),
+            Msg::PickerSearch(picker, text) => {
+                if let Some(shown) = self.picker_texts.get_mut(picker.index()) {
+                    *shown = text;
                 }
-                let Some(suggestion) = self.suggestions.get(index).cloned() else {
-                    return Vec::new();
-                };
-                self.edited(suggestion.query.clone(), suggestion.caret, now);
-                vec![Command::Ui(UiEffect::SetSearchText {
-                    text: suggestion.query,
-                    caret: suggestion.caret,
-                })]
+                Vec::new()
             }
+            Msg::Pick(picker, term) => self.pick(picker, term.as_deref(), now),
             Msg::Sort(sort) => {
                 if sort == self.sort {
                     return Vec::new();
@@ -605,18 +628,53 @@ impl Library {
         let mut commands = Vec::new();
 
         if self.search_due.is_some_and(|due| now >= due) {
-            self.search_due = None;
-            if self.text != self.query_text {
-                self.query_text.clone_from(&self.text);
-                self.query = self.typed.clone();
-                commands = self.load(now);
-            }
+            commands = self.search_now(now);
         }
         if self.refresh_due.is_some_and(|due| now >= due) && commands.is_empty() {
             commands = self.load(now);
         }
 
         commands
+    }
+
+    /// Applies the suggestion at `index` of the suggestions of `revision`, unless they've changed
+    fn apply_suggestion(&mut self, revision: u64, index: usize, now: Instant) -> Vec<Command> {
+        if revision != self.suggestions_revision {
+            return Vec::new();
+        }
+        let Some(suggestion) = self.suggestions.get(index).cloned() else {
+            return Vec::new();
+        };
+        self.edited(suggestion.query.clone(), suggestion.caret, now);
+        vec![Command::Ui(UiEffect::SetSearchText {
+            text: suggestion.query,
+            caret: suggestion.caret,
+        })]
+    }
+
+    /// Picks `term` with `picker`, or Any for `None`, in the search field's text, and searches for
+    /// it at once, as a pick isn't typed
+    fn pick(&mut self, picker: Picker, term: Option<&str>, now: Instant) -> Vec<Command> {
+        let text = picker::pick(picker, &self.text, term);
+        if let Some(shown) = self.picker_texts.get_mut(picker.index()) {
+            shown.clear();
+        }
+        let caret = text.len();
+        self.edited(text.clone(), caret, now);
+        let mut commands = vec![Command::Ui(UiEffect::SetSearchText { text, caret })];
+        commands.extend(self.search_now(now));
+        commands
+    }
+
+    /// Searches for the text as it is, rather than once it's been left for [`SEARCH_DELAY`]
+    fn search_now(&mut self, now: Instant) -> Vec<Command> {
+        self.search_due = None;
+        if self.text == self.query_text {
+            return Vec::new();
+        }
+        self.query_text.clone_from(&self.text);
+        self.query = self.typed.clone();
+        self.load(now)
     }
 
     fn edited(&mut self, text: String, caret: usize, now: Instant) {
@@ -688,6 +746,7 @@ mod tests {
     use super::{Empty, Library, Msg, REFRESH_INTERVAL, SEARCH_DELAY, Shown};
     use crate::{
         list::{Listed, ListedDemo, Sort},
+        picker::Picker,
         query::Query,
         request::{Reply, Request},
         screens::{
@@ -873,6 +932,58 @@ mod tests {
                 caret: 4,
             })]
         );
+    }
+
+    #[test]
+    fn test_a_pick_sets_the_text_and_searches_at_once() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+        library.update(
+            Msg::Edited {
+                text: "upward".into(),
+                caret: 6,
+            },
+            &context(),
+            now,
+        );
+        library.update(
+            Msg::PickerSearch(Picker::Map, "bad".into()),
+            &context(),
+            now,
+        );
+        assert_eq!(library.picker_text(Picker::Map), "bad");
+        assert!(!library.is_picking(Picker::Map));
+
+        let commands = library.update(
+            Msg::Pick(Picker::Map, Some("map:=pl_badwater".into())),
+            &context(),
+            now,
+        );
+        let text = "map:=pl_badwater upward";
+        let [
+            Command::Ui(UiEffect::SetSearchText { text: set, caret }),
+            Command::Request(Request::Search { query, .. }),
+        ] = &commands[..]
+        else {
+            panic!("{commands:?}");
+        };
+        assert_eq!((set.as_str(), *caret), (text, text.len()));
+        assert_eq!(*query, Query::parse(text));
+        // Not again once its time comes
+        assert_eq!(library.next_deadline(), None);
+        assert!(library.is_picking(Picker::Map));
+        // The picker's search starts over
+        assert_eq!(library.picker_text(Picker::Map), "");
+
+        // Any takes it out
+        let commands = library.update(Msg::Pick(Picker::Map, None), &context(), now);
+        assert!(matches!(
+            &commands[..],
+            [
+                Command::Ui(UiEffect::SetSearchText { text, .. }),
+                Command::Request(Request::Search { .. }),
+            ] if text == "upward"
+        ));
     }
 
     #[test]

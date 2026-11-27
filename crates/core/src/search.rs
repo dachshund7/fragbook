@@ -16,6 +16,7 @@
 #![warn(clippy::string_slice, clippy::indexing_slicing)]
 
 mod bind;
+mod edit;
 mod eval;
 mod fold;
 mod lexer;
@@ -28,13 +29,14 @@ mod tests;
 
 use std::ops::Range;
 
+pub use edit::{field_terms, same_terms, with_term};
 pub(crate) use eval::Found;
 pub use eval::{Candidate, Player};
 pub use fold::fold;
 pub use parser::{
     TypedTerm, group_at, is_syntax_in_group, names, starts_with_operator, typed_term,
 };
-pub use steam_id::steam3_text;
+pub use steam_id::{starts_steam_id, steam3_text};
 use values::{DateRange, NumberRange};
 
 /// How deep parentheses can go

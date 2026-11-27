@@ -8,21 +8,27 @@
 //! [`group_at`]), and completes without the field's name, also quoted where it would be read as
 //! syntax there (see [`query::quote_group_value`]); in `player:( … )`, a word begun completes
 //! first to the names of the fields about the player that start with it. A player whose SteamID
-//! starts with the digits typed is offered by it, and not again by their name.
+//! starts with what's typed, in any form the search reads (see [`starts_steam_id`]: `7656…`,
+//! `[U:1:104…`, an account number from four digits, `STEAM_0:1:52…`), is offered first, and not
+//! again by their name. Either way a
+//! player is completed as their SteamID3, which their label shows beside their name, as the
+//! player picker picks them: a name finds whoever else had it, and misses the demos where they
+//! had another. (The library lists no bots, which have none; one would be completed and labeled
+//! by name.)
 //!
 //! A completion replaces the whole word the caret is in, the part after the caret too. After a
 //! value it adds a space, and swallows one space that already followed the word, so that
 //! completing in the middle of a search doesn't double it. A `-` or `NOT` before a word stays, and
 //! the keywords `AND`, `OR` and `NOT` complete to nothing.
 
-use std::{borrow::Cow, fmt::Write as _, sync::LazyLock};
+use std::{borrow::Cow, sync::LazyLock};
 
 use fragbook_core::{
     demo::analyzer::weapons,
     library::KnownPlayer,
     search::{
         Class, DemoType, Field, Has, TypedTerm, Word, fold, group_at, kill_name, names,
-        steam3_text, typed_term, words,
+        starts_steam_id, steam3_text, typed_term, words,
     },
 };
 
@@ -89,7 +95,7 @@ impl<T> Folded<T> {
 }
 
 /// A value a completion inserts, and the player it names, whose label has their SteamID3
-type Offer<'a> = (Cow<'a, str>, Option<&'a KnownPlayer>);
+pub(crate) type Offer<'a> = (Cow<'a, str>, Option<&'a KnownPlayer>);
 
 impl KnownValues {
     /// What the library knows, with the labels of the folders. Each list but the players' is
@@ -141,7 +147,7 @@ impl KnownValues {
 
     /// The values of a field with text values whose folded form contains `wanted`, at most
     /// `limit` of them
-    fn matching<'a>(&'a self, name: &str, wanted: &str, limit: usize) -> Vec<Offer<'a>> {
+    pub(crate) fn matching<'a>(&'a self, name: &str, wanted: &str, limit: usize) -> Vec<Offer<'a>> {
         let plain = |values: &'a [Folded<String>]| {
             values
                 .iter()
@@ -185,18 +191,8 @@ impl KnownValues {
                     .map(|(value, _)| (Cow::Borrowed(*value), None))
                     .collect()
             }
-            Field::Player => self
-                .players
-                .iter()
-                .filter(|player| player.folded.contains(wanted))
-                .take(limit)
-                .map(|player| {
-                    (
-                        Cow::Borrowed(player.value.name.as_str()),
-                        Some(&player.value),
-                    )
-                })
-                .collect(),
+            // By their SteamID in any form too
+            Field::Player => self.players(wanted, limit),
             // Nothing to pick from: what people said, and numbers
             Field::Recorded | Field::Length | Field::Size | Field::Chat | Field::Count(_) => {
                 Vec::new()
@@ -204,23 +200,25 @@ impl KnownValues {
         }
     }
 
-    /// The players whose SteamIDs start with `digits`, as the IDs to insert, then the others
-    /// whose names contain `wanted`, `digits` folded, as their names, at most `limit` of them in
-    /// all. A player whose ID matches isn't offered by name too, as the labels would be the same.
-    fn players_by_id_or_name(&self, digits: &str, wanted: &str, limit: usize) -> Vec<Offer<'_>> {
+    /// The players whose SteamIDs `typed` is the start of, in any form (see
+    /// [`starts_steam_id`]), then the others whose names contain it, folded, at most `limit` of
+    /// them in all. A player whose ID matches isn't offered by name too, as the labels would be
+    /// the same.
+    pub(crate) fn players(&self, typed: &str, limit: usize) -> Vec<Offer<'_>> {
+        let wanted = fold(typed);
         let mut by_id = Vec::new();
         let mut by_name = Vec::new();
-        let mut id = String::new();
         // Until the IDs fill the list
         for player in &self.players {
             if by_id.len() >= limit {
                 break;
             }
-            id.clear();
-            let _infallible = write!(id, "{}", player.value.steam_id);
-            if id.starts_with(digits) {
-                by_id.push((Cow::Owned(id.clone()), Some(&player.value)));
-            } else if by_name.len() < limit && player.folded.contains(wanted) {
+            if starts_steam_id(typed, player.value.steam_id) {
+                by_id.push((
+                    Cow::Borrowed(player.value.name.as_str()),
+                    Some(&player.value),
+                ));
+            } else if by_name.len() < limit && player.folded.contains(&wanted) {
                 by_name.push((
                     Cow::Borrowed(player.value.name.as_str()),
                     Some(&player.value),
@@ -235,7 +233,7 @@ impl KnownValues {
 
 /// A player as a completion shows them: their name and their SteamID3, which their profile and
 /// the scoreboard show
-fn player_label(player: &KnownPlayer) -> String {
+pub(crate) fn player_label(player: &KnownPlayer) -> String {
     format!("{} · {}", player.name, steam3_text(player.steam_id))
 }
 
@@ -348,16 +346,20 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
     // One space follows the completion. Another one would make an empty word.
     let after = after.strip_prefix(' ').unwrap_or(after);
 
-    // Digits may be the start of a SteamID, whose players go first, by their ID
-    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    let values = if digits && Field::from_name(name) == Some(Field::Player) {
-        known.players_by_id_or_name(&value, &wanted, MAX_SUGGESTIONS)
+    // A player's value may be the start of a SteamID, whose players go first
+    let values = if Field::from_name(name) == Some(Field::Player) {
+        known.players(&value, MAX_SUGGESTIONS)
     } else {
         known.matching(name, &wanted, MAX_SUGGESTIONS)
     };
 
-    // What's inserted: a player's name, not the SteamID3 that every label has
-    let values = values.into_iter().map(|(inserted, player)| {
+    // What's inserted: a player's SteamID3, which their label has beside their name, as the
+    // player picker inserts it: a name finds whoever else had it too, and misses the demos where
+    // they had another. A bot has none, and is completed by name.
+    let values = values.into_iter().map(|(value, player)| {
+        let player = player.filter(|player| player.steam_id != 0);
+        let label = player.map_or_else(|| value.to_string(), player_label);
+        let inserted = player.map_or(value, |player| Cow::Owned(steam3_text(player.steam_id)));
         // Without a name or an operator before it, a value starts a term
         let quoted = if group.is_some() && operator.is_empty() {
             query::quote_group_value(&inserted)
@@ -367,7 +369,7 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
         let completion = format!("{written}{operator}{quoted} ");
         let (query, caret) = complete(&completion, after);
         Suggestion {
-            label: player.map_or_else(|| inserted.into_owned(), player_label),
+            label,
             query,
             caret,
         }
@@ -553,16 +555,50 @@ mod tests {
     #[test]
     fn test_players() {
         assert_eq!(labels("player:sher", None), ["Sherlock · [U:1:10403381]"]);
-        // By the start of their SteamID, which is what's inserted
+        // What's inserted is their SteamID3, as their label has it: their name would find
+        // whoever else had it, and miss the demos where they had another
+        let suggestions = suggest("player:sher", None, &known());
+        assert_eq!(suggestions[0].query, "player:[U:1:10403381] ");
+        let suggestions = suggest("player:(watson OR sher", None, &known());
+        assert_eq!(suggestions[0].query, "player:(watson OR [U:1:10403381] ");
+        // By the start of their SteamID too
         let suggestions = suggest("player:7656119797", None, &known());
         assert_eq!(suggestions.len(), 1);
-        assert_eq!(suggestions[0].query, "player:76561197970669109 ");
+        assert_eq!(suggestions[0].query, "player:[U:1:10403381] ");
+        // By the start of their SteamID in the other forms, which are inserted as SteamID3
+        for typed in [
+            "player:[U:1:104",
+            "player:u:1:10403381",
+            "player:1040",
+            "player:STEAM_0:1:52",
+            "player:=[U:1:104",
+        ] {
+            let suggestions = suggest(typed, None, &known());
+            assert_eq!(suggestions.len(), 1, "{typed}");
+            assert!(
+                suggestions[0].query.ends_with("[U:1:10403381] "),
+                "{typed}: {:?}",
+                suggestions[0].query
+            );
+        }
         // Digits in a name too, after the IDs, but not the SteamID3 every label has
         assert_eq!(labels("player:5", None), ["5\"9 · [U:1:12345]"]);
         assert_eq!(labels("player:1", None), Vec::<String>::new());
-        // A name that needs quotes
-        let suggestions = suggest("player:5", None, &known());
-        assert_eq!(suggestions[0].query, "player:\"5\\\"9\" ");
+
+        // A bot has no SteamID, and is completed by name, quoted where it must be
+        let known = KnownValues::new(
+            library::KnownValues {
+                players: vec![KnownPlayer {
+                    name: "BOT \"Pyro\"".into(),
+                    steam_id: 0,
+                }],
+                ..library::KnownValues::default()
+            },
+            Vec::new(),
+        );
+        let suggestions = suggest("player:bot", None, &known);
+        assert_eq!(suggestions[0].label, "BOT \"Pyro\"");
+        assert_eq!(suggestions[0].query, "player:\"BOT \\\"Pyro\\\"\" ");
     }
 
     #[test]
@@ -617,7 +653,7 @@ mod tests {
         // By their SteamID, which their name starts like
         let suggestions = suggest("player:7656", None, &known);
         assert_eq!(suggestions.len(), 1);
-        assert_eq!(suggestions[0].query, "player:76561198000000000 ");
+        assert_eq!(suggestions[0].query, "player:[U:1:39734272] ");
     }
 
     #[test]
@@ -628,9 +664,10 @@ mod tests {
                     name: format!("player {n}"),
                     steam_id: 76_561_198_000_000_000 + n,
                 })
+                // A bot, which has no SteamID to match
                 .chain([KnownPlayer {
                     name: "7656 fan".into(),
-                    steam_id: 42,
+                    steam_id: 0,
                 }]);
             KnownValues::new(
                 library::KnownValues {
@@ -651,15 +688,18 @@ mod tests {
         assert_eq!(
             queries(&known(2)),
             [
-                "player:76561198000000001 ",
-                "player:76561198000000000 ",
+                "player:[U:1:39734273] ",
+                "player:[U:1:39734272] ",
                 "player:\"7656 fan\" ",
             ]
         );
         // The IDs fill the list
         let all = queries(&known(60));
         assert_eq!(all.len(), MAX_SUGGESTIONS);
-        assert!(all.iter().all(|query| query.starts_with("player:7656119")));
+        assert!(
+            all.iter()
+                .all(|query| query.starts_with("player:[U:1:3973"))
+        );
     }
 
     #[test]

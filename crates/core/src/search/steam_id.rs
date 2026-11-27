@@ -42,6 +42,55 @@ pub fn steam3_text(id: u64) -> String {
     format!("[U:1:{}]", id.saturating_sub(INDIVIDUAL_BASE))
 }
 
+/// How many digits of a bare account number [`starts_steam_id`] needs before they're the start of
+/// one, as every number starts with one digit or two of many players'
+const ACCOUNT_DIGITS: usize = 4;
+
+/// Whether `typed` is the start of the 64-bit ID `id` written in a form [`parse`] reads, for
+/// completions that offer a player by their SteamID as it's typed:
+///
+/// - 64-bit, from its first digit: `7656119797`
+/// - a bare account number, from [`ACCOUNT_DIGITS`] digits: `1040`
+/// - SteamID3, with or without its bracket, from `U:`: `[U:1:104`, `U:1:10403381`
+/// - SteamID2, in any universe, from `STEAM_`: `STEAM_0:1:52`
+///
+/// Letters are taken in either case. Nothing typed is the start of no ID.
+#[must_use]
+pub fn starts_steam_id(typed: &str, id: u64) -> bool {
+    let Some(account) = id
+        .checked_sub(INDIVIDUAL_BASE)
+        .filter(|&account| u32::try_from(account).is_ok())
+    else {
+        return false;
+    };
+    if typed.is_empty() {
+        return false;
+    }
+    if typed.bytes().all(|b| b.is_ascii_digit()) {
+        return id.to_string().starts_with(typed)
+            || (typed.len() >= ACCOUNT_DIGITS && account.to_string().starts_with(typed));
+    }
+    let inner = typed.strip_prefix('[').unwrap_or(typed);
+    if inner.len() >= 2 && starts_with_ignore_case(&format!("u:1:{account}]"), inner) {
+        return true;
+    }
+    let Some(rest) = strip_prefix_ignore_case(typed, "steam_") else {
+        return false;
+    };
+    match rest.as_bytes().first() {
+        None => true,
+        Some(b'0'..=b'5') => format!(":{}:{}", account % 2, account / 2)
+            .starts_with(rest.get(1..).unwrap_or_default()),
+        Some(_) => false,
+    }
+}
+
+/// Whether `text`, which is ASCII, starts with `prefix`, in either case
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
 /// A 64-bit ID: 17 digits, within the individual accounts
 fn steam64(text: &str) -> Option<u64> {
     if text.len() != 17 || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -120,7 +169,7 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Shape, parse};
+    use super::{Shape, parse, starts_steam_id};
 
     const ID: Shape = Shape::Id(76_561_197_970_669_109);
 
@@ -189,5 +238,48 @@ mod tests {
         ] {
             assert_eq!(parse(text), Shape::NotAnId, "{text}");
         }
+    }
+
+    #[test]
+    fn test_the_start_of_a_steam_id_in_any_form() {
+        const SHERLOCK: u64 = 76_561_197_970_669_109;
+        for typed in [
+            "7",
+            "7656119797",
+            "76561197970669109",
+            "1040",
+            "10403381",
+            "U:",
+            "u:1:",
+            "[U:1:104",
+            "[u:1:10403381]",
+            "U:1:10403381",
+            "STEAM_",
+            "steam_0",
+            "STEAM_1:1:52",
+            "STEAM_0:1:5201690",
+        ] {
+            assert!(starts_steam_id(typed, SHERLOCK), "{typed}");
+        }
+        for typed in [
+            "",
+            // Too few digits of an account number, which too many start with
+            "104",
+            "[",
+            "[U",
+            "U",
+            "U:1:2",
+            "[U:1:10403381]x",
+            "STEAM_0:0",
+            "STEAM_9",
+            "STEAM_0:1:5201690 ",
+            "765612",
+            "sherlock",
+        ] {
+            assert!(!starts_steam_id(typed, SHERLOCK), "{typed}");
+        }
+        // No ID, as a bot has, nor one that isn't an individual's
+        assert!(!starts_steam_id("0", 0));
+        assert!(!starts_steam_id("7656", 42));
     }
 }

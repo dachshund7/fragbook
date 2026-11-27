@@ -74,7 +74,7 @@ const OPERATORS: [(&str, Op); 8] = [
 ];
 
 /// The operator that a value whose unquoted start is `start` begins with, if any
-fn operator(start: &str) -> Option<(&'static str, Op)> {
+pub(super) fn operator(start: &str) -> Option<(&'static str, Op)> {
     OPERATORS
         .into_iter()
         .find(|(prefix, _op)| start.starts_with(prefix))
@@ -619,7 +619,7 @@ fn being_typed<'a>(value: &str, names: impl IntoIterator<Item = &'a str>) -> boo
 
 /// Whether a word starts with a name the syntax knows and its colon, so that a field before it
 /// doesn't take it as its value
-fn has_known_name(word: &Word) -> bool {
+pub(super) fn has_known_name(word: &Word) -> bool {
     word.unquoted_start()
         .split_once(':')
         .is_some_and(|(name, _)| Name::parse(name).is_some())

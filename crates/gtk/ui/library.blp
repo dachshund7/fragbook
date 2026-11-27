@@ -34,6 +34,12 @@ template $FragbookLibraryPage: Adw.NavigationPage {
           icon-name: "view-sort-descending-symbolic";
           tooltip-text: "Sort";
         }
+
+        // The map and player pickers (`pickers.rs`), which a narrow window has no room for
+        [end]
+        Gtk.Box pickers {
+          spacing: 6;
+        }
       }
 
       // What the search's error or hint is, half a second after the last edit, as the search

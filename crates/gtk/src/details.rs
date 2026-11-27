@@ -275,6 +275,16 @@ impl DetailsView {
             let send = Rc::clone(&send);
             move |_popover| send(Msg::TagsOpened)
         });
+        // Escape closes the popover, which the search would keep, as it takes Escape to stop
+        // searching
+        imp.tag_search.connect_stop_search({
+            let popover = imp.tags_popover.downgrade();
+            move |_search| {
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
+            }
+        });
         // Every change, not `search-changed`, which comes late enough for a render to undo
         imp.tag_search.connect_changed({
             let send = Rc::clone(&send);

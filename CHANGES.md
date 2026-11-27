@@ -28,9 +28,14 @@ Linux and GNOME.
   `player:( … )`, which is one player, they're all about that player:
   `player:(class:sniper kills:>=30)`. `airshots:`, `streak:` and `kill:` leave the warm-up out, as
   the scoreboard does. The search field completes names and values with Tab, which goes through
-  them, so that its completions don't cover the list while you type, colors what it reads as
+  them, so that its completions don't cover the list while you type, and a player, found by
+  their name or the start of their SteamID in any form, to their SteamID3, which finds every demo
+  of theirs whatever name they had, colors what it reads as
   syntax, turns red and says what's wrong with a search, with "did you mean" for a mistyped field,
   and Search Syntax explains it all
+- Map and Player pickers beside the search, which put the map or player picked into the search,
+  as `map:=cp_process_f5` or `player:=[U:1:22202]`, in place of the one it had, and take it out
+  again with Any or by picking it again
 - A demo opened from a search for chat, kills, airshots or streaks, such as `chat:gg`,
   `player:me kill:airshot` or `client:me streak:>=5`, opens on its timeline showing only what the
   search found: the lines, the kills, the airshots, and the kills of each streak of 5 or more.

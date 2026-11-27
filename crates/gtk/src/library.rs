@@ -28,6 +28,7 @@ use fragbook_app::{
     format,
     keys::{Key, TextField},
     list::{self, ListedDemo, SORT_KEYS, Sort},
+    picker::Picker,
     play,
     screens::{
         Context, Msg, PageId, PageMsg, dialogs as dialog_model,
@@ -46,6 +47,7 @@ use crate::{
     dialogs::{self, DemoDialog},
     header::HeaderEnd,
     images::Images,
+    pickers::PickerButton,
     search::{self, Search},
 };
 
@@ -64,6 +66,8 @@ mod imp {
         pub banner: gtk::TemplateChild<adw::Banner>,
         #[template_child]
         pub sort_button: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub pickers: gtk::TemplateChild<gtk::Box>,
         #[template_child]
         pub stack: gtk::TemplateChild<gtk::Stack>,
         #[template_child]
@@ -512,6 +516,7 @@ impl Emit {
 pub struct LibraryView {
     page: LibraryPage,
     search: Search,
+    pickers: Vec<PickerButton>,
     store: gio::ListStore,
     /// The demos in the store
     shown: Arc<[ListedDemo]>,
@@ -568,6 +573,7 @@ impl LibraryView {
             }
         });
 
+        let pickers = add_pickers(&page, &emit);
         let store = gio::ListStore::new::<DemoItem>();
         let revision = Rc::new(Cell::new(0));
         let shows_folders = Rc::new(Cell::new(false));
@@ -637,6 +643,7 @@ impl LibraryView {
         Self {
             page,
             search,
+            pickers,
             store,
             shown: Arc::new([]),
             shows_folders,
@@ -680,6 +687,9 @@ impl LibraryView {
             list.suggestions_revision(),
             list.completing(),
         );
+        for picker in &mut self.pickers {
+            picker.render(list);
+        }
         self.render_sort(list.sort());
         // Why a search that needs the play history found nothing comes first: the search's own
         // problem, if it has one, says nothing about that
@@ -816,11 +826,29 @@ impl LibraryView {
     }
 }
 
+/// The pickers, in the header bar beside the search field
+fn add_pickers(page: &LibraryPage, emit: &Emit) -> Vec<PickerButton> {
+    let imp = page.imp();
+    let send: Rc<dyn Fn(library::Msg)> = Rc::new({
+        let emit = emit.clone();
+        move |msg| emit.send(msg)
+    });
+    let pickers: Vec<PickerButton> = Picker::ALL
+        .into_iter()
+        .map(|picker| PickerButton::new(picker, &imp.search, &send))
+        .collect();
+    for picker in &pickers {
+        imp.pickers.append(picker.widget());
+    }
+    pickers
+}
+
 /// Shows the bottom bar's buttons for `bar`: while selecting, the actions on the selection as
 /// buttons beside Select All, or in a narrow window as one menu that has Select All, so that the
-/// bar fits the window
+/// bar fits the window. A narrow window's header bar has no room for the pickers.
 fn lay_out_bar(page: &LibraryPage, bar: BarLayout) {
     let imp = page.imp();
+    imp.pickers.set_visible(!bar.narrow);
     let buttons = bar.selecting && !bar.narrow;
     let menu = bar.selecting && bar.narrow;
     imp.tag_selected.set_visible(buttons);

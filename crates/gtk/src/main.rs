@@ -32,6 +32,8 @@ mod images;
 #[cfg(target_os = "linux")]
 mod library;
 #[cfg(target_os = "linux")]
+mod pickers;
+#[cfg(target_os = "linux")]
 mod players_tab;
 #[cfg(target_os = "linux")]
 mod pointer;

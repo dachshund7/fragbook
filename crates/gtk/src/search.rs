@@ -7,8 +7,8 @@
 //!
 //! The popover opens only when asked for, by Tab on a word begun or by Down, and Tab goes round
 //! its completions, as `fragbook_app::completion` decides; it follows the typing once open. An
-//! edit that leaves no word at the caret, Escape and leaving the entry close it. A completion is
-//! reported with the revision of the list it was chosen from.
+//! edit that leaves no word to complete at the caret, Escape and leaving the entry close it. A
+//! completion is reported with the revision of the list it was chosen from.
 
 use std::{
     cell::{Cell, RefCell},

@@ -22,7 +22,8 @@
 //! Shift+Tab, which the toolkit tells apart. Typing goes on in the field with the popover open,
 //! which follows it, with nothing chosen; an edit that leaves no word begun at the caret closes
 //! it ([`stays_open`]), so that a value completed closes it, whereas a field's name completed
-//! (`map:`) leaves it open on the field's values. Leaving the field closes it too.
+//! (`map:`) leaves it open on the field's values, but for a field with none to pick from
+//! (`kills:`), whose value is no word to complete. Leaving the field closes it too.
 
 /// A key the popover has a use for
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

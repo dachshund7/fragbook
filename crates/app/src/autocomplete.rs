@@ -193,7 +193,7 @@ impl KnownValues {
             }
             // By their SteamID in any form too
             Field::Player => self.players(wanted, limit),
-            // Nothing to pick from: what people said, and numbers
+            // Nothing to pick from, as `completes_values` has it
             Field::Recorded | Field::Length | Field::Size | Field::Chat | Field::Count(_) => {
                 Vec::new()
             }
@@ -255,11 +255,49 @@ pub struct Suggestion {
 
 /// Whether a word to complete has been begun at the byte offset `caret` of `query`: the caret is
 /// in a word, or at its end, after at least its first character. Between words or at the start
-/// of one, nothing has been typed, though [`suggest`] offers what a new word there could be; and
-/// the keywords `AND`, `OR` and `NOT` complete to nothing.
+/// of one, nothing has been typed, though [`suggest`] offers what a new word there could be. The
+/// keywords `AND`, `OR` and `NOT` complete to nothing, and so does the value of a field with
+/// nothing to pick from, as `kills:>=10`, from its name and colon alone: so the completions close
+/// as `kills:` is completed, rather than say they found nothing until the term ends.
 #[must_use]
 pub fn begun(query: &str, caret: usize) -> bool {
-    word_at(query, text::floor_boundary(query, caret)).is_some_and(|word| !word.is_keyword)
+    let caret = text::floor_boundary(query, caret);
+    let Some(word) = word_at(query, caret).filter(|word| !word.is_keyword) else {
+        return false;
+    };
+    let typed = text::slice(query, word.range.start..caret);
+    group_of(query, word.range.start, typed)
+        .or_else(|| typed_term(typed).and_then(|term| Field::from_name(term.name)))
+        .is_none_or(completes_values)
+}
+
+/// Whether the values of `field` complete to what the library knows or the search reads: not
+/// what people said, nor the numbers, dates and sizes, which have nothing to pick from
+const fn completes_values(field: Field) -> bool {
+    match field {
+        Field::Name
+        | Field::Map
+        | Field::Server
+        | Field::Client
+        | Field::Player
+        | Field::Class
+        | Field::Kill
+        | Field::Tag
+        | Field::Event
+        | Field::Folder => true,
+        Field::Recorded | Field::Length | Field::Size | Field::Chat | Field::Count(_) => false,
+    }
+}
+
+/// The field whose parentheses the word `typed`, from the byte offset `start` of `query`, is a
+/// value of, as `s` in `class:(scout OR s`; but not in `player:( … )` where `typed` is a term of
+/// a field about the player, as `player:(x class:sc`
+fn group_of(query: &str, start: usize, typed: &str) -> Option<Field> {
+    group_at(query, start).filter(|&group| {
+        !typed_term(typed)
+            .and_then(|term| Field::from_name(term.name))
+            .is_some_and(|inner| group.admits(inner))
+    })
 }
 
 /// The word the caret, a byte offset on a character boundary, is in or at the end of, but not at
@@ -297,11 +335,7 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
     // The field, what's written before its value, and the value as typed so far. In a field's
     // parentheses, a bare value takes the field, so its name isn't written again; but in
     // `player:( … )`, a field about the player is a term of its own, as `player:(x class:sc`.
-    let group = group_at(query, start).filter(|&group| {
-        !typed_term(typed)
-            .and_then(|term| Field::from_name(term.name))
-            .is_some_and(|inner| group.admits(inner))
-    });
+    let group = group_of(query, start, typed);
     let (name, written, operator, value) = if let Some(field) = group {
         let name = field.name();
         let Some(TypedTerm {
@@ -482,7 +516,7 @@ mod tests {
         assert!(begun("map:", 4));
         assert!(begun("map:x pla", 5));
         assert!(begun("map:x pla", 9));
-        assert!(begun("kills:>=", 8));
+        assert!(begun("tag:!=", 6));
         assert!(begun("-ma", 3));
         // A keyword completes to nothing
         assert!(!begun("a OR", 4));
@@ -491,6 +525,56 @@ mod tests {
         assert!(begun("pla", 99));
         assert!(!begun("é", 1));
         assert!(begun("é", 2));
+    }
+
+    #[test]
+    fn test_nothing_begun_where_nothing_completes() {
+        // The value of a field with nothing to pick from, from its name and colon alone
+        assert!(!begun("kills:", 6));
+        assert!(!begun("kills:>=", 8));
+        assert!(!begun("kills:10", 8));
+        assert!(!begun("-kills:10", 9));
+        assert!(!begun("map:x chat:gg", 13));
+        assert!(!begun("recorded:-30d", 13));
+        // In its parentheses, and as a term about a player
+        assert!(!begun("kills:(1 OR 2", 13));
+        assert!(!begun("player:(x kills:1", 17));
+        // But not its name typed so far, nor a word the caret has only the start of
+        assert!(begun("kills", 5));
+        assert!(begun("kills:10", 3));
+        assert!(begun("player:(x kil", 13));
+        // The flags have values of their own
+        assert!(begun("has:", 4));
+        assert!(begun("type:", 5));
+    }
+
+    /// A field's name and colon is a word begun only where its values are offered, with a value
+    /// of each kind known
+    #[test]
+    fn test_begun_where_values_complete() {
+        let every = KnownValues::new(
+            library::KnownValues {
+                names: vec!["a".into()],
+                maps: vec!["a".into()],
+                servers: vec!["a".into()],
+                clients: vec!["a".into()],
+                tags: vec!["a".into()],
+                events: vec!["a".into()],
+                players: vec![KnownPlayer {
+                    name: "a".into(),
+                    steam_id: 76_561_197_970_669_109,
+                }],
+            },
+            vec!["a".into()],
+        );
+        for field in Field::ALL {
+            let query = format!("{}:", field.name());
+            assert_eq!(
+                begun(&query, query.len()),
+                !suggest(&query, None, &every).is_empty(),
+                "{query}"
+            );
+        }
     }
 
     #[test]

@@ -826,6 +826,10 @@ fn add_breakpoint(page: &DetailsPage, players: &PlayersTab, timeline: &TimelineT
     // The play button lines up with the thumbnail's bottom in the wide layout, and has nothing
     // to line up with here
     breakpoint.add_setter(&*imp.info_column, "spacing", Some(&12.to_value()));
+    // As wide as the page has room for at its narrowest: the breakpoint bin measures the page's
+    // minimum height with each widget at its own minimum width, where the info's labels wrap onto
+    // more lines, which made the page taller than the window's 480
+    breakpoint.add_setter(&*imp.info_column, "width-request", Some(&300.to_value()));
     breakpoint.add_setter(
         &*imp.switcher,
         "policy",

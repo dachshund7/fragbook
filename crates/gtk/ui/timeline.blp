@@ -68,8 +68,11 @@ template $FragbookTimelineTab: Gtk.Box {
     Gtk.StackPage {
       name: "list";
 
+      // Its rows' width isn't the page's minimum, as a list is as wide as its widest row built,
+      // far offscreen too, and a kill row with an assist or a streak, whose icons don't shrink,
+      // is wider than the narrow page: one is cut off in its end's padding instead
       child: Gtk.ScrolledWindow {
-        hscrollbar-policy: never;
+        hscrollbar-policy: external;
 
         child: Gtk.ListView list {
           styles [

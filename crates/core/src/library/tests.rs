@@ -990,7 +990,7 @@ mod found_highlights {
     use std::collections::HashMap;
 
     use super::super::{
-        Folder, Listing, ParsedPlayers, found_highlights,
+        Folder, Listing, ParsedPlayers, found_highlights, found_players,
         records::tests::{chat, snapshot},
     };
     use crate::{
@@ -1330,5 +1330,76 @@ mod found_highlights {
         assert_eq!(found("streak:2..3", &summary), [0, 1, 2, 7, 8]);
         assert_eq!(found("streak:>=4", &summary), Vec::<usize>::new());
         assert_eq!(found("kill:huntsman streak:3", &summary), [0, 1, 2, 8]);
+    }
+
+    /// The players `query` is about first, by index, in a demo that wasn't played
+    fn players_found(query: &str, summary: &GameSummary) -> Vec<usize> {
+        let players = ParsedPlayers::new(summary);
+        found_players(&listing(query, false), &demo(), &players, 1_800_000_000)
+    }
+
+    #[test]
+    fn test_the_players_found() {
+        let summary = counted();
+        // By a name, each player who had it, or by a SteamID
+        assert_eq!(players_found("player:alice", &summary), [0]);
+        assert_eq!(players_found("player:e", &summary), [0, 2]);
+        assert_eq!(players_found("player:76561198000000002", &summary), [1]);
+        assert_eq!(players_found("76561198000000002", &summary), [1]);
+        // Of the first term about players, in the search's order
+        assert_eq!(players_found("player:bob player:alice", &summary), [1]);
+        assert_eq!(players_found("player:bob OR player:alice", &summary), [1]);
+        // In the branches the demo holds
+        assert_eq!(
+            players_found("player:nobody OR player:alice", &summary),
+            [0]
+        );
+        assert_eq!(players_found("map:badwater OR player:alice", &summary), [0]);
+        assert_eq!(
+            players_found("(map:nowhere player:bob) OR player:alice", &summary),
+            [0]
+        );
+        // Not one a NOT leaves out
+        assert_eq!(players_found("-player:nobody player:bob", &summary), [1]);
+        // With what describes them, beside them or in their group
+        assert_eq!(players_found("player:e kills:>=1", &summary), [0]);
+        assert_eq!(
+            players_found("player:(kills:>=1 deaths:>=4)", &summary),
+            [1]
+        );
+        assert_eq!(players_found("client:me deaths:3", &summary), [2]);
+        // What describes a player alone is about whoever it describes
+        assert_eq!(players_found("kills:>=1", &summary), [0, 1]);
+        assert_eq!(players_found("map:badwater assists:1", &summary), [2]);
+
+        // Searches that are about nobody
+        for query in [
+            "",
+            "map:badwater",
+            // A test of the header
+            "client:me",
+            "-player:alice",
+            "NOT (player:bob kills:1)",
+            // An error matches nothing
+            "player:alice recorded:abc",
+        ] {
+            assert!(!Query::parse(query).finds_players(), "{query}");
+            assert_eq!(
+                players_found(query, &summary),
+                Vec::<usize>::new(),
+                "{query}"
+            );
+        }
+        // Searches about players who aren't there
+        for query in ["player:nobody", "player:alice map:nowhere", "kills:>=99"] {
+            assert!(Query::parse(query).finds_players(), "{query}");
+            assert_eq!(
+                players_found(query, &summary),
+                Vec::<usize>::new(),
+                "{query}"
+            );
+        }
+        // Each search that finds highlights is about players
+        assert!(Query::parse("map:x (chat:gg OR -kill:y)").finds_players());
     }
 }

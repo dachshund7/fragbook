@@ -109,6 +109,22 @@ pub fn main_player(summary: &GameSummary) -> Option<&PlayerSummary> {
         .or_else(|| summary.players.first())
 }
 
+/// The player the details view shows first of those that the library's search found, by index in
+/// the summary's players (see `fragbook_core::library::found_players`): the one who recorded the
+/// demo if they're one, as the view shows them otherwise, else the one with the most points, as
+/// the teams' tables have them, and of those with as many, the first to join, whose user ID is
+/// the lowest. None if it found nobody.
+#[must_use]
+pub fn first_found<'a>(summary: &'a GameSummary, found: &[usize]) -> Option<&'a PlayerSummary> {
+    let found = found.iter().filter_map(|&index| summary.players.get(index));
+    found
+        .clone()
+        .find(|player| player.user_id == summary.local_user_id)
+        .or_else(|| {
+            found.min_by_key(|player| (std::cmp::Reverse(player.scoreboard.points), player.user_id))
+        })
+}
+
 /// A player's 64-bit Steam ID, or none for a bot
 #[must_use]
 pub fn steam_id(player: &PlayerSummary) -> Option<&str> {
@@ -260,8 +276,8 @@ mod tests {
     use fragbook_core::demo::analyzer::{Class, GameSummary, PlayerSummary, Scoreboard, Team};
 
     use super::{
-        ClassTime, ScoreboardTab, Teams, class_times, main_player, primary_class, primary_team,
-        round_tabs, scoreboard, steam_id, steam_profile_url,
+        ClassTime, ScoreboardTab, Teams, class_times, first_found, main_player, primary_class,
+        primary_team, round_tabs, scoreboard, steam_id, steam_profile_url,
     };
 
     fn player(user_id: u16, time_on_team: [usize; 2], points: u32) -> PlayerSummary {
@@ -369,6 +385,31 @@ mod tests {
 
         summary.players.clear();
         assert_eq!(main_player(&summary), None);
+    }
+
+    #[test]
+    fn test_first_found() {
+        let summary = GameSummary {
+            // 3 and 1 have as many points, more than 2 and the recorder, 4
+            players: vec![
+                player(3, [0, 0], 10),
+                player(2, [0, 0], 5),
+                player(1, [0, 0], 10),
+                player(4, [0, 0], 0),
+            ],
+            local_user_id: 4u16.into(),
+            ..GameSummary::default()
+        };
+        let first = |found: &[usize]| first_found(&summary, found).map(|player| player.user_id);
+
+        // The most points, and of those with as many, the first to join
+        assert_eq!(first(&[1, 0]), Some(3u16.into()));
+        assert_eq!(first(&[0, 1, 2]), Some(1u16.into()));
+        // The recorder, whatever their points
+        assert_eq!(first(&[0, 3]), Some(4u16.into()));
+        // Nobody, and an index of no player
+        assert_eq!(first(&[]), None);
+        assert_eq!(first(&[9]), None);
     }
 
     #[test]

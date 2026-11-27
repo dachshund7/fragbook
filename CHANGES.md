@@ -41,6 +41,10 @@ Linux and GNOME.
   search found: the lines, the kills, the airshots, and the kills of each streak of 5 or more.
   Turning its Search Matches button off shows the rest of the timeline again, with the matches
   marked, keeping the one you were at in view
+- A demo opened from a search for players, such as `player:=[U:1:22202]` or `class:sniper`, shows
+  the player it found on its players tab, rather than the one who recorded it: of several, the
+  one the search names first, and of those that one term finds, the recorder if they're one, else
+  the one with the most points
 - Keys for the library: Ctrl+F puts the cursor in the search, Ctrl+A selects the search's text
   and, pressed again, every demo, Delete deletes the selected demos, and Escape deselects them
 - Background analysis: demos are parsed ahead of time, at a low priority, so that their details

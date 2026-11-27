@@ -7,6 +7,10 @@
 //! which marks what it found. It goes back to the players if the search found nothing there, as
 //! one that matched the demo by its tags does, unless the user picked a tab meanwhile.
 //!
+//! The player it shows first is one a search about players found, as `player:x` finds x (see
+//! [`players::first_found`]), else the main player: once both halves have loaded, unless the
+//! user picked one meanwhile.
+//!
 //! Each half loads with its own generation and shows its own error. Switching tabs doesn't load
 //! anything; tag and bookmark edits reload the header data, and a rename or delete changes the
 //! page itself: a renamed demo keeps its page under the new path, a deleted one closes it.
@@ -25,7 +29,7 @@ use fragbook_core::{
         Demo, DemoEvent,
         analyzer::{GameSummary, PlayerSummary, UserId},
     },
-    library::{Listing, ParsedPlayers, found_highlights},
+    library::{Listing, ParsedPlayers, found_highlights, found_players},
     plays::{PlayMethod, PlayStats},
 };
 
@@ -257,9 +261,9 @@ pub struct Details {
     player: Option<UserId>,
     scoreboard: ScoreboardTab,
     filter: TimelineFilter,
-    /// The library's search the page was opened from, if it can find highlights (see
-    /// [`Query::finds_highlights`](crate::query::Query::finds_highlights)), with what it knew of
-    /// the demo
+    /// The library's search the page was opened from, if it's about players (see
+    /// [`Query::finds_players`](crate::query::Query::finds_players)), as every one that can find
+    /// highlights is, with what it knew of the demo
     search: Option<Listing>,
     /// The parse's players as the search reads them, made once for each parse
     parsed_players: Option<ParsedPlayers>,
@@ -287,8 +291,10 @@ impl Details {
     /// that load them
     #[must_use]
     pub fn new(path: String, search: Option<Listing>) -> (Self, Vec<Command>) {
-        let search = search.filter(|search| search.query.finds_highlights());
-        let finds = search.is_some();
+        let search = search.filter(|search| search.query.finds_players());
+        let finds = search
+            .as_ref()
+            .is_some_and(|search| search.query.finds_highlights());
         let mut filter = TimelineFilter::default();
         filter.found_only = finds;
         let mut details = Self {
@@ -713,13 +719,8 @@ impl Details {
 
     /// The parse arrived, or failed
     fn parsed(&mut self, result: Result<Arc<GameSummary>, String>) {
-        match &result {
-            Ok(summary) => {
-                if self.player.is_none() {
-                    self.player = players::main_player(summary).map(|player| player.user_id);
-                }
-            }
-            Err(error) => log::error!("Could not analyze {}: {error}", self.path),
+        if let Err(error) = &result {
+            log::error!("Could not analyze {}: {error}", self.path);
         }
         self.parsed_players = self
             .search
@@ -778,8 +779,9 @@ impl Details {
     }
 
     /// Works out what the search found in the demo, once the header data and the parse have
-    /// loaded, and the highlights to show
+    /// loaded, the highlights to show, and the player
     fn find(&mut self) {
+        self.choose_player();
         let found: Arc<[usize]> = match (&self.search, self.loaded_demo(), &self.parsed_players) {
             // The clock is read for the relative dates, `recorded:-7d`, which change what's
             // found only inside a player's terms
@@ -804,9 +806,38 @@ impl Details {
         self.filter_highlights();
     }
 
+    /// Picks the player to show first, unless one shows: once the parse has loaded, and for a
+    /// search, once the header data has arrived or failed too, as what it finds may depend on it
+    /// (`client:me player:x`). The first player it found, else the main player.
+    fn choose_player(&mut self) {
+        if self.player.is_some() || (self.search.is_some() && self.demo.get().is_none()) {
+            return;
+        }
+        let Some(summary) = self.loaded_summary() else {
+            return;
+        };
+        // A search finds nobody in a demo whose header data couldn't be read
+        let found = match (&self.search, self.loaded_demo(), &self.parsed_players) {
+            (Some(search), Some(demo), Some(players)) => {
+                found_players(search, demo, players, unix_now())
+            }
+            _ => Vec::new(),
+        };
+        self.player = players::first_found(summary, &found)
+            .or_else(|| players::main_player(summary))
+            .map(|player| player.user_id);
+    }
+
+    /// Whether the library's search can find highlights, which the timeline waits for
+    fn finds_highlights(&self) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|search| search.query.finds_highlights())
+    }
+
     fn filter_highlights(&mut self) {
         // None while the search waits for the header data, rather than every highlight until then
-        let waiting = self.search.is_some() && self.demo.get().is_none();
+        let waiting = self.finds_highlights() && self.demo.get().is_none();
         let highlights: Arc<[usize]> = self
             .loaded_summary()
             .filter(|_summary| !waiting)
@@ -1760,6 +1791,96 @@ mod tests {
             );
             assert_eq!(details.tab(), Tab::Players, "{failed:?}");
         }
+    }
+
+    #[test]
+    fn test_a_search_for_players_shows_the_first_it_found() {
+        use fragbook_core::{
+            demo::analyzer::HighlightEvent,
+            library::{Folder, Listing},
+        };
+
+        use super::Tab;
+        use crate::{query::Query, timeline::tests::chat};
+
+        let now = Instant::now();
+        let player = |user_id: u16, name: &str| PlayerSummary {
+            user_id: user_id.into(),
+            name: name.into(),
+            names: vec![name.into()],
+            ..PlayerSummary::default()
+        };
+        // Recorded by Me
+        let summary = Arc::new(GameSummary {
+            local_user_id: 3_u16.into(),
+            players: vec![player(1, "Alice"), player(2, "Bob"), player(3, "Me")],
+            highlights: vec![HighlightEvent {
+                tick: 0_u32.into(),
+                event: chat(1, "Alice", "gg"),
+            }],
+            ..GameSummary::default()
+        });
+        // The page opened from `query`, as the library would have listed the demo, once it has
+        // the parse
+        let open = |query: Option<&str>| {
+            let search = query.map(|query| Listing {
+                query: Query::parse(query),
+                folder: Folder::default(),
+                played: false,
+            });
+            let (mut details, commands) = Details::new(PATH.into(), search);
+            assert_eq!(details.tab(), Tab::Players);
+            details.reply(
+                Reply::Details {
+                    generation: parse_generation(&commands),
+                    result: Ok(Arc::clone(&summary)),
+                },
+                now,
+            );
+            (details, commands)
+        };
+        let header = |details: &mut Details, commands: &[Command]| {
+            details.reply(
+                Reply::Demo {
+                    generation: generation_of(commands),
+                    result: Ok(match_demo(Vec::new())),
+                },
+                now,
+            );
+        };
+
+        for (query, shown) in [
+            (Some("player:bob"), 2_u16),
+            (Some("player:bob player:alice"), 2),
+            // The recorder, of those it found
+            (Some("player:e"), 3),
+            // Nobody, or a search about nobody: the recorder, as without a search
+            (Some("player:nobody"), 3),
+            (Some("-player:bob"), 3),
+            (None, 3),
+        ] {
+            let (mut details, commands) = open(query);
+            header(&mut details, &commands);
+            assert_eq!(details.player(), Some(shown.into()), "{query:?}");
+            // It finds no highlights, so the timeline shows every one
+            assert!(!details.filter().found_only, "{query:?}");
+            assert_eq!(&**details.highlights(), [0], "{query:?}");
+        }
+
+        // Not before the header data, which the search may look at, but the timeline doesn't
+        // wait for it
+        let (mut details, commands) = open(Some("player:bob"));
+        assert_eq!(details.player(), None);
+        assert_eq!(&**details.highlights(), [0]);
+        // A player picked meanwhile stays
+        details.update(Msg::Player(1_u16.into()), &context(), now);
+        header(&mut details, &commands);
+        assert_eq!(details.player(), Some(1_u16.into()));
+        // And so does one picked later, as the header data loads again
+        details.update(Msg::Player(3_u16.into()), &context(), now);
+        let commands = details.demos_changed();
+        header(&mut details, &commands);
+        assert_eq!(details.player(), Some(3_u16.into()));
     }
 
     #[test]

@@ -860,8 +860,9 @@ fn parsed_hostname(summary: &GameSummary) -> Option<&str> {
     Some(summary.server_name.as_str()).filter(|name| !summary.is_stv && !name.is_empty())
 }
 
-/// The players of a parse as [`found_highlights`] searches them, with the highlights their lines,
-/// kills and streaks came from: made once for a parse, which the details page searches again each
+/// The players of a parse as [`found_highlights`] and [`found_players`] search them, in the
+/// parse's order, with the highlights their lines, kills and streaks came from: made once for a
+/// parse, which the details page searches again each
 /// time it reads the demo's header data, as after a tag changes, since making them folds every
 /// line and names every kill
 #[derive(Debug)]
@@ -926,6 +927,66 @@ pub fn found_highlights(
         return Vec::new();
     }
     let sources = &players.sources;
+    let mut found: Vec<usize> = search_parse(listing, demo, players, |candidate| {
+        query.found(candidate, now)
+    })
+    .into_iter()
+    .filter_map(|found| match found {
+        Found::Item {
+            player,
+            field: Field::Chat,
+            line,
+        } => sources.get(player)?.chat.get(line),
+        Found::Item {
+            player,
+            field: Field::Kill,
+            line,
+        } => sources.get(player)?.kill_kinds.get(line),
+        Found::Item { .. } => None,
+        Found::Airshots { player } => Some(&sources.get(player)?.airshots),
+        Found::Streak { player, streak } => sources.get(player)?.streaks.get(streak),
+    })
+    .flatten()
+    .copied()
+    .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The players of the parse whose `players` they are that the search that listed the demo is
+/// about first, by index in the parse's players, in the order it has them, at the time `now` (in
+/// seconds since the epoch) for the relative dates: those who make its first term about players
+/// true, outside every NOT, in the branches of the search the demo holds (see
+/// `search::eval::players_found`). So `player:x` finds x, `player:x player:y` and
+/// `player:x OR player:y` x alone, where the demo has x, `player:(class:sniper kills:>=30)` the
+/// Snipers with 30 kills, and `class:sniper` every Sniper. `client:` with a name alone reads the
+/// header, so it finds nobody.
+///
+/// The demo, folder and plays count as they do for [`found_highlights`].
+#[must_use]
+pub fn found_players(
+    listing: &Listing,
+    demo: &Demo,
+    players: &ParsedPlayers,
+    now: i64,
+) -> Vec<usize> {
+    let query = &listing.query;
+    if !query.finds_players() {
+        return Vec::new();
+    }
+    search_parse(listing, demo, players, |candidate| {
+        query.found_players(candidate, now)
+    })
+}
+
+/// What `search` answers of the demo as the library listed it, with the parse's `players`
+fn search_parse<T>(
+    listing: &Listing,
+    demo: &Demo,
+    players: &ParsedPlayers,
+    search: impl FnOnce(&Candidate) -> T,
+) -> T {
     let players_searched: Vec<Player> = players
         .rows
         .iter()
@@ -935,38 +996,13 @@ pub fn found_highlights(
     let folded = FoldedDemo::new(demo, players.hostname.as_deref());
     let label = fold(&listing.folder.label);
     let path = fold(&listing.folder.path);
-    let candidate = Candidate {
+    search(&Candidate {
         folder_label: &label,
         folder_path: &path,
         played: listing.played,
         players: Some(&players_searched),
         ..folded.candidate()
-    };
-
-    let mut found: Vec<usize> = query
-        .found(&candidate, now)
-        .into_iter()
-        .filter_map(|found| match found {
-            Found::Item {
-                player,
-                field: Field::Chat,
-                line,
-            } => sources.get(player)?.chat.get(line),
-            Found::Item {
-                player,
-                field: Field::Kill,
-                line,
-            } => sources.get(player)?.kill_kinds.get(line),
-            Found::Item { .. } => None,
-            Found::Airshots { player } => Some(&sources.get(player)?.airshots),
-            Found::Streak { player, streak } => sources.get(player)?.streaks.get(streak),
-        })
-        .flatten()
-        .copied()
-        .collect();
-    found.sort_unstable();
-    found.dedup();
-    found
+    })
 }
 
 /// A playback time in whole seconds, 0 for one that isn't a time

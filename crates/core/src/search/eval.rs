@@ -214,6 +214,84 @@ fn find<'n, 'a>(
     }
 }
 
+/// The players who make the first [`Node::AnyPlayer`] of `node` true, outside every NOT, in the
+/// branches of AND and OR the demo holds, by their index in the demo's: the players the query is
+/// about first, as `player:x player:y` is about x, and `class:spy` about each Spy
+pub(super) fn players_found(node: &Node, demo: &Candidate) -> Vec<usize> {
+    let mut memo = Memo::default();
+    if eval(node, demo, Scope::default(), &mut memo) != Truth::True {
+        return Vec::new();
+    }
+    first_players(node, demo, &mut memo).unwrap_or_default()
+}
+
+/// The players of the first [`Node::AnyPlayer`] that `node`, which holds, holds by, if it has one
+/// outside every NOT. Every node it's called on is outside the players' terms, whose scope is the
+/// demo's.
+fn first_players<'n>(node: &'n Node, demo: &Candidate, memo: &mut Memo<'n>) -> Option<Vec<usize>> {
+    match node {
+        // All of them hold
+        Node::And(nodes) => nodes
+            .iter()
+            .find_map(|node| first_players(node, demo, memo)),
+        Node::Or(nodes) => nodes.iter().find_map(|node| {
+            if eval(node, demo, Scope::default(), memo) == Truth::True {
+                first_players(node, demo, memo)
+            } else {
+                None
+            }
+        }),
+        Node::AnyPlayer(inner) => {
+            let mut found = Vec::new();
+            for (index, of) in demo.players.unwrap_or_default().iter().enumerate() {
+                let scope = Scope {
+                    player: Some(of),
+                    item: None,
+                };
+                if eval(inner, demo, scope, memo) == Truth::True {
+                    found.push(index);
+                }
+            }
+            Some(found)
+        }
+        // Gone once bound
+        Node::Group(inner) | Node::PlayerGroup(inner) | Node::ItemGroup(_, inner) => {
+            first_players(inner, demo, memo)
+        }
+        // What a NOT leaves out isn't there to be found, and items are only inside a player's
+        Node::Not(_)
+        | Node::All
+        | Node::Word(_)
+        | Node::SteamId(_)
+        | Node::Term(_)
+        | Node::Has(_)
+        | Node::Type(_)
+        | Node::IsRecorder
+        | Node::AnyItem(..) => None,
+    }
+}
+
+/// Whether `node` has a [`Node::AnyPlayer`] outside every NOT, whose players [`players_found`]
+/// can find
+pub(super) fn finds_players(node: &Node) -> bool {
+    match node {
+        Node::AnyPlayer(_) => true,
+        Node::And(nodes) | Node::Or(nodes) => nodes.iter().any(finds_players),
+        Node::Group(node) | Node::PlayerGroup(node) | Node::ItemGroup(_, node) => {
+            finds_players(node)
+        }
+        Node::Not(_)
+        | Node::All
+        | Node::Word(_)
+        | Node::SteamId(_)
+        | Node::Term(_)
+        | Node::Has(_)
+        | Node::Type(_)
+        | Node::IsRecorder
+        | Node::AnyItem(..) => false,
+    }
+}
+
 /// Whether `node` has terms outside every NOT that [`found`] can find something of
 pub(super) fn finds(node: &Node) -> bool {
     match node {

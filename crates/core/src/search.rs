@@ -167,6 +167,25 @@ impl Query {
             eval::found(&self.at(now).root, demo)
         }
     }
+
+    /// Whether it's about players, where no NOT is around the terms: `player:`, a SteamID, and
+    /// the attributes, as `class:`, but not `client:` with a name alone, which reads the header
+    #[must_use]
+    pub fn finds_players(&self) -> bool {
+        !self.has_errors() && eval::finds_players(&self.root)
+    }
+
+    /// The players it's about first in `demo`, by index in its players, at the time `now` (in
+    /// seconds since the epoch) for the relative dates, as [`eval::players_found`] has them, and
+    /// none while it has an error
+    #[must_use]
+    pub(crate) fn found_players(&self, demo: &Candidate, now: i64) -> Vec<usize> {
+        if self.has_errors() {
+            Vec::new()
+        } else {
+            eval::players_found(&self.at(now).root, demo)
+        }
+    }
 }
 
 /// Whether a demo matches. A demo that hasn't been analyzed may match once it is: a query on its

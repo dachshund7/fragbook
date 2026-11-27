@@ -96,8 +96,7 @@ impl TimelineTab {
         } else {
             popover.remove(found);
             popover.remove(categories);
-            categories.set_min_children_per_line(2);
-            categories.set_max_children_per_line(8);
+            in_one_line(categories);
             imp.filters.prepend(categories);
             // After the players' button
             imp.search_row.append(found);
@@ -106,6 +105,12 @@ impl TimelineTab {
         found.set_margin_start(if narrow { 3 } else { 0 });
         imp.categories_button.set_visible(narrow);
     }
+}
+
+/// Lets the categories' check buttons take one line, if they fit, as many as there are
+fn in_one_line(categories: &gtk::FlowBox) {
+    categories.set_min_children_per_line(2);
+    categories.set_max_children_per_line(categories.observe_children().n_items());
 }
 
 /// The tab and what it shows
@@ -167,6 +172,7 @@ impl Timeline {
                 (category, check)
             })
             .collect();
+        in_one_line(&imp.categories);
 
         // Every change, not `search-changed`, which comes late enough for a render to undo
         imp.chat_search.connect_changed({

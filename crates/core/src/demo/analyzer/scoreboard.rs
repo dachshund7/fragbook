@@ -11,7 +11,8 @@
 //! - **Game events** are complete from the moment recording began, and are the only source for
 //!   assists, captures, defenses, destroyed buildings, dominations, revenges, headshots,
 //!   backstabs, ubercharges and teleports. They miss whatever happened before recording started,
-//!   and some servers do not send `player_chargedeployed` / `player_teleported` to SourceTV.
+//!   and some servers do not send `player_chargedeployed` / `player_teleported` to SourceTV, or
+//!   the first to their players either.
 //! - **`m_ScoreData`** (`DT_TFPlayerScoringDataExclusive` on `CTFPlayer`) holds the server's exact
 //!   totals, but it is absent from SourceTV demos, and in POV demos it is only refreshed for other
 //!   players when they enter the recorder's PVS. It is used to correct event counts: see

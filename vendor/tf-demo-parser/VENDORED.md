@@ -16,6 +16,18 @@ examples, dev-dependencies and profiles. Upstream's repository has the tests and
   Upstream deep-copies every entity in it, about a thousand with all their props, and POV demos
   have 10,000 to 20,000 such messages. The copy now only bumps reference counts, which makes
   parsing a POV demo about 45% faster. SourceTV demos never update the baseline.
+- An entity's instance baseline (`handle_message`, when a `PacketEntities` message updates the
+  baseline) is its props over the baseline they were read against (`get_baseline`, its previous
+  instance baseline or else the class's static one), as the game keeps it, with the entering
+  entity's serial. Upstream kept the props alone where there was no previous instance baseline of
+  the same class, so a later Enter read against that baseline lacked every prop the update left out
+  as equal to the static baseline: in the fixture, the owner and item of the medigun that made the
+  class's static baseline, on 759 of its 764 entries into the PVS, and players' conditions gone back
+  to none, which left stale blast jumps that marked kills as airshots.
+- `get_static_baseline` decodes a class's static baseline once and keeps it in
+  `parsed_static_baselines`, which upstream has, and empties as a baseline changes, but left
+  unused. Every entity entering without an instance baseline of its class decodes it, 8,000 times
+  in the fixture.
 
 ## Upgrading
 

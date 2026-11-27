@@ -25,11 +25,12 @@ pub enum Category {
     /// Rounds, server messages and pauses
     Rounds,
     Airshots,
+    Ubers,
 }
 
 impl Category {
     /// Every category, in the order of the timeline's toggles
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Killfeed,
         Self::Killstreaks,
         Self::Captures,
@@ -37,6 +38,7 @@ impl Category {
         Self::Connections,
         Self::Rounds,
         Self::Airshots,
+        Self::Ubers,
     ];
 
     /// The label of the category's toggle
@@ -50,6 +52,7 @@ impl Category {
             Self::Connections => "Player joins",
             Self::Rounds => "Rounds and pauses",
             Self::Airshots => "Airshots",
+            Self::Ubers => "Ubers",
         }
     }
 
@@ -61,6 +64,7 @@ impl Category {
             Highlight::KillStreak { .. } | Highlight::KillStreakEnded { .. } => Self::Killstreaks,
             Highlight::ChatMessage { .. } => Self::Chat,
             Highlight::Airshot { .. } | Highlight::CrossbowAirshot { .. } => Self::Airshots,
+            Highlight::Uber { .. } => Self::Ubers,
             Highlight::PointCaptured { .. } => Self::Captures,
             Highlight::PlayerConnected { .. }
             | Highlight::PlayerDisconnected { .. }
@@ -103,6 +107,10 @@ pub fn involved_players(highlight: &Highlight) -> Vec<&HighlightPlayerSnapshot> 
         Highlight::Airshot { attacker, victim } => vec![attacker, victim],
         Highlight::CrossbowAirshot { healer, target } => vec![healer, target],
         Highlight::PointCaptured { cappers, .. } => cappers.iter().collect(),
+        Highlight::Uber { medic, target, .. } => [Some(medic), target.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect(),
         // Listed rather than matched with `_`, so that a new kind must say whether it names
         // players
         Highlight::Message { .. }
@@ -311,18 +319,24 @@ pub(crate) mod tests {
             kill(1, 2),
             chat(1, "a", "hi"),
             Highlight::Pause { pause: true },
+            Highlight::Uber {
+                medic: snapshot(3, "c", Team::Red),
+                target: None,
+                medigun: None,
+            },
         ]);
         let mut filter = TimelineFilter::default();
-        assert_eq!(shown(&filter, &summary), [0, 1, 2]);
+        assert_eq!(shown(&filter, &summary), [0, 1, 2, 3]);
         assert_eq!(filter.all(), TriState::On);
 
         filter.set_visible(Category::Killfeed, false);
+        filter.set_visible(Category::Ubers, false);
         assert_eq!(shown(&filter, &summary), [1, 2]);
         assert_eq!(filter.all(), TriState::Mixed);
 
         // From mixed, "All" shows everything, and from everything nothing
         filter.toggle_all();
-        assert_eq!(shown(&filter, &summary), [0, 1, 2]);
+        assert_eq!(shown(&filter, &summary), [0, 1, 2, 3]);
         filter.toggle_all();
         assert_eq!(filter.all(), TriState::Off);
         assert_eq!(shown(&filter, &summary), Vec::<usize>::new());
@@ -341,6 +355,12 @@ pub(crate) mod tests {
                 capturing_team: 2,
                 cappers: vec![snapshot(8, "x", Team::Red), snapshot(4, "y", Team::Red)],
             },
+            // The medic and their target
+            Highlight::Uber {
+                medic: snapshot(9, "m", Team::Red),
+                target: Some(snapshot(4, "y", Team::Red)),
+                medigun: None,
+            },
         ]);
         let mut filter = TimelineFilter {
             players: vec![2u16.into()],
@@ -353,7 +373,10 @@ pub(crate) mod tests {
         assert_eq!(shown(&filter, &summary), [2, 3]);
 
         filter.players = vec![2u16.into(), 4u16.into()];
-        assert_eq!(shown(&filter, &summary), [0, 1, 2, 4]);
+        assert_eq!(shown(&filter, &summary), [0, 1, 2, 4, 5]);
+
+        filter.players = vec![9u16.into()];
+        assert_eq!(shown(&filter, &summary), [2, 5]);
     }
 
     #[test]

@@ -126,35 +126,26 @@ impl ParserState {
         class_id: ClassId,
         send_table: &SendTable,
     ) -> Result<Vec<SendProp>> {
-        match self.static_baselines.get(&class_id) {
-            Some(static_baseline) => static_baseline.parse(send_table),
+        // Decoded once per class, as every entity entering without an instance baseline of its
+        // own needs it (`handle_string_entry` drops a class's when its baseline changes)
+        if let Some(props) = self.parsed_static_baselines.borrow().get(&class_id) {
+            return Ok(props.clone());
+        }
+        let props = match self.static_baselines.get(&class_id) {
+            Some(static_baseline) => static_baseline.parse(send_table)?,
             None => {
                 #[cfg(feature = "trace")]
                 warn!(
                     class_id = display(class_id),
                     "class without static baseline"
                 );
-                Ok(Vec::new())
+                Vec::new()
             }
-        }
-        // let mut cached = self.parsed_static_baselines.borrow_mut();
-        // Ok(match cached.entry(class_id) {
-        //     Entry::Occupied(entry) => entry.get().as_slice(),
-        //     Entry::Vacant(entry) => match self.static_baselines.get(&class_id) {
-        //         Some(static_baseline) => {
-        //             let props = static_baseline.parse(send_table)?;
-        //             entry.insert(props).as_slice()
-        //         }
-        //         None => {
-        //             #[cfg(feature = "trace")]
-        //             warn!(
-        //                 class_id = display(class_id),
-        //                 "class without static baseline"
-        //             );
-        //             &[]
-        //         }
-        //     },
-        // })
+        };
+        self.parsed_static_baselines
+            .borrow_mut()
+            .insert(class_id, props.clone());
+        Ok(props)
     }
 
     fn get_instance_baseline(&self, index: BaselineIndex) -> &Baseline {
@@ -297,20 +288,17 @@ impl ParserState {
 
                     for entity in ent_message.entities {
                         if entity.update_type == UpdateType::Enter {
-                            let updated_baseline = match self
-                                .get_instance_baseline(old_index)
-                                .get(entity.entity_index)
-                            {
-                                Some(baseline_entity)
-                                    if baseline_entity.server_class == entity.server_class
-                                        && ent_message.delta.is_some() =>
-                                {
-                                    let mut updated_baseline = baseline_entity.clone();
-                                    updated_baseline.apply_update(&entity.props);
-                                    updated_baseline
-                                }
-                                _ => entity.into(),
+                            // The whole entity, as the game keeps it: its props over the
+                            // baseline they were read against (the previous instance baseline,
+                            // or else the class's static one), which later deltas leave out as
+                            // unchanged
+                            let mut updated_baseline = BaselineEntity {
+                                entity_id: entity.entity_index,
+                                server_class: entity.server_class,
+                                props: entity.get_baseline_props(self).into_owned(),
+                                serial: entity.serial_number,
                             };
+                            updated_baseline.apply_update(&entity.props);
                             self.get_instance_baseline_mut(new_index)
                                 .set(updated_baseline);
                         }

@@ -48,6 +48,10 @@ Linux and GNOME.
 - On the first launch, Fragbook offers to import DemoMan's settings (its folders, RCON password
   and preferences), or else adds TF2's demo folder
 - A button to copy a player's SteamID, in the players tab
+- Ubers in the timeline, under a toggle of their own: who deployed one, on whom, and with which
+  medigun, where the demo says. Most servers tell every player of every uber; a POV demo from
+  one that doesn't has those of the medics in view, and on servers in tournament mode every
+  medic's
 - Layouts for narrow windows, as on tiling window managers
 - A tarball for Linux, `fragbook-<version>-x86_64-linux.tar.gz`, which runs from wherever it's
   unpacked, and, unpacked into `~/.local`, adds Fragbook to the menu and opens `.dem` files with
@@ -95,6 +99,8 @@ Linux and GNOME.
 - A path too long for TF2's console, which TF2 ignored, is refused with a message
 - A name change showed in the timeline as a chat line from the old name, "old: new". It reads
   "old changed name to new" now, with the player joins
+- In POV demos, kills of players who had blast jumped out of view and landed could be marked as
+  airshots
 
 ### Removed
 

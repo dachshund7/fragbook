@@ -6,7 +6,7 @@
 
 use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
 
-use fragbook_core::demo::analyzer::{Highlight, HighlightPlayerSnapshot, Team};
+use fragbook_core::demo::analyzer::{Highlight, HighlightPlayerSnapshot, Medigun, Team};
 
 /// Where a row's sentence sits
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +203,24 @@ pub fn describe(highlight: &Highlight) -> Row {
                 _ => {}
             }
             segments.push(text(format!("captured {}", capture_point_name(point_name))));
+            (Right, segments)
+        }
+        Highlight::Uber {
+            medic,
+            target,
+            medigun,
+        } => {
+            // The game calls every medigun's charge an ÜberCharge
+            let charge = match medigun.map(Medigun::of) {
+                Some(Medigun::Kritzkrieg) => " deployed a Kritzkrieg ÜberCharge",
+                Some(Medigun::QuickFix) => " deployed a Quick-Fix ÜberCharge",
+                Some(Medigun::Vaccinator) => " deployed a Vaccinator ÜberCharge",
+                Some(Medigun::MediGun) | None => " deployed an ÜberCharge",
+            };
+            let mut segments = vec![player(medic), text(charge)];
+            if let Some(target) = target {
+                segments.extend([text(" on "), player(target)]);
+            }
             (Right, segments)
         }
         Highlight::RoundStalemate { .. } => (Center, vec![text("Round ended in a stalemate")]),
@@ -529,6 +547,35 @@ mod tests {
             "a + b [bluecapture]captured #unknown"
         );
         assert_eq!(sentence(&capture(0, "")), "a + b captured ");
+    }
+
+    #[test]
+    fn test_uber() {
+        let uber = |target: Option<u16>, medigun| {
+            describe(&Highlight::Uber {
+                medic: snapshot(1, "medic", Team::Blue),
+                target: target.map(|user_id| snapshot(user_id, "soldier", Team::Blue)),
+                medigun,
+            })
+        };
+
+        let row = uber(Some(2), Some(211));
+        assert_eq!(row.align, Align::Right);
+        assert_eq!(sentence(&row), "medic deployed an ÜberCharge on soldier");
+        // A medigun the demo didn't send may have been any
+        assert_eq!(sentence(&uber(None, None)), "medic deployed an ÜberCharge");
+        assert_eq!(
+            sentence(&uber(Some(2), Some(35))),
+            "medic deployed a Kritzkrieg ÜberCharge on soldier"
+        );
+        assert_eq!(
+            sentence(&uber(None, Some(411))),
+            "medic deployed a Quick-Fix ÜberCharge"
+        );
+        assert_eq!(
+            sentence(&uber(Some(2), Some(998))),
+            "medic deployed a Vaccinator ÜberCharge on soldier"
+        );
     }
 
     #[test]

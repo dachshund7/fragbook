@@ -60,7 +60,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 12;
+pub(crate) const ANALYZER_VERSION: u32 = 13;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -103,6 +103,53 @@ fn ticks_between(from: DemoTick, to: DemoTick) -> u32 {
 /// (`CWeaponMedigun::GetMinChargeAmount`)
 const VACCINATOR_CHUNK: f32 = 0.25;
 
+/// A [`VACCINATOR_CHUNK`] in percent, as the player resource sends charges
+const VACCINATOR_CHUNK_PERCENT: u8 = 25;
+
+/// How much a Vaccinator's charge drops by at once as it deploys a chunk, in percent, both as
+/// the medigun and as the player resource show it: less than a [`VACCINATOR_CHUNK`], allowing for
+/// healing in between
+const VACCINATOR_CHUNK_DROP_PERCENT: u8 = 20;
+
+/// The most an uber drains in one refresh of the player resource, in percent: over the fixture's
+/// 30, every one was a run of drops of 1 or 2, every 0.1 s, for 5 to 8 s
+const DRAIN_STEP_PERCENT: u8 = 4;
+
+/// How long after a Vaccinator's chunk its medigun showed the player resource may show it too.
+/// Over the fixture, the resource showed each uber 1 to 8 ticks after the medigun; this allows
+/// for a server that refreshes it about once a second.
+const RESOURCE_LAG_TICKS: u32 = 2 * 66;
+
+/// How far apart the medigun and the player resource can show one chunk the other way around: the
+/// resource first only within one packet, whose resource entity is read before the mediguns
+const SAME_PACKET_TICKS: u32 = 2;
+
+/// A kind of medigun, by what its uber does
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Medigun {
+    /// The Medi Gun and its reskins: invulnerability
+    MediGun,
+    /// Critical hits
+    Kritzkrieg,
+    /// Faster healing, and immunity to knockback
+    QuickFix,
+    /// Resistance to one kind of damage, a quarter of a charge at a time
+    Vaccinator,
+}
+
+impl Medigun {
+    /// The kind of the medigun whose item definition index is `item`
+    #[must_use]
+    pub const fn of(item: u32) -> Self {
+        match item {
+            35 => Self::Kritzkrieg,
+            411 => Self::QuickFix,
+            998 => Self::Vaccinator,
+            _ => Self::MediGun,
+        }
+    }
+}
+
 /// A medigun's charge, from 0 to 1
 #[derive(Debug, Default, Clone, Copy)]
 struct Charge {
@@ -119,8 +166,14 @@ impl Charge {
     /// second at TF2's 66 ticks per second. A Valve casual match showed up to 7 ticks.
     const DEATH_EMPTIES_WITHIN: u32 = 16;
 
-    /// How long an uber lasts at least (`weapon_medigun_chargerelease_rate`, 8 s), during which
-    /// the medigun can't charge
+    /// How long an uber lasts (`weapon_medigun_chargerelease_rate`, 8 s), as its charge drains
+    /// from full (`CWeaponMedigun::DrainCharge`)
+    ///
+    /// Moving it between patients drains it faster, by half as much again for each patient
+    /// besides the one healed, so it can end sooner, and an Ubersaw hit adds a quarter of a charge
+    /// even meanwhile (`CWeaponMedigun::AddCharge`), so it can last longer, or fill the charge
+    /// again early on. A medigun deploys again only once its charge has drained and filled again,
+    /// which no medic did within 8 s over the user's demos.
     const UBER_TICKS: u32 = 8 * 66;
 
     /// A charge as the medigun sends it
@@ -450,6 +503,23 @@ pub enum Highlight {
         old: String,
         new: String,
     },
+    /// A medic deployed an uber, or a chunk of the Vaccinator's, which the game counts as one of
+    /// its own
+    ///
+    /// Most servers send `player_chargedeployed` to every player and to SourceTV, so most demos,
+    /// POV ones included, have every medic's. Where it's missing, as from servers that send it to
+    /// nobody (the fixture's) or not to SourceTV, the ubers are those the medigun's props showed,
+    /// while the medigun was in the recorder's PVS, and those the player resource's charges
+    /// showed, which servers in tournament mode send for every medic.
+    Uber {
+        medic: HighlightPlayerSnapshot,
+        /// Who the medigun was healing, if anyone and if the demo says: the player resource
+        /// doesn't
+        target: Option<HighlightPlayerSnapshot>,
+        /// The medigun's item definition index ([`Medigun::of`] tells its kind), if the demo
+        /// had sent the medigun
+        medigun: Option<u32>,
+    },
     // TODO:
     // Multikill?
     // Midair kills?
@@ -604,6 +674,17 @@ pub(crate) struct PlayerState {
     /// in view, less an uber deployed since. The `medic_death` event would say for sure, but only
     /// some SourceTV demos have it, whose medigun props are exact anyway.
     medigun_charge: Charge,
+    /// The player resource's last charge for the player, in percent, if it sent one. It sends
+    /// one only when it changes.
+    resource_charge: Option<u8>,
+    /// The last uber the props of the player's medigun or the player resource showed, which the
+    /// other may show again (see [`GameDetailsAnalyzer::see_uber`])
+    last_seen_uber: Option<SeenUber>,
+    /// An uber the player resource showed that what follows may yet disprove (see
+    /// [`GameDetailsAnalyzer::resource_charge_changed`])
+    pending_uber: Option<PendingUber>,
+    /// When the player last died, as the death event says
+    last_death_tick: Option<DemoTick>,
 
     player_cond: u32,
     player_cond_ex: u32,
@@ -697,6 +778,16 @@ impl PlayerState {
             // second time, for example by dying after a round ended
             self.last_spawn_tick = None;
         }
+    }
+
+    /// Forgets the pending uber, which wasn't one, so that it's no other's first sight, and
+    /// returns its index in the highlights
+    fn disprove_pending_uber(&mut self) -> Option<usize> {
+        let index = self.pending_uber.take()?.index;
+        if self.last_seen_uber.is_some_and(|last| last.index == index) {
+            self.last_seen_uber = None;
+        }
+        Some(index)
     }
 
     fn snapshot(&self) -> HighlightPlayerSnapshot {
@@ -1083,6 +1174,12 @@ pub(crate) struct GameDetailsAnalyzer {
 
     /// Events that some servers don't send to SourceTV
     seen_events: SeenEvents,
+    /// The indices in `highlights` of the ubers the props of the mediguns and the player resource
+    /// showed, which the events replace if the demo has them
+    inferred_ubers: Vec<usize>,
+    /// The indices in `highlights` of the ubers the player resource seemed to show, which turned
+    /// out not to be
+    disproved_ubers: Vec<usize>,
     /// Whether the server's `player_death` has `weapon_def_index`, once the event definitions
     /// have been seen
     death_has_item: Option<bool>,
@@ -1198,9 +1295,111 @@ struct SeenEvents {
 #[derive(Debug, Default)]
 struct MedigunState {
     owner: Option<EntityId>,
-    is_vaccinator: bool,
+    /// The item definition index
+    item: Option<u32>,
+    /// Who the medigun is healing, if anyone: the entity of an invalid handle is no player
+    healing_target: Option<EntityId>,
     charge: Option<f32>,
     charge_released: bool,
+}
+
+impl MedigunState {
+    fn is_vaccinator(&self) -> bool {
+        self.item.map(Medigun::of) == Some(Medigun::Vaccinator)
+    }
+
+    /// Whether the medigun is known to be another than the Vaccinator, which an unknown item
+    /// isn't
+    fn is_known_other_than_vaccinator(&self) -> bool {
+        self.item
+            .is_some_and(|item| Medigun::of(item) != Medigun::Vaccinator)
+    }
+}
+
+/// An uber that the props of a medic's medigun or the player resource showed, as a highlight
+#[derive(Debug, Clone, Copy)]
+struct SeenUber {
+    tick: DemoTick,
+    /// Its index in the highlights
+    index: usize,
+    from_resource: bool,
+    /// Whether the other already showed this Vaccinator's chunk too
+    merged: bool,
+}
+
+/// What showed an uber, where the demo has no `player_chargedeployed`
+#[derive(Debug, Clone, Copy)]
+enum SeenBy {
+    /// The props of this medigun
+    Medigun(EntityId),
+    /// The player resource's charges, dropping so, to `charge` percent
+    Resource { drop: ChargeDrop, charge: u8 },
+}
+
+/// How a medic's charge in the player resource shows an uber deployed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChargeDrop {
+    /// A full charge starting to drain, as every medigun's does but the Vaccinator's
+    Drain,
+    /// A quarter of a charge gone at once: a Vaccinator's chunk
+    Chunk,
+}
+
+/// An uber the player resource showed, which isn't one if what follows says so
+#[derive(Debug, Clone, Copy)]
+struct PendingUber {
+    tick: DemoTick,
+    /// Its index in the highlights
+    index: usize,
+    drop: ChargeDrop,
+    /// The charge it dropped to, in percent
+    charge: u8,
+}
+
+/// How the player resource's charge for a medic going from `previous` to `current` percent shows
+/// an uber deployed, if it does
+///
+/// A drain starts at 100, or at 99 for an uber deployed as soon as it's full, before the resource
+/// was refreshed. The charge drops otherwise to 0 as the medic dies or spawns (changing class, or
+/// a new round), and to what a Vita-Saw keeps (see [`vita_saw_keeps`]) as they die with one; a
+/// Pomson hit takes up to 10%. So a small drop from a full charge is only a drain if the next
+/// change doesn't undo it, and a chunk isn't one if a death comes with it and it dropped to what a
+/// Vita-Saw keeps, or a death or a spawn and it dropped to 0
+/// ([`GameDetailsAnalyzer::resource_charge_changed`]).
+///
+/// A drop to 0 is a chunk only from at most one: a Vaccinator's last, deployed as soon as it
+/// filled (and from 23 to 25% each time over the user's demos, as its medic spams the key). From
+/// more, it's a reset, as a chunk leaves the rest.
+fn resource_shows_uber(previous: u8, current: u8) -> Option<ChargeDrop> {
+    let drop = previous.checked_sub(current).filter(|&drop| drop > 0)?;
+    if current == 0 {
+        return (drop >= VACCINATOR_CHUNK_DROP_PERCENT && previous <= VACCINATOR_CHUNK_PERCENT)
+            .then_some(ChargeDrop::Chunk);
+    }
+    if previous >= 99 && drains(previous, current) {
+        Some(ChargeDrop::Drain)
+    } else if drop >= VACCINATOR_CHUNK_DROP_PERCENT {
+        Some(ChargeDrop::Chunk)
+    } else {
+        None
+    }
+}
+
+/// Whether the player resource's charge going from `previous` to `current` percent drains it, as
+/// an uber does
+fn drains(previous: u8, current: u8) -> bool {
+    previous
+        .checked_sub(current)
+        .is_some_and(|drop| (1..=DRAIN_STEP_PERCENT).contains(&drop))
+}
+
+/// Whether `charge`, in percent as the player resource sends it, may be what a Vita-Saw keeps of a
+/// greater charge as its medic dies: 15% for each organ it took, up to 4
+/// (`CWeaponMedigun::SetChargeLevelToPreserve`, `ubercharge_preserved_on_spawn_max`), within a
+/// point either way, as the resource sends the charge times 100 cut to an integer
+fn vita_saw_keeps(charge: u8) -> bool {
+    const ORGAN_PERCENT: u8 = 15;
+    (1..=4).any(|organs| (organs * ORGAN_PERCENT).abs_diff(charge) <= 1)
 }
 
 /// Where a counted stat comes from
@@ -1266,6 +1465,11 @@ impl MessageHandler for GameDetailsAnalyzer {
                 self.initial_packet_entities_parsed = true;
                 for entity in &message.entities {
                     self.handle_entity(entity, parser_state);
+                }
+                // Entities the server deleted while they were out of the recorder's PVS, as a
+                // medigun replaced at a resupply cabinet out of view, come only as these
+                for &entity_id in &message.removed_entities {
+                    self.forget_medigun(entity_id);
                 }
             }
             Message::GameEvent(GameEventMessage { event, .. }) => {
@@ -1361,7 +1565,9 @@ impl MessageHandler for GameDetailsAnalyzer {
         self.apply_pending_score_data(None);
 
         let Self {
-            highlights,
+            mut highlights,
+            inferred_ubers,
+            mut disproved_ubers,
             interval_per_tick,
             players,
             red_team_score,
@@ -1386,14 +1592,33 @@ impl MessageHandler for GameDetailsAnalyzer {
                 .map_or_default(|player| player.user_id)
         };
 
-        // POV demos always contain these events. Only infer from entity props for SourceTV demos
-        // without them; in POV demos, the props of entities outside the PVS are not sent.
+        // Only infer from entity props for SourceTV demos without these events: in POV demos, the
+        // props of entities outside the PVS are not sent. So a POV demo from a server that sends
+        // its players no `player_chargedeployed` (the fixture's medics deployed 30 ubers without
+        // one) counts ubers by `m_ScoreData` alone, though most servers send it: every POV demo of
+        // the user's with an uber has it, but two from one host's servers.
         let sources = StatSources {
             infer_ubercharges: is_stv && !seen_events.charge_deployed,
             infer_teleports: is_stv && !seen_events.teleported,
             // Payload and payload race
             infer_escort_captures: map_name.starts_with("pl_") || map_name.starts_with("plr_"),
         };
+
+        // The events have every uber, the props and the resource only some
+        let removed = if seen_events.charge_deployed {
+            inferred_ubers
+        } else {
+            disproved_ubers.sort_unstable();
+            disproved_ubers
+        };
+        if !removed.is_empty() {
+            let mut index = 0;
+            highlights.retain(|_| {
+                let keep = removed.binary_search(&index).is_err();
+                index += 1;
+                keep
+            });
+        }
 
         // Counted as a round of its own, with the stats since the last round ended
         let round_in_progress = match_state.round_in_progress().then_some(current_round);
@@ -1431,6 +1656,9 @@ impl GameDetailsAnalyzer {
             EntityKind::Player => self.handle_player_entity(entity, parser_state),
             EntityKind::PlayerResource => self.handle_player_resource(entity, parser_state),
             EntityKind::Team => self.handle_team(entity, parser_state),
+            EntityKind::Medigun if entity.update_type == UpdateType::Delete => {
+                self.forget_medigun(entity.entity_index);
+            }
             EntityKind::Medigun => self.handle_medigun(entity, parser_state),
             EntityKind::Teleporter => self.handle_teleporter(entity, parser_state),
             EntityKind::GameRules => self.handle_game_rules(entity, parser_state),
@@ -1600,15 +1828,199 @@ impl GameDetailsAnalyzer {
         if !uses_vaccinator && let Some(medic) = self.players.get_mut(user_id) {
             medic.medigun_charge.deploy(self.demo_tick);
         }
+
+        let target = (event.target_id != 0)
+            .then(|| self.players.snapshot(UserId::from(event.target_id)))
+            .flatten();
+        self.add_highlight(Highlight::Uber {
+            medic: self.players.snapshot_or_fallback(user_id),
+            target,
+            medigun: self.medigun_of(user_id).and_then(|medigun| medigun.item),
+        });
+    }
+
+    /// The player's latest medigun, as last seen
+    fn medigun_of(&self, user_id: UserId) -> Option<&MedigunState> {
+        let player = self.players.get(user_id)?;
+        self.medigun_by_owner
+            .get(&player.entity_id)
+            .and_then(|medigun_id| self.mediguns.get(medigun_id))
+            .filter(|medigun| medigun.owner == Some(player.entity_id))
     }
 
     /// Whether the player's medigun, as last seen, is a Vaccinator
     fn uses_vaccinator(&self, user_id: UserId) -> bool {
-        self.players
-            .get(user_id)
-            .and_then(|player| self.medigun_by_owner.get(&player.entity_id))
-            .and_then(|medigun_id| self.mediguns.get(medigun_id))
-            .is_some_and(|medigun| medigun.is_vaccinator)
+        self.medigun_of(user_id)
+            .is_some_and(MedigunState::is_vaccinator)
+    }
+
+    /// Adds the uber that `seen_by` shows `medic_id` deployed, unless the demo has the events,
+    /// which tell every uber, or it's one already added; one the player resource showed is
+    /// pending until what follows proves it or not
+    ///
+    /// The medigun shows an uber at once, but only while it's in the recorder's PVS, and the
+    /// player resource a moment later, wherever the medic is, so both can show the same. Another
+    /// uber within an uber's 8 s is the same one (see [`Charge::UBER_TICKS`]): an Ubersaw hit
+    /// early on can fill the charge again, which the resource then shows draining from full a
+    /// second time (three times over the user's demos), and no medigun deployed again so soon.
+    /// The Vaccinator's chunks can follow one another at once, though: a chunk one shows soon
+    /// after the other showed one is that one. The medigun names the target, which the resource
+    /// doesn't, so it's added to an uber the resource showed first, and confirms it.
+    fn see_uber(&mut self, medic_id: UserId, seen_by: SeenBy) {
+        if self.seen_events.charge_deployed {
+            return;
+        }
+
+        let tick = self.demo_tick;
+        let (item, target, vaccinator) = match seen_by {
+            SeenBy::Medigun(medigun_id) => {
+                let medigun = self.mediguns.get(&medigun_id);
+                let target = medigun
+                    .and_then(|medigun| medigun.healing_target)
+                    .and_then(|entity_id| self.players.get_by_entity_id(entity_id))
+                    .map(PlayerState::snapshot);
+                (
+                    medigun.and_then(|medigun| medigun.item),
+                    target,
+                    medigun.is_some_and(MedigunState::is_vaccinator),
+                )
+            }
+            // The resource's drop tells the kind, and the medigun last seen may be another. It
+            // may be out of the PVS too, its target long out of date.
+            SeenBy::Resource { drop, .. } => {
+                let chunk = drop == ChargeDrop::Chunk;
+                let item = self
+                    .medigun_of(medic_id)
+                    .filter(|medigun| medigun.is_vaccinator() == chunk)
+                    .and_then(|medigun| medigun.item);
+                (item, None, chunk)
+            }
+        };
+        let from_resource = matches!(seen_by, SeenBy::Resource { .. });
+        let Some(medic) = self.players.get_mut(medic_id) else {
+            return;
+        };
+
+        let same = medic.last_seen_uber.as_mut().filter(|last| {
+            let since = ticks_between(last.tick, tick);
+            if vaccinator {
+                let within = if from_resource {
+                    RESOURCE_LAG_TICKS
+                } else {
+                    SAME_PACKET_TICKS
+                };
+                !last.merged && last.from_resource != from_resource && since <= within
+            } else {
+                since <= Charge::UBER_TICKS
+            }
+        });
+        if let Some(same) = same {
+            same.merged = vaccinator;
+            let index = same.index;
+            if !from_resource
+                && medic
+                    .pending_uber
+                    .is_some_and(|pending| pending.index == index)
+            {
+                medic.pending_uber = None;
+            }
+            if let Some(target) = target
+                && let Some(HighlightEvent {
+                    event: Highlight::Uber { target: seen, .. },
+                    ..
+                }) = self.highlights.get_mut(index)
+                && seen.is_none()
+            {
+                *seen = Some(target);
+            }
+            return;
+        }
+
+        let index = self.highlights.len();
+        medic.last_seen_uber = Some(SeenUber {
+            tick,
+            index,
+            from_resource,
+            merged: false,
+        });
+        if let SeenBy::Resource { drop, charge } = seen_by {
+            medic.pending_uber = Some(PendingUber {
+                tick,
+                index,
+                drop,
+                charge,
+            });
+        }
+        let medic = medic.snapshot();
+        self.add_highlight(Highlight::Uber {
+            medic,
+            target,
+            medigun: item,
+        });
+        self.inferred_ubers.push(index);
+    }
+
+    /// Follows the player resource's charge for `medic_id` going from `previous` to `current`
+    /// percent: the uber it shows, if it does (see [`resource_shows_uber`]), and whether it
+    /// disproves the one it seemed to show before
+    ///
+    /// A drain is an uber once the next change drains further, or empties the medigun as the
+    /// medic dies or changes class, but for what a Vita-Saw keeps: a medic dying as they deploy
+    /// is common, a Pomson's hit from afar that small just before rare. A chunk isn't one if the
+    /// medic died with it, within as long as the update emptying a medigun may come before or
+    /// after the death event, and it dropped to what a Vita-Saw keeps, nor if they died or spawned
+    /// with it and it dropped to 0. Nor is it one if the medic's medigun is known to be another
+    /// than the Vaccinator: over the user's demos, none of the chunks the events confirmed was,
+    /// and every drop by a chunk such a medigun showed was false (to 1 or 2%, from 30 to 72).
+    fn resource_charge_changed(&mut self, medic_id: UserId, previous: u8, current: u8) {
+        let tick = self.demo_tick;
+        let other_medigun = self
+            .medigun_of(medic_id)
+            .is_some_and(MedigunState::is_known_other_than_vaccinator);
+        let Some(medic) = self.players.get_mut(medic_id) else {
+            return;
+        };
+
+        if let Some(pending) = medic.pending_uber {
+            let cut_off = current == 0 || vita_saw_keeps(current);
+            match pending.drop {
+                ChargeDrop::Drain if !drains(previous, current) && !cut_off => {
+                    self.disproved_ubers.extend(medic.disprove_pending_uber());
+                }
+                // Proved
+                ChargeDrop::Drain => medic.pending_uber = None,
+                ChargeDrop::Chunk
+                    if ticks_between(pending.tick, tick) > Charge::DEATH_EMPTIES_WITHIN =>
+                {
+                    medic.pending_uber = None;
+                }
+                // A death may still come with it
+                ChargeDrop::Chunk => {}
+            }
+        }
+
+        let Some(drop) = resource_shows_uber(previous, current) else {
+            return;
+        };
+        let just = |at: Option<DemoTick>| {
+            at.is_some_and(|at| ticks_between(at, tick) <= Charge::DEATH_EMPTIES_WITHIN)
+        };
+        let just_died = just(medic.last_death_tick);
+        let reset = match drop {
+            ChargeDrop::Chunk if current == 0 => just_died || just(medic.last_spawn_tick),
+            ChargeDrop::Chunk => just_died && vita_saw_keeps(current),
+            ChargeDrop::Drain => false,
+        };
+        if reset || (drop == ChargeDrop::Chunk && other_medigun) {
+            return;
+        }
+        self.see_uber(
+            medic_id,
+            SeenBy::Resource {
+                drop,
+                charge: current,
+            },
+        );
     }
 
     fn handle_usermessage(&mut self, message: &UserMessage) {
@@ -1667,6 +2079,8 @@ impl GameDetailsAnalyzer {
 
         self.detect_restart(&props);
 
+        // The medics whose charge changed, from what to what
+        let mut charge_changes = Vec::new();
         for (field, slot, value) in props {
             // A slot keeps the values of the player who left it until someone else takes it
             if matches!(field, ResourceProp::Stat(_))
@@ -1689,10 +2103,16 @@ impl GameDetailsAnalyzer {
                 // once some medic's has been above 0: a full update of a server that doesn't send
                 // it would set everyone's to 0.
                 ResourceProp::ChargeLevel => {
-                    let charge = f32::from(u8::try_from(value).unwrap_or_default()) / 100.0;
+                    let percent = u8::try_from(value).unwrap_or_default();
+                    let charge = f32::from(percent) / 100.0;
                     self.resource_sends_charges |= charge > 0.0;
                     if self.resource_sends_charges {
                         player.medigun_charge.update_from_resource(charge, tick);
+                        if let Some(previous) = player.resource_charge.replace(percent)
+                            && percent != previous
+                        {
+                            charge_changes.push((player.user_id, previous, percent));
+                        }
                     }
                 }
                 ResourceProp::Team => {
@@ -1723,6 +2143,10 @@ impl GameDetailsAnalyzer {
                     player.stats.observe_resource(stat, value, u32::from(tick));
                 }
             }
+        }
+
+        for (user_id, previous, percent) in charge_changes {
+            self.resource_charge_changed(user_id, previous, percent);
         }
     }
 
@@ -1964,9 +2388,8 @@ impl GameDetailsAnalyzer {
             SendPropIdentifier::new("DT_WeaponMedigun", "m_bChargeRelease");
         const ITEM_DEFINITION_INDEX_PROP: SendPropIdentifier =
             SendPropIdentifier::new("DT_ScriptCreatedItem", "m_iItemDefinitionIndex");
-        const VACCINATOR_ITEM_DEFINITION_INDEX: i64 = 998;
-        // Less than a `VACCINATOR_CHUNK`, allowing for healing in between
-        const VACCINATOR_CHUNK_DROP: f32 = 0.2;
+        const HEALING_TARGET_PROP: SendPropIdentifier =
+            SendPropIdentifier::new("DT_WeaponMedigun", "m_hHealingTarget");
 
         let medigun_id = entity.entity_index;
         let props: Vec<_> = entity_props(entity, parser_state).collect();
@@ -1988,8 +2411,15 @@ impl GameDetailsAnalyzer {
                     self.medigun_by_owner.insert(owner_id, medigun_id);
                 }
                 ITEM_DEFINITION_INDEX_PROP => {
-                    medigun.is_vaccinator = i64::try_from(&prop.value).unwrap_or_default()
-                        == VACCINATOR_ITEM_DEFINITION_INDEX;
+                    medigun.item = i64::try_from(&prop.value)
+                        .ok()
+                        .and_then(|item| u32::try_from(item).ok())
+                        .and_then(item_of);
+                }
+                HEALING_TARGET_PROP => {
+                    medigun.healing_target = Some(entity_id_from_handle(
+                        i64::try_from(&prop.value).unwrap_or_default(),
+                    ));
                 }
                 _ => {}
             }
@@ -2018,11 +2448,12 @@ impl GameDetailsAnalyzer {
                     // frame, so its deploys only show as its charge dropping by a chunk (25%) at
                     // once. Other mediguns drain theirs over seconds.
                     // The charge is also lost when the medic dies or respawns.
-                    let dropped_a_chunk = previous_charge
-                        .is_some_and(|previous| previous - charge >= VACCINATOR_CHUNK_DROP);
+                    let dropped_a_chunk = previous_charge.is_some_and(|previous| {
+                        previous - charge >= f32::from(VACCINATOR_CHUNK_DROP_PERCENT) / 100.0
+                    });
                     let in_use = owner.life_state == PlayerLifeState::Alive
                         && owner.last_spawn_tick != Some(self.demo_tick);
-                    if medigun.is_vaccinator && dropped_a_chunk && in_use {
+                    if medigun.is_vaccinator() && dropped_a_chunk && in_use {
                         vaccinator_chunks += 1;
                     }
                 }
@@ -2037,7 +2468,7 @@ impl GameDetailsAnalyzer {
                         }
                         // For servers that don't send `player_chargedeployed`, which marks it
                         // otherwise (see `Charge::update_from_resource`)
-                        if !medigun.is_vaccinator
+                        if !medigun.is_vaccinator()
                             && let Some((owner, true)) = owner.as_mut()
                         {
                             owner.medigun_charge.mark_deployed(self.demo_tick);
@@ -2048,14 +2479,50 @@ impl GameDetailsAnalyzer {
             }
         }
 
-        let Some(owner_user_id) = owner.map(|(owner, _)| owner.user_id) else {
-            return;
-        };
-        if let Some(counts) = self.counts(owner_user_id, CountSource::Props) {
-            counts.add(EventStat::Ubercharges, deploys);
-            for _ in 0..vaccinator_chunks {
-                counts.count_vaccinator_chunk();
+        let vaccinator = medigun.is_vaccinator();
+        if let Some(owner_user_id) = owner.map(|(owner, _)| owner.user_id) {
+            self.medigun_deployed(
+                owner_user_id,
+                medigun_id,
+                vaccinator,
+                deploys,
+                vaccinator_chunks,
+            );
+        }
+    }
+
+    /// Counts the ubers that a medic's medigun showed in one update: a Vaccinator's chunks, as its
+    /// release may show too but not always, or another medigun's releases
+    fn medigun_deployed(
+        &mut self,
+        medic_id: UserId,
+        medigun_id: EntityId,
+        vaccinator: bool,
+        releases: u32,
+        chunks: u32,
+    ) {
+        if let Some(counts) = self.counts(medic_id, CountSource::Props) {
+            if vaccinator {
+                for _ in 0..chunks {
+                    counts.count_vaccinator_chunk();
+                }
+            } else {
+                counts.add(EventStat::Ubercharges, releases);
             }
+        }
+        let ubers = if vaccinator { chunks } else { releases };
+        for _ in 0..ubers {
+            self.see_uber(medic_id, SeenBy::Medigun(medigun_id));
+        }
+    }
+
+    /// Forgets a medigun the server deleted, so that its owner's next isn't taken for it
+    fn forget_medigun(&mut self, medigun_id: EntityId) {
+        if let Some(medigun) = self.mediguns.remove(&medigun_id)
+            && let Some(owner_id) = medigun.owner
+            && self.medigun_by_owner.get(&owner_id) == Some(&medigun_id)
+        {
+            self.medigun_by_owner.remove(&owner_id);
         }
     }
 
@@ -2266,6 +2733,17 @@ impl GameDetailsAnalyzer {
                     victim.has_cond(PlayerCondition::TF_COND_BLASTJUMPING),
                 );
                 victim.handle_life_end(self.teams_switched, self.demo_tick);
+                victim.last_death_tick = Some(self.demo_tick);
+                // The resource can show the charge emptied a little before the death, or dropping
+                // to what a Vita-Saw keeps of it
+                if victim.pending_uber.is_some_and(|pending| {
+                    pending.drop == ChargeDrop::Chunk
+                        && (pending.charge == 0 || vita_saw_keeps(pending.charge))
+                        && ticks_between(pending.tick, self.demo_tick)
+                            <= Charge::DEATH_EMPTIES_WITHIN
+                }) {
+                    self.disproved_ubers.extend(victim.disprove_pending_uber());
+                }
                 flags
             }
             _ => (false, false),
@@ -2523,6 +3001,14 @@ impl GameDetailsAnalyzer {
             // A new life starts without an ubercharge (the Vitasaw keeps at most 20% of one), even
             // where the medigun isn't in view to say so
             player.medigun_charge.clear();
+            // A spawn empties the charge too, which the resource can show a little before it
+            if player.pending_uber.is_some_and(|pending| {
+                pending.drop == ChargeDrop::Chunk
+                    && pending.charge == 0
+                    && ticks_between(pending.tick, self.demo_tick) <= Charge::DEATH_EMPTIES_WITHIN
+            }) {
+                self.disproved_ubers.extend(player.disprove_pending_uber());
+            }
             player.stats.handle_spawn();
         } else {
             trace!("Unknown player with user id {} spawned", event.user_id);
@@ -3418,4 +3904,503 @@ fn test_sourcetv_relay_is_not_a_player() {
     });
 
     assert!(players.get(UserId::from(2u16)).is_none());
+}
+
+/// The player resource shows an uber as a full charge starts draining, and a Vaccinator's chunk as
+/// a quarter of a charge gone at once
+#[test]
+fn test_resource_shows_uber() {
+    use ChargeDrop::{Chunk, Drain};
+
+    assert_eq!(resource_shows_uber(100, 99), Some(Drain));
+    assert_eq!(resource_shows_uber(100, 98), Some(Drain));
+    // Deployed as soon as it was full, before the resource showed it
+    assert_eq!(resource_shows_uber(99, 98), Some(Drain));
+    // Draining further, building, a Pomson's hit, or emptied by a death
+    assert_eq!(resource_shows_uber(97, 95), None);
+    assert_eq!(resource_shows_uber(98, 99), None);
+    assert_eq!(resource_shows_uber(100, 90), None);
+    assert_eq!(resource_shows_uber(100, 0), None);
+    // A chunk, from whatever charge, less what healing added meanwhile, or what a Vita-Saw keeps
+    // as the medic dies, which only the death tells apart
+    assert_eq!(resource_shows_uber(63, 38), Some(Chunk));
+    assert_eq!(resource_shows_uber(100, 77), Some(Chunk));
+    assert_eq!(resource_shows_uber(100, 60), Some(Chunk));
+    // A Vaccinator's last chunk, emptying it, which only a charge of at most one chunk can be
+    assert_eq!(resource_shows_uber(25, 0), Some(Chunk));
+    assert_eq!(resource_shows_uber(24, 0), Some(Chunk));
+    assert_eq!(resource_shows_uber(20, 0), Some(Chunk));
+    assert_eq!(resource_shows_uber(19, 0), None);
+    assert_eq!(resource_shows_uber(26, 0), None);
+    assert_eq!(resource_shows_uber(30, 0), None);
+}
+
+/// What follows an uber the player resource seemed to show can disprove it: a drain that doesn't
+/// go on, and a chunk that a death came with
+#[test]
+fn test_resource_ubers() {
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
+        .players
+        .insert_or_update_player(user_info("medic", 2, 2));
+    let medic = UserId::from(2u16);
+    let charges = |analyzer: &mut GameDetailsAnalyzer, tick: u32, charges: &[u8]| {
+        for (offset, pair) in (0..).zip(charges.windows(2)) {
+            analyzer.demo_tick = DemoTick::from(tick + offset * 7);
+            if let [previous, current] = *pair {
+                analyzer.resource_charge_changed(medic, previous, current);
+            }
+        }
+    };
+    let die = |analyzer: &mut GameDetailsAnalyzer, tick: u32| {
+        analyzer.demo_tick = DemoTick::from(tick);
+        analyzer.handle_player_death_event(&death_event(2, 0));
+    };
+    let spawn = |analyzer: &mut GameDetailsAnalyzer, tick: u32| {
+        analyzer.demo_tick = DemoTick::from(tick);
+        analyzer.handle_player_spawn_event(&PlayerSpawnEvent {
+            user_id: 2,
+            team: 2,
+            class: Class::Medic as u16,
+        });
+    };
+
+    // An uber, and one deployed as soon as the charge was full
+    charges(&mut analyzer, 1000, &[100, 99, 97, 96]);
+    charges(&mut analyzer, 10_000, &[98, 99, 98, 97]);
+    // A Pomson's hit, then building again; an uber after it is one all the same
+    charges(&mut analyzer, 20_000, &[100, 98, 99]);
+    charges(&mut analyzer, 20_100, &[100, 99, 98]);
+    // A Vita-Saw keeping part of a full charge, its drop shown before the death and after
+    charges(&mut analyzer, 30_000, &[100, 60]);
+    die(&mut analyzer, 30_003);
+    die(&mut analyzer, 40_000);
+    charges(&mut analyzer, 40_004, &[100, 45]);
+    // A Vaccinator's chunk, which no death came with
+    charges(&mut analyzer, 50_000, &[80, 55, 56]);
+    die(&mut analyzer, 50_100);
+    // An uber deployed as the medic died, which emptied the medigun but for what a Vita-Saw kept,
+    // whose drop is no chunk
+    charges(&mut analyzer, 60_000, &[100, 99, 0]);
+    die(&mut analyzer, 60_005);
+    charges(&mut analyzer, 70_000, &[100, 98, 45]);
+    die(&mut analyzer, 70_010);
+    // A Vaccinator's chunk deployed as the medic died, the resource showing it before the death
+    // and after
+    charges(&mut analyzer, 80_000, &[80, 55]);
+    die(&mut analyzer, 80_010);
+    die(&mut analyzer, 90_000);
+    charges(&mut analyzer, 90_004, &[80, 52]);
+    // A Vaccinator's last chunk, deployed as soon as it filled, which empties it
+    charges(&mut analyzer, 100_000, &[24, 0, 1]);
+    // Emptied as the medic died or spawned, which the resource shows before the event or after
+    charges(&mut analyzer, 110_000, &[25, 0]);
+    die(&mut analyzer, 110_010);
+    die(&mut analyzer, 120_000);
+    charges(&mut analyzer, 120_004, &[25, 0]);
+    charges(&mut analyzer, 130_000, &[24, 0]);
+    spawn(&mut analyzer, 130_005);
+    spawn(&mut analyzer, 140_000);
+    charges(&mut analyzer, 140_004, &[24, 0]);
+
+    let summary = analyzer.into_output(&ParserState::new(24, |_| true, false));
+    assert_eq!(
+        uber_ticks(&summary),
+        [
+            1000, 10_007, 20_100, 50_000, 60_000, 70_000, 80_000, 90_004, 100_000
+        ]
+    );
+}
+
+/// The ticks of the ubers in the summary's highlights
+#[cfg(test)]
+fn uber_ticks(summary: &GameSummary) -> Vec<u32> {
+    summary
+        .highlights
+        .iter()
+        .filter(|highlight| matches!(highlight.event, Highlight::Uber { .. }))
+        .map(|highlight| u32::from(highlight.tick))
+        .collect()
+}
+
+/// A drop by a chunk is no uber of a medic whose medigun is known to be another than the
+/// Vaccinator, though a drain is, and a chunk of one whose medigun is unknown is
+#[test]
+fn test_resource_chunks_need_a_vaccinator() {
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
+        .players
+        .insert_or_update_player(user_info("medic", 2, 2));
+    let medic = UserId::from(2u16);
+    let medigun_id = EntityId::from(100u32);
+    let charges = |analyzer: &mut GameDetailsAnalyzer, tick: u32, charges: &[u8]| {
+        for (offset, pair) in (0..).zip(charges.windows(2)) {
+            analyzer.demo_tick = DemoTick::from(tick + offset * 7);
+            if let [previous, current] = *pair {
+                analyzer.resource_charge_changed(medic, previous, current);
+            }
+        }
+    };
+    let hold = |analyzer: &mut GameDetailsAnalyzer, item: Option<u32>| {
+        analyzer.mediguns.insert(
+            medigun_id,
+            MedigunState {
+                owner: Some(EntityId::from(2u32)),
+                item,
+                ..MedigunState::default()
+            },
+        );
+        analyzer
+            .medigun_by_owner
+            .insert(EntityId::from(2u32), medigun_id);
+    };
+
+    // The stock Medi Gun, and the Kritzkrieg
+    hold(&mut analyzer, Some(29));
+    charges(&mut analyzer, 1000, &[72, 1]);
+    charges(&mut analyzer, 2000, &[24, 0]);
+    charges(&mut analyzer, 3000, &[100, 99, 98]);
+    hold(&mut analyzer, Some(35));
+    charges(&mut analyzer, 10_000, &[42, 1]);
+    // An item that isn't known, and the Vaccinator
+    hold(&mut analyzer, None);
+    charges(&mut analyzer, 20_000, &[80, 55]);
+    hold(&mut analyzer, Some(998));
+    charges(&mut analyzer, 30_000, &[24, 0]);
+
+    let summary = analyzer.into_output(&ParserState::new(24, |_| true, false));
+    assert_eq!(uber_ticks(&summary), [3000, 20_000, 30_000]);
+}
+
+#[test]
+fn test_vita_saw_keeps() {
+    for charge in [14, 15, 16, 29, 30, 31, 44, 45, 46, 59, 60, 61] {
+        assert!(vita_saw_keeps(charge), "{charge}");
+    }
+    for charge in [0, 1, 13, 17, 28, 32, 52, 55, 62, 75, 100] {
+        assert!(!vita_saw_keeps(charge), "{charge}");
+    }
+}
+
+/// A medigun the server deleted while it was out of the PVS isn't taken for its owner's next,
+/// which an uber the player resource shows would otherwise be named after
+#[test]
+fn test_mediguns_deleted_out_of_view_are_forgotten() {
+    use tf_demo_parser::demo::message::packetentities::PacketEntitiesMessage;
+
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
+        .players
+        .insert_or_update_player(user_info("medic", 2, 2));
+    let medigun_id = EntityId::from(100u32);
+    analyzer.mediguns.insert(
+        medigun_id,
+        MedigunState {
+            owner: Some(EntityId::from(2u32)),
+            item: Some(35),
+            ..MedigunState::default()
+        },
+    );
+    analyzer
+        .medigun_by_owner
+        .insert(EntityId::from(2u32), medigun_id);
+
+    let message = Message::PacketEntities(PacketEntitiesMessage {
+        removed_entities: vec![EntityId::from(99u32), medigun_id],
+        ..PacketEntitiesMessage::default()
+    });
+    analyzer.handle_message(
+        &message,
+        DemoTick::from(1000),
+        &ParserState::new(24, |_| true, false),
+    );
+
+    assert!(analyzer.mediguns.is_empty());
+    assert!(analyzer.medigun_by_owner.is_empty());
+    assert!(analyzer.medigun_of(UserId::from(2u16)).is_none());
+}
+
+/// The ubers a medigun's props show count as the scoreboard's where the demo lacks the events: each
+/// release of a stock medigun, and four chunks of a Vaccinator, whose release a snapshot may catch
+/// too without it being an uber of its own
+#[test]
+fn test_medigun_props_count_ubers() {
+    use tf_demo_parser::demo::message::packetentities::BaselineIndex;
+
+    let mut analyzer = analyzer_with_players(&[2, 3]);
+    for (medic, medigun_id, item) in [(2u32, 100u32, 998), (3, 101, 29)] {
+        analyzer
+            .players
+            .get_by_entity_id_mut(EntityId::from(medic))
+            .expect("the medic was added")
+            .life_state = PlayerLifeState::Alive;
+        let medigun_id = EntityId::from(medigun_id);
+        analyzer.mediguns.insert(
+            medigun_id,
+            MedigunState {
+                owner: Some(EntityId::from(medic)),
+                item: Some(item),
+                charge: Some(1.0),
+                ..MedigunState::default()
+            },
+        );
+        analyzer
+            .medigun_by_owner
+            .insert(EntityId::from(medic), medigun_id);
+    }
+    let parser_state = ParserState::new(24, |_| true, false);
+    let mut update = |medigun_id: u32, tick: u32, charge: f32, released: bool| {
+        let prop = |identifier: (&str, &str), value| SendProp {
+            index: 0,
+            identifier: SendPropIdentifier::new(identifier.0, identifier.1),
+            value,
+        };
+        analyzer.demo_tick = DemoTick::from(tick);
+        analyzer.handle_medigun(
+            &PacketEntity {
+                server_class: ClassId::from(0),
+                entity_index: EntityId::from(medigun_id),
+                props: vec![
+                    prop(
+                        ("DT_TFWeaponMedigunDataNonLocal", "m_flChargeLevel"),
+                        SendPropValue::Float(charge),
+                    ),
+                    prop(
+                        ("DT_WeaponMedigun", "m_bChargeRelease"),
+                        SendPropValue::Integer(released.into()),
+                    ),
+                ],
+                in_pvs: true,
+                update_type: UpdateType::Delta,
+                serial_number: 0,
+                delay: None,
+                delta: None,
+                baseline_index: BaselineIndex::default(),
+            },
+            &parser_state,
+        );
+    };
+
+    // The Vaccinator's four chunks, two of them with its release showing
+    update(100, 1000, 0.75, true);
+    update(100, 1100, 0.5, false);
+    update(100, 1200, 0.25, true);
+    update(100, 1300, 0.0, false);
+    // A stock medigun's uber, released and drained
+    update(101, 1000, 0.95, true);
+    update(101, 1500, 0.0, false);
+
+    let mut vaccinator = Counts::default();
+    for _ in 0..4 {
+        vaccinator.count_vaccinator_chunk();
+    }
+    let mut stock = Counts::default();
+    stock.count(EventStat::Ubercharges);
+    let inferred = |analyzer: &GameDetailsAnalyzer, user_id: u16| {
+        analyzer
+            .players
+            .get(UserId::from(user_id))
+            .map(|player| player.stats.inferred.clone())
+    };
+    assert_eq!(inferred(&analyzer, 2), Some(vaccinator));
+    assert_eq!(inferred(&analyzer, 3), Some(stock));
+}
+
+/// An uber that both the medigun and the player resource show is one highlight, with the target
+/// the medigun names, whichever showed it first
+#[test]
+fn test_ubers_seen_once() {
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
+        .players
+        .insert_or_update_player(user_info("medic", 2, 2));
+    analyzer
+        .players
+        .insert_or_update_player(user_info("patient", 3, 3));
+    let medigun_id = EntityId::from(100u32);
+    analyzer.mediguns.insert(
+        medigun_id,
+        MedigunState {
+            owner: Some(EntityId::from(2u32)),
+            item: Some(211),
+            healing_target: Some(EntityId::from(3u32)),
+            ..MedigunState::default()
+        },
+    );
+    analyzer
+        .medigun_by_owner
+        .insert(EntityId::from(2u32), medigun_id);
+
+    let see = |analyzer: &mut GameDetailsAnalyzer, tick: u32, seen_by| {
+        analyzer.demo_tick = DemoTick::from(tick);
+        analyzer.see_uber(UserId::from(2u16), seen_by);
+    };
+    let medigun = SeenBy::Medigun(medigun_id);
+    let resource = SeenBy::Resource {
+        drop: ChargeDrop::Drain,
+        charge: 99,
+    };
+
+    // In the PVS, the medigun shows it first
+    see(&mut analyzer, 1000, medigun);
+    see(&mut analyzer, 1005, resource);
+    // Out of it, the resource does, and the medigun once it comes back into it
+    see(&mut analyzer, 5000, resource);
+    see(&mut analyzer, 5100, medigun);
+    // The next can't come before an uber has run out
+    see(&mut analyzer, 5000 + Charge::UBER_TICKS + 1, resource);
+
+    // The Vaccinator's chunks, which come one after another
+    analyzer
+        .mediguns
+        .get_mut(&medigun_id)
+        .expect("the medigun was added")
+        .item = Some(998);
+    let resource = SeenBy::Resource {
+        drop: ChargeDrop::Chunk,
+        charge: 75,
+    };
+    see(&mut analyzer, 20_000, medigun);
+    see(&mut analyzer, 20_003, resource);
+    see(&mut analyzer, 20_040, medigun);
+    see(&mut analyzer, 20_050, resource);
+    // Out of the PVS, every one the resource shows, even soon after one both showed
+    see(&mut analyzer, 30_000, resource);
+    see(&mut analyzer, 30_030, resource);
+    see(&mut analyzer, 40_000, medigun);
+    see(&mut analyzer, 40_004, resource);
+    see(&mut analyzer, 40_064, resource);
+    // The resource first, in the same packet as the medigun
+    see(&mut analyzer, 50_000, resource);
+    see(&mut analyzer, 50_000, medigun);
+
+    let ubers: Vec<_> = analyzer
+        .highlights
+        .iter()
+        .filter_map(|highlight| match &highlight.event {
+            Highlight::Uber {
+                target, medigun, ..
+            } => Some((
+                u32::from(highlight.tick),
+                target.as_ref().map(|target| u16::from(target.user_id)),
+                *medigun,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ubers,
+        [
+            (1000, Some(3), Some(211)),
+            (5000, Some(3), Some(211)),
+            (5529, None, Some(211)),
+            (20_000, Some(3), Some(998)),
+            (20_040, Some(3), Some(998)),
+            (30_000, None, Some(998)),
+            (30_030, None, Some(998)),
+            (40_000, Some(3), Some(998)),
+            (40_064, None, Some(998)),
+            (50_000, Some(3), Some(998)),
+        ]
+    );
+}
+
+/// Where the demo has `player_chargedeployed`, its ubers are those of the events alone, even the
+/// ones inferred before the first event
+#[test]
+fn test_events_replace_inferred_ubers() {
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
+        .players
+        .insert_or_update_player(user_info("medic", 2, 2));
+    let medic = UserId::from(2u16);
+
+    analyzer.demo_tick = DemoTick::from(1000);
+    analyzer.see_uber(
+        medic,
+        SeenBy::Resource {
+            drop: ChargeDrop::Drain,
+            charge: 99,
+        },
+    );
+    analyzer.add_highlight(Highlight::Pause { pause: true });
+    analyzer.demo_tick = DemoTick::from(1010);
+    analyzer.handle_game_event(&GameEvent::PlayerChargeDeployed(
+        PlayerChargeDeployedEvent {
+            user_id: 2,
+            target_id: 0,
+        },
+    ));
+    analyzer.demo_tick = DemoTick::from(5000);
+    analyzer.see_uber(
+        medic,
+        SeenBy::Resource {
+            drop: ChargeDrop::Drain,
+            charge: 99,
+        },
+    );
+
+    let summary = analyzer.into_output(&ParserState::new(24, |_| true, false));
+    let highlights: Vec<_> = summary
+        .highlights
+        .iter()
+        .map(|highlight| (u32::from(highlight.tick), &highlight.event))
+        .collect();
+    assert_eq!(
+        highlights,
+        [
+            (1000, &Highlight::Pause { pause: true }),
+            (
+                1010,
+                &Highlight::Uber {
+                    medic: HighlightPlayerSnapshot {
+                        user_id: medic,
+                        name: "medic".into(),
+                        team: Team::Other,
+                    },
+                    target: None,
+                    medigun: None,
+                }
+            ),
+        ]
+    );
+}
+
+/// The fixture, a POV demo on a server in tournament mode, has no `player_chargedeployed`: its
+/// ubers are those the mediguns showed in the recorder's PVS, with their targets, and those the
+/// player resource showed of both teams' medics
+#[test]
+fn test_fixture_ubers() {
+    let (_header, summary) = parse_demo(crate::tests::TEST_DEMO);
+
+    // By medic: how many, how many of them name a target, and how many the medigun
+    let mut ubers: HashMap<u16, (u32, u32, u32)> = HashMap::new();
+    for highlight in &summary.highlights {
+        if let Highlight::Uber {
+            medic,
+            target,
+            medigun,
+        } = &highlight.event
+        {
+            let (count, with_target, with_medigun) =
+                ubers.entry(u16::from(medic.user_id)).or_default();
+            *count += 1;
+            *with_target += u32::from(target.is_some());
+            *with_medigun += u32::from(medigun.is_some());
+        }
+    }
+    // Kyzo, of the other team, whose medigun made its class's static baseline, so that it came
+    // into the PVS without its owner but for the parser's fix (see `VENDORED.md`), and lozan,
+    // before and after he reconnected: one uber of his he deployed out of the PVS, and three
+    // healing nobody
+    assert_eq!(
+        ubers,
+        HashMap::from([(5, (17, 12, 17)), (17, (8, 4, 8)), (19, (5, 5, 5))])
+    );
+    let kyzo = summary
+        .players
+        .iter()
+        .find(|player| player.user_id == UserId::from(5u16))
+        .expect("Kyzo is missing");
+    assert_eq!(kyzo.scoreboard.ubercharges, 17);
 }

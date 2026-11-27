@@ -14,11 +14,10 @@ template $FragbookTimelineTab: Gtk.Box {
 
     // In one row when they fit, each as wide as its label, which keeps the window's minimum
     // height within a tiling window manager's shorter tiles; they wrap in a narrower window,
-    // and go into the Show button's popover in the details page's narrow layout
+    // and go into the Show button's popover in the details page's narrow layout. The code lets
+    // them take as many to a line as there are (`in_one_line`).
     Gtk.FlowBox categories {
       selection-mode: none;
-      min-children-per-line: 2;
-      max-children-per-line: 8;
       column-spacing: 12;
     }
 

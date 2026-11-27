@@ -3,6 +3,7 @@
 #![expect(clippy::indexing_slicing, reason = "tests index what they just built")]
 
 use super::{Candidate, Count, Field, Player, ProblemKind, Query, Truth, fold};
+use crate::tests::{nested_players, soon};
 
 /// A demo to match, with what tests set
 #[derive(Clone, Default)]
@@ -211,6 +212,7 @@ fn truth(query: &str, demo: &Demo) -> Truth {
                 counts: player.counts,
                 chat: &player.chat,
                 kill_kinds: &player.kill_kinds,
+                streaks: &[],
             })
             .collect()
     });
@@ -1028,4 +1030,24 @@ fn test_kill_and_kills_point_at_each_other() {
     assert!(message("kill:20").contains("kills:20"));
     assert!(message("kills:backstab upward").contains("kill:backstab"));
     assert!(!message("deaths:backstab upward").contains("kill:"));
+}
+
+#[test]
+fn test_players_inside_each_others_are_tested_once() {
+    // 16 players, who said nothing
+    let demo = Demo {
+        players: Some(
+            (1..=16)
+                .map(|n| player(n, &format!("Player {n}"), &[]))
+                .collect(),
+        ),
+        ..pov()
+    };
+    // Each level is false for each player, and each player's would be tested for each player
+    // around it: 16 to the 10th times the innermost
+    let query = nested_players(10, "chat:zzz", "chat:zzz");
+    let tested = demo.clone();
+    assert_eq!(soon(move || truth(&query, &tested)), Truth::False);
+    let query = nested_players(10, "chat:zzz", "kills:>=0");
+    assert_eq!(soon(move || truth(&query, &demo)), Truth::True);
 }

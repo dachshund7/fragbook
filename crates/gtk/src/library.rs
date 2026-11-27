@@ -858,7 +858,7 @@ fn splice(store: &gio::ListStore, old: &[ListedDemo], new: &[ListedDemo]) {
         .map(|listed| {
             DemoItem::new(
                 Arc::clone(&listed.demo),
-                listed.folder.clone(),
+                listed.folder.label.clone(),
                 listed.plays,
             )
         })

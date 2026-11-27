@@ -14,21 +14,27 @@ Linux and GNOME.
   manager too, and a folder on a drive that isn't plugged in keeps its demos, hidden until the
   drive is back. Each row says how long ago its demo was recorded, and which folder it's in when
   there's more than one
-- A new search language: words side by side all match, `OR` takes either, `-` or `NOT` leaves
-  out, and parentheses group, as in `map:upward OR map:badwater -tag:scrim`. Its fields are
-  `name:`, `map:`, `server:`, `client:`, `player:` (anyone in the demo, by any name they had or by
-  SteamID), `class:` (with a `player:`, the class that player played), `chat:` (what a player
-  said), `tag:`, `event:`, `folder:`, `recorded:` (`recorded:2026`, `recorded:-30d`,
-  `recorded:<2026-06`), `length:` (`length:>20min`), `size:`, `type:` and `has:`, and the counts
-  `kills:`, `deaths:`, `assists:`, `ubers:`, `headshots:`, `backstabs:`, `dominations:`,
-  `airshots:` and `streak:` (the most kills in one life), as in `client:me streak:>=10`, and
-  `kill:`, a kill a player made, by its weapon as the kill feed or the game names it, the
-  victim's class, or `drop` or `airshot`: `kill:(backstab medic)` is one kill, a backstab of a
-  Medic, and most reskins, which have the icon of the weapon they're of, are found by their own
-  names, as in `kill:"festive knife"`. In `player:( … )`, which is one player, they're all about that player:
-  `player:(class:sniper kills:>=30)`. The search field completes names and values,
-  colors what it reads as syntax, says what's wrong with a search, with "did you mean" for a
-  mistyped field, and Search Syntax explains it all
+- A new search language: words side by side all match, `OR` takes either, `-` or `NOT` leaves out,
+  and parentheses group, as in `map:upward OR map:badwater -tag:scrim`. Its fields are `name:`,
+  `map:`, `server:`, `client:`, `player:` (anyone in the demo, by any name they had or by SteamID),
+  `class:` (with a `player:`, the class that player played), `chat:` (what a player said), `tag:`,
+  `event:`, `folder:`, `recorded:` (`recorded:2026`, `recorded:-30d`, `recorded:<2026-06`),
+  `length:` (`length:>20min`), `size:`, `type:` and `has:`, and the counts `kills:`, `deaths:`,
+  `assists:`, `ubers:`, `headshots:`, `backstabs:`, `dominations:`, `airshots:` and `streak:` (the
+  most kills in one life), as in `client:me streak:>=10`, and `kill:`, a kill a player made, by its
+  weapon as the kill feed or the game names it, the victim's class, or `drop` or `airshot`:
+  `kill:(backstab medic)` is one kill, a backstab of a Medic, and most reskins, which have the icon
+  of the weapon they're of, are found by their own names, as in `kill:"festive knife"`. In
+  `player:( … )`, which is one player, they're all about that player:
+  `player:(class:sniper kills:>=30)`. `airshots:`, `streak:` and `kill:` leave the warm-up out, as
+  the scoreboard does. The search field completes names and values, colors what it reads as syntax,
+  says what's wrong with a search, with "did you mean" for a mistyped field, and Search Syntax
+  explains it all
+- A demo opened from a search for chat, kills, airshots or streaks, such as `chat:gg`,
+  `player:me kill:airshot` or `client:me streak:>=5`, opens on its timeline showing only what the
+  search found: the lines, the kills, the airshots, and the kills of each streak of 5 or more.
+  Unchecking "Only search matches" shows the rest of the timeline again, with the matches marked,
+  keeping the one you were at in view
 - Keys for the library: Ctrl+F puts the cursor in the search, Ctrl+A selects the search's text
   and, pressed again, every demo, Delete deletes the selected demos, and Escape deselects them
 - Background analysis: demos are parsed ahead of time, at a low priority, so that their details
@@ -56,7 +62,10 @@ Linux and GNOME.
 - Scoreboards are rebuilt from every source a demo has, following the game's own counting rules.
   SourceTV demos, which showed zeros, have every stat, and in POV demos the other players' stats
   are current rather than as of when they were last in view. Late joiners get their own stats
-  rather than those of whoever left their slot, pushing the payload counts as captures, sudden
+  rather than those of whoever left their slot, a player who reconnects keeps the kills and
+  deaths they made, which some servers set to hundreds as they rejoin, a death right before
+  leaving and the last kill before the recording ends count, pushing the payload counts as
+  captures, sudden
   death is part of its round, warm-ups aren't rounds, arena rounds count, and class and team
   playtime count the lives spent out of view. Checked against the server's own values for the
   recording player in 50 POV demos, every stat matches but one damage value

@@ -98,6 +98,16 @@ pub(super) fn count_columns() -> String {
         .join(", ")
 }
 
+/// The seconds of each class in `class_seconds`, 0 for those its bytes are too short for
+pub(super) fn class_seconds(bytes: &[u8]) -> [f64; 9] {
+    let mut class_seconds = [0.0; 9];
+    let (chunks, _rest) = bytes.as_chunks::<8>();
+    for (seconds, chunk) in class_seconds.iter_mut().zip(chunks) {
+        *seconds = f64::from_le_bytes(*chunk);
+    }
+    class_seconds
+}
+
 /// `analysis` of a demo whose players are in the library
 pub(super) const ANALYZED: i64 = 1;
 /// `analysis` of a demo that couldn't be parsed

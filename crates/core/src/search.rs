@@ -28,6 +28,7 @@ mod tests;
 
 use std::ops::Range;
 
+pub(crate) use eval::Found;
 pub use eval::{Candidate, Player};
 pub use fold::fold;
 pub use parser::{
@@ -141,6 +142,27 @@ impl Query {
             Truth::False
         } else {
             eval::matches(&self.root, demo)
+        }
+    }
+
+    /// Whether it can find what a demo's highlights show of its players: lines they said and
+    /// kills they made, with `chat:` and `kill:`, and their airshots and streaks, with
+    /// `airshots:` and `streak:`, which are counted from the highlights, where no NOT is around
+    /// them. The scoreboard's counts aren't: the details page's players show them, and they leave
+    /// out what the highlights have, as a match's warm-up.
+    #[must_use]
+    pub fn finds_highlights(&self) -> bool {
+        !self.has_errors() && eval::finds(&self.root)
+    }
+
+    /// What it found of `demo`'s players, at the time `now` (in seconds since the epoch) for the
+    /// relative dates, as [`eval::found`] has it, and nothing while it has an error
+    #[must_use]
+    pub(crate) fn found(&self, demo: &Candidate, now: i64) -> Vec<Found> {
+        if self.has_errors() {
+            Vec::new()
+        } else {
+            eval::found(&self.at(now).root, demo)
         }
     }
 }
@@ -466,7 +488,7 @@ impl Field {
                 "What a player said in the chat, e.g. chat:gg; chat:(good game) is one line with both words"
             }
             Self::Kill => {
-                "A kill a player made: its weapon as the kill feed or the game names it (kill:black_rose, kill:\"festive knife\"), the victim's class (kill:medic), or drop or airshot; kill:(backstab medic) is one kill"
+                "A kill a player made, warm-ups aside: its weapon as the kill feed or the game names it (kill:black_rose, kill:\"festive knife\"), the victim's class (kill:medic), or drop or airshot; kill:(backstab medic) is one kill"
             }
             Self::Tag => "A tag",
             Self::Event => "The text of a bookmark or killstreak",
@@ -600,9 +622,11 @@ impl Count {
                     or ubers:2..5"
             }
             Self::Airshots => {
-                "A player's hits with a rocket, grenade or crossbow bolt on an enemy blast jumping; in a POV demo, the recorder's only"
+                "A player's hits with a rocket, grenade or crossbow bolt on an enemy blast jumping, warm-ups aside; in a POV demo, the recorder's only"
             }
-            Self::Streak => "The most kills a player made in one life, e.g. streak:>=10",
+            Self::Streak => {
+                "The most kills a player made in one life, warm-ups aside, e.g. streak:>=10"
+            }
         }
     }
 

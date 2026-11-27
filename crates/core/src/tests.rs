@@ -1,7 +1,11 @@
 use std::{
-    fs,
+    fs, panic,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
     time::{Duration, SystemTime},
 };
 
@@ -15,6 +19,36 @@ use crate::{
 
 /// The real POV demo that tests parse, relative to `crates/core/`
 pub const TEST_DEMO: &str = "src/tests/data/demos/test_demo.dem";
+
+/// What `work` gives, for work that takes far less than 10 seconds unless something's wrong with
+/// it, as when it takes exponential time: it fails then, rather than hold the tests up for as long
+/// as it runs, which it goes on doing meanwhile, as a thread can't be stopped. A panic of the work
+/// is passed on.
+pub fn soon<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (send, receive) = mpsc::channel();
+    let thread = thread::spawn(move || send.send(work()));
+    match receive.recv_timeout(Duration::from_secs(10)) {
+        Ok(result) => result,
+        // It ended without sending, as only a panic does
+        Err(RecvTimeoutError::Disconnected) => match thread.join() {
+            Err(panic) => panic::resume_unwind(panic),
+            Ok(_sent) => panic!("the work ended without a result"),
+        },
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("the work took more than 10 seconds, and is left running")
+        }
+    }
+}
+
+/// A search of `levels` players inside each other's terms, each of them any player with "player"
+/// in a name, with `beside` or the next, and the last with `inner`
+pub fn nested_players(levels: usize, beside: &str, inner: &str) -> String {
+    let mut query = format!("player:player {inner}");
+    for _ in 1..levels {
+        query = format!("player:player ({beside} OR ({query}))");
+    }
+    query
+}
 
 /// The first 4096 bytes of [`TEST_DEMO`], which hold its header: all that the library and a
 /// fingerprint read of a demo

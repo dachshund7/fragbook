@@ -505,7 +505,7 @@ impl DetailsView {
 
     /// When the demo was last played, once the play history has said
     fn render_played(&self, details: &Details) {
-        let now = i64::try_from(crate::library::unix_now()).unwrap_or(i64::MAX);
+        let now = fragbook_core::backend::unix_now();
         let (text, tooltip) = match details.plays() {
             None => (String::new(), None),
             Some(Ok(stats)) => (play::played_value(stats, now), None),

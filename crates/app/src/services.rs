@@ -623,7 +623,7 @@ fn folder_paths(settings: &Settings) -> Vec<String> {
         .collect()
 }
 
-/// What a search found, with the labels of its folders
+/// What a search found, with its folders
 fn listed(result: fragbook_core::library::SearchResult, folders: &[Folder]) -> Listed {
     Listed {
         demos: result
@@ -631,9 +631,7 @@ fn listed(result: fragbook_core::library::SearchResult, folders: &[Folder]) -> L
             .into_iter()
             .map(|hit| ListedDemo {
                 demo: hit.demo,
-                folder: folders
-                    .get(hit.folder)
-                    .map_or_else(String::new, |folder| folder.label.clone()),
+                folder: folders.get(hit.folder).cloned().unwrap_or_default(),
                 plays: hit.plays,
             })
             .collect(),

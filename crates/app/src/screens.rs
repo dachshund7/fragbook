@@ -27,7 +27,7 @@ pub mod search_syntax;
 
 use std::time::{Duration, Instant};
 
-use fragbook_core::Progress;
+use fragbook_core::{Progress, library::Listing};
 
 use crate::{
     progress::AnalysisPause,
@@ -73,8 +73,12 @@ pub enum Target {
 pub enum Route {
     /// The library, at the bottom of the stack
     Library,
-    /// The details of the demo at this path
-    Details(String),
+    /// The details of the demo at `path`, whose timeline shows what `search`, the library's
+    /// search it was opened from, found in it
+    Details {
+        path: String,
+        search: Option<Listing>,
+    },
     RconSetup,
     /// The console, which only debug builds offer
     RconConsole,
@@ -249,7 +253,11 @@ impl App {
         app.scan(&mut effects);
         app.push(Route::Library, now, &mut effects);
         if let Some(file) = file {
-            app.push(Route::Details(file), now, &mut effects);
+            let route = Route::Details {
+                path: file,
+                search: None,
+            };
+            app.push(route, now, &mut effects);
         }
         match first_launch {
             Some(found)
@@ -503,8 +511,8 @@ impl App {
                 let (library, commands) = library::Library::new(&self.context, now);
                 (Page::Library(Box::new(library)), commands)
             }
-            Route::Details(path) => {
-                let (details, commands) = details::Details::new(path);
+            Route::Details { path, search } => {
+                let (details, commands) = details::Details::new(path, search);
                 (Page::Details(Box::new(details)), commands)
             }
             Route::RconSetup => (
@@ -911,7 +919,13 @@ pub(crate) mod tests {
         let now = Instant::now();
         let (mut app, _effects) = App::new(context(), None, None, now);
         let library = app.pages().first().map(|(id, _page)| *id).unwrap();
-        app.update(Msg::Open(Route::Details("/demos/a.dem".into())), now);
+        app.update(
+            Msg::Open(Route::Details {
+                path: "/demos/a.dem".into(),
+                search: None,
+            }),
+            now,
+        );
         let details = app.pages().last().map(|(id, _page)| *id).unwrap();
         let searches = |effects: &[Effect]| {
             effects
@@ -949,7 +963,13 @@ pub(crate) mod tests {
     fn test_popped_pages_are_gone() {
         let now = Instant::now();
         let (mut app, _effects) = App::new(context(), None, None, now);
-        app.update(Msg::Open(Route::Details("/demos/a.dem".into())), now);
+        app.update(
+            Msg::Open(Route::Details {
+                path: "/demos/a.dem".into(),
+                search: None,
+            }),
+            now,
+        );
         let details = app.pages().last().map(|(id, _page)| *id).unwrap();
 
         app.update(Msg::Popped(details), now);

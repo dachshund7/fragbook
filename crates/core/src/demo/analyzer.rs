@@ -9,7 +9,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hasher},
-    ops::{Index, IndexMut},
+    ops::{Index, IndexMut, Range},
 };
 
 use log::{trace, warn};
@@ -60,7 +60,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 9;
+pub(crate) const ANALYZER_VERSION: u32 = 12;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -473,6 +473,18 @@ pub struct GameSummary {
     pub num_rounds: u32,
     pub players: Vec<PlayerSummary>,
     pub aliases: HashMap<UserId, UserId>,
+    /// The warm-ups, by their ticks: `m_bInWaitingForPlayers`, before a match, and on tournament
+    /// servers again after it. The restart that ends one sets the scoreboard to 0, and the
+    /// library's counts of the highlights (`streak`, `airshots`) leave them out too.
+    pub warm_ups: Vec<Range<DemoTick>>,
+}
+
+impl GameSummary {
+    /// Whether `tick` is in one of the warm-ups
+    #[must_use]
+    pub fn in_warm_up(&self, tick: DemoTick) -> bool {
+        self.warm_ups.iter().any(|warm_up| warm_up.contains(&tick))
+    }
 }
 
 /**
@@ -1101,9 +1113,12 @@ struct MatchState {
     /// Whether the server hosts a Valve matchmaking (casual or competitive) match
     matchmaking: bool,
     round: RoundState,
-    /// `m_bInWaitingForPlayers`: the warm-up before a match, during which the round state says a
-    /// round is running. Tournament servers return to it after a match (`RestartTournament`).
-    waiting_for_players: bool,
+    /// The warm-ups that ended
+    warm_ups: Vec<Range<DemoTick>>,
+    /// When the warm-up going on began, while `m_bInWaitingForPlayers` is set: the warm-up before
+    /// a match, during which the round state says a round is running. Tournament servers return
+    /// to it after a match (`RestartTournament`).
+    warm_up_start: Option<DemoTick>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1142,6 +1157,24 @@ impl MatchState {
         }
     }
 
+    /// Follows `m_bInWaitingForPlayers`, as of `tick`
+    fn handle_waiting_for_players(&mut self, waiting: bool, tick: DemoTick) {
+        match (waiting, self.warm_up_start) {
+            (true, None) => self.warm_up_start = Some(tick),
+            (false, Some(start)) => {
+                self.warm_up_start = None;
+                self.warm_ups.push(start..tick);
+            }
+            _ => {}
+        }
+    }
+
+    /// The warm-ups, of a demo whose last tick is `last`
+    fn warm_ups(&self, last: DemoTick) -> Vec<Range<DemoTick>> {
+        let going_on = self.warm_up_start.map(|start| start..last + 1);
+        self.warm_ups.iter().cloned().chain(going_on).collect()
+    }
+
     /// On matchmaking servers, the game only counts scoreboard stats in `GR_STATE_RND_RUNNING`
     /// (`CTFGameStats::IncrementStat`). Neither humiliation after a round win nor sudden death
     /// counts, for example.
@@ -1151,7 +1184,7 @@ impl MatchState {
 
     /// Whether a round is in progress, warm-ups aside
     fn round_in_progress(&self) -> bool {
-        self.round != RoundState::NotRunning && !self.waiting_for_players
+        self.round != RoundState::NotRunning && self.warm_up_start.is_none()
     }
 }
 
@@ -1379,6 +1412,7 @@ impl MessageHandler for GameDetailsAnalyzer {
             players,
             num_rounds: current_round + u32::from(round_in_progress.is_some()),
             aliases,
+            warm_ups: match_state.warm_ups(demo_tick),
         }
     }
 }
@@ -1683,11 +1717,10 @@ impl GameDetailsAnalyzer {
                     }
                 }
                 ResourceProp::Stat(stat) => {
-                    let value = u32::try_from(value).unwrap_or_default();
-                    if is_first_update && stat == ResourceStat::Points {
-                        player.stats.observe_points_at_start(value);
+                    if is_first_update {
+                        player.stats.observe_first_update(stat, value);
                     }
-                    player.stats.observe_resource(stat, value);
+                    player.stats.observe_resource(stat, value, u32::from(tick));
                 }
             }
         }
@@ -1744,7 +1777,7 @@ impl GameDetailsAnalyzer {
             if !connected || !player.connected {
                 continue;
             }
-            let before = TOTALS.map(|stat| i64::from(player.stats.current_resource(stat)));
+            let before = TOTALS.map(|stat| i64::from(player.stats.resource_value(stat)));
             let updated = updated_totals.get(&slot).copied().unwrap_or_default();
             let all_zero = updated
                 .iter()
@@ -2122,7 +2155,9 @@ impl GameDetailsAnalyzer {
                 // which CTFGameRules::IsCompetitiveMode() holds. -1 means no matchmaking.
                 MATCH_GROUP_PROP => self.match_state.matchmaking = (2..=8).contains(&value),
                 ROUND_STATE_PROP => self.match_state.handle_round_state(value),
-                WAITING_FOR_PLAYERS_PROP => self.match_state.waiting_for_players = value != 0,
+                WAITING_FOR_PLAYERS_PROP => self
+                    .match_state
+                    .handle_waiting_for_players(value != 0, self.demo_tick),
                 _ => {}
             }
         }
@@ -2390,7 +2425,9 @@ impl GameDetailsAnalyzer {
     }
 
     /// Count the scoreboard stats of a kill. Kills and deaths themselves come from the player
-    /// resource, which also covers the time before recording started.
+    /// resource, which also covers the time before recording started, and from the events, which
+    /// have the last second before a player left or the recording ended (see `scoreboard`'s
+    /// module docs).
     fn count_death_stats(
         &mut self,
         event: &PlayerDeathEvent,
@@ -2402,16 +2439,28 @@ impl GameDetailsAnalyzer {
             return;
         }
 
-        // The player resource still counts this kill and death; the scoreboard doesn't
-        if self.match_state.stats_paused() {
-            if killer_id != victim_id
-                && let Some(killer) = self.players.get_mut(killer_id)
-            {
+        // Kills and deaths as the game counts them, which the player resource still counts while
+        // the scoreboard doesn't
+        let paused = self.match_state.stats_paused();
+        let tick = u32::from(self.demo_tick);
+        let victim_team = self.players.get(victim_id).map(|victim| victim.team);
+        if killer_id != victim_id
+            && let Some(killer) = self.players.get_mut(killer_id)
+        {
+            let of_teammate =
+                matches!(killer.team, Team::Red | Team::Blue) && victim_team == Some(killer.team);
+            killer.stats.count_own_kill(of_teammate, tick);
+            if paused {
                 killer.stats.count_uncounted(ResourceStat::Kills);
             }
-            if let Some(victim) = self.players.get_mut(victim_id) {
+        }
+        if let Some(victim) = self.players.get_mut(victim_id) {
+            victim.stats.count_own_death(tick);
+            if paused {
                 victim.stats.count_uncounted(ResourceStat::Deaths);
             }
+        }
+        if paused {
             return;
         }
 
@@ -2618,6 +2667,60 @@ fn test_postcard() {
     assert_eq!(decoded, state);
 }
 
+/// Two players of the fixture demo reconnect, and its server then sets their kills and deaths as
+/// they join a team (to 521 and 265 kills, and -1 deaths): every player's kills and deaths are the
+/// kill feed's since the match started, as its server's own would have been
+#[test]
+fn test_kills_and_deaths_of_players_who_reconnected() {
+    let (_header, summary) = parse_demo(crate::tests::TEST_DEMO);
+    let match_start = summary
+        .highlights
+        .iter()
+        .find(|highlight| matches!(highlight.event, Highlight::RoundStart { .. }))
+        .map(|highlight| highlight.tick)
+        .unwrap();
+    let player_of = |user_id: UserId| summary.aliases.get(&user_id).copied().unwrap_or(user_id);
+
+    let mut feed: HashMap<UserId, (u32, u32)> = HashMap::new();
+    for highlight in summary
+        .highlights
+        .iter()
+        .filter(|highlight| highlight.tick >= match_start)
+    {
+        if let Highlight::Kill {
+            killer,
+            victim,
+            feign: false,
+            ..
+        } = &highlight.event
+        {
+            let (killer, victim) = (player_of(killer.user_id), player_of(victim.user_id));
+            if killer != victim {
+                feed.entry(killer).or_default().0 += 1;
+            }
+            feed.entry(victim).or_default().1 += 1;
+        }
+    }
+    let scoreboards: HashMap<&str, (u32, u32)> = summary
+        .players
+        .iter()
+        .map(|player| {
+            let scoreboard = &player.scoreboard;
+            (player.name.as_str(), (scoreboard.kills, scoreboard.deaths))
+        })
+        .collect();
+    for player in &summary.players {
+        assert_eq!(
+            scoreboards[player.name.as_str()],
+            feed.get(&player.user_id).copied().unwrap_or_default(),
+            "{}",
+            player.name
+        );
+    }
+    assert_eq!(scoreboards["lozan"], (3, 14));
+    assert_eq!(scoreboards["MetroidxHunt"], (14, 12));
+}
+
 /// The scoreboard of the recording player must match the one the server kept.
 /// The expected values are that player's final `m_ScoreData` in the fixture demo.
 #[test]
@@ -2664,6 +2767,77 @@ fn user_info(name: &str, user_id: u16, entity_id: u32) -> UserInfo {
             ..Default::default()
         },
     }
+}
+
+/// An analyzer whose players of `user_ids` are in the slots of their numbers, connected, and with
+/// some damage this round
+#[cfg(test)]
+fn analyzer_with_players(user_ids: &[u16]) -> GameDetailsAnalyzer {
+    let mut analyzer = GameDetailsAnalyzer::default();
+    for &user_id in user_ids {
+        analyzer
+            .players
+            .insert_or_update_player(user_info("player", user_id, u32::from(user_id)));
+        analyzer
+            .resource_connected
+            .insert(EntityId::from(u32::from(user_id)), true);
+        let player = analyzer.players.get_mut(UserId::from(user_id)).unwrap();
+        player.stats.observe_resource(ResourceStat::Damage, 500, 0);
+    }
+    analyzer
+}
+
+/// The update of a restart, which sets the kills of the players of `user_ids` to 0
+#[cfg(test)]
+fn kills_reset(analyzer: &mut GameDetailsAnalyzer, user_ids: &[u16], tick: u32) {
+    let props: Vec<_> = user_ids
+        .iter()
+        .map(|&user_id| {
+            let slot = EntityId::from(u32::from(user_id));
+            (ResourceProp::Stat(ResourceStat::Kills), slot, 0)
+        })
+        .collect();
+    analyzer.demo_tick = DemoTick::from(tick);
+    analyzer.detect_restart(&props);
+}
+
+/// A restart resets a player whose last death the resource hadn't shown yet: the server's
+/// totals were 0, and the update sends none of theirs
+#[test]
+fn test_a_restart_resets_a_death_the_resource_had_not_shown() {
+    let mut analyzer = analyzer_with_players(&[2, 3, 4]);
+    for user_id in [2u16, 3] {
+        let player = analyzer.players.get_mut(UserId::from(user_id)).unwrap();
+        player.stats.observe_resource(ResourceStat::Kills, 3, 100);
+    }
+    let died = analyzer.players.get_mut(UserId::from(4u16)).unwrap();
+    died.stats.count_own_death(200);
+
+    kills_reset(&mut analyzer, &[2, 3], 203);
+    let died = analyzer.players.get(UserId::from(4u16)).unwrap();
+    let scoreboard = died.stats.scoreboard(StatSources::default());
+    assert_eq!((scoreboard.deaths, scoreboard.damage_dealt), (0, 0));
+}
+
+/// A reconnected player's kills that a plugin set count among those a restart resets, though the
+/// player's own are the events' alone
+#[test]
+fn test_a_restart_resets_kills_a_plugin_set() {
+    let mut analyzer = analyzer_with_players(&[2, 3]);
+    let first = analyzer.players.get_mut(UserId::from(2u16)).unwrap();
+    first.stats.observe_resource(ResourceStat::Kills, 3, 100);
+    let reconnected = analyzer.players.get_mut(UserId::from(3u16)).unwrap();
+    reconnected.stats.start_new_session();
+    reconnected
+        .stats
+        .observe_resource(ResourceStat::Kills, 521, 100);
+
+    kills_reset(&mut analyzer, &[2, 3], 200);
+    let first = analyzer.players.get(UserId::from(2u16)).unwrap();
+    assert_eq!(
+        first.stats.scoreboard(StatSources::default()).damage_dealt,
+        0
+    );
 }
 
 #[test]
@@ -2849,6 +3023,26 @@ fn test_drops() {
         })
         .collect();
     assert_eq!(drops, [true, false, false, true, false, false]);
+}
+
+/// A warm-up lasts from `m_bInWaitingForPlayers` being set until it's cleared, or the demo ends
+#[test]
+fn test_warm_ups() {
+    let mut state = MatchState::default();
+    for (tick, waiting) in [
+        (0, true),
+        (100, false),
+        (150, false),
+        (200, true),
+        (250, true),
+    ] {
+        state.handle_waiting_for_players(waiting, DemoTick::from(tick));
+    }
+    let tick = DemoTick::from;
+    assert_eq!(
+        state.warm_ups(tick(300)),
+        [tick(0)..tick(100), tick(200)..tick(301)]
+    );
 }
 
 /// A kill keeps its victim's class, and the item the event names, if it names one
@@ -3046,7 +3240,7 @@ fn test_sudden_death_is_part_of_its_round() {
         match_state: MatchState {
             matchmaking: true,
             round: RoundState::Running,
-            waiting_for_players: false,
+            ..MatchState::default()
         },
         ..Default::default()
     };

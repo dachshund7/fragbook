@@ -1,8 +1,9 @@
 //! The details view's timeline: which highlights it shows
 //!
 //! Highlights are shown by category, then for the chosen players, then, while chat is shown, the
-//! chat messages that match the search. A highlight that involves no player, such as a round's
-//! end, passes the player filter.
+//! chat messages that match the search, and, while the page shows what the library's search found
+//! in the demo, only those (see `fragbook_core::library::found_highlights`). A highlight that
+//! involves no player, such as a round's end, passes the player filter.
 
 use std::collections::HashMap;
 
@@ -123,6 +124,9 @@ pub struct TimelineFilter {
     /// Text that shown chat messages contain, in their text or their sender's name, ignoring
     /// case. Applies only while chat is shown.
     pub chat_search: String,
+    /// Whether to show only the highlights the library's search found. Applies only while it found
+    /// some.
+    pub found_only: bool,
 }
 
 impl Default for TimelineFilter {
@@ -132,6 +136,7 @@ impl Default for TimelineFilter {
             visible: [true; Category::ALL.len()],
             players: Vec::new(),
             chat_search: String::new(),
+            found_only: false,
         }
     }
 }
@@ -163,18 +168,21 @@ impl TimelineFilter {
         self.visible = [visible; Category::ALL.len()];
     }
 
-    /// The indices of the highlights of `summary` that pass the filter, in order
+    /// The indices of the highlights of `summary` that pass the filter, in order, of which the
+    /// library's search found those at `found`, which are in order
     #[must_use]
-    pub fn apply(&self, summary: &GameSummary) -> Vec<usize> {
+    pub fn apply(&self, summary: &GameSummary, found: &[usize]) -> Vec<usize> {
         let chat_search = (self.is_visible(Category::Chat) && !self.chat_search.is_empty())
             .then(|| self.chat_search.to_lowercase());
+        let found_only = self.found_only && !found.is_empty();
 
         summary
             .highlights
             .iter()
             .enumerate()
-            .filter(|(_index, HighlightEvent { event, .. })| {
-                self.is_visible(Category::of(event))
+            .filter(|(index, HighlightEvent { event, .. })| {
+                (!found_only || found.binary_search(index).is_ok())
+                    && self.is_visible(Category::of(event))
                     && self.includes_players(event, &summary.aliases)
                     && chat_search
                         .as_deref()
@@ -271,7 +279,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn chat(sender: u16, name: &str, text: &str) -> Highlight {
+    pub(crate) fn chat(sender: u16, name: &str, text: &str) -> Highlight {
         Highlight::ChatMessage {
             sender: snapshot(sender, name, Team::Red),
             text: text.into(),
@@ -294,7 +302,7 @@ pub(crate) mod tests {
     }
 
     fn shown(filter: &TimelineFilter, summary: &GameSummary) -> Vec<usize> {
-        filter.apply(summary)
+        filter.apply(summary, &[])
     }
 
     #[test]
@@ -368,6 +376,33 @@ pub(crate) mod tests {
         // Only while chat is shown
         filter.set_visible(Category::Chat, false);
         assert_eq!(shown(&filter, &summary), [3]);
+    }
+
+    #[test]
+    fn test_found_only() {
+        let summary = summary(vec![
+            chat(1, "a", "gg"),
+            kill(1, 2),
+            chat(2, "b", "gg"),
+            Highlight::Pause { pause: true },
+        ]);
+        let mut filter = TimelineFilter {
+            found_only: true,
+            ..TimelineFilter::default()
+        };
+        assert_eq!(filter.apply(&summary, &[0, 2]), [0, 2]);
+        // With the other filters
+        filter.players = vec![2u16.into()];
+        assert_eq!(filter.apply(&summary, &[0, 2]), [2]);
+        filter.players.clear();
+        filter.set_visible(Category::Chat, false);
+        assert_eq!(filter.apply(&summary, &[0, 1, 2]), [1]);
+
+        // Only while the search found some
+        filter.set_visible(Category::Chat, true);
+        assert_eq!(filter.apply(&summary, &[]), [0, 1, 2, 3]);
+        filter.found_only = false;
+        assert_eq!(filter.apply(&summary, &[0, 2]), [0, 1, 2, 3]);
     }
 
     #[test]

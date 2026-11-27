@@ -444,7 +444,8 @@ impl Backend {
 }
 
 /// The time in seconds since the epoch
-fn unix_now() -> i64 {
+#[must_use]
+pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {

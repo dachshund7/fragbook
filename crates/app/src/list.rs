@@ -4,16 +4,17 @@ use std::sync::Arc;
 
 use fragbook_core::{
     demo::{Demo, SortKey},
+    library::Folder,
     plays::PlayStats,
 };
 
 use crate::format;
 
-/// A demo of the library's list, with the label of its folder
+/// A demo of the library's list, with its folder
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListedDemo {
     pub demo: Arc<Demo>,
-    pub folder: String,
+    pub folder: Folder,
     /// What the play history knows of it
     pub plays: PlayStats,
 }

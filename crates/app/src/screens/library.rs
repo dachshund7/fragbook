@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fragbook_core::demo::Demo;
+use fragbook_core::{demo::Demo, library::Listing};
 
 use super::{
     Command, Context, Route, UiEffect,
@@ -141,6 +141,8 @@ pub struct Library {
     /// The search the list shows, or is loading, and its text
     query: Query,
     query_text: String,
+    /// The search whose demos the list shows, which a demo opened carries
+    listed_query: Query,
     /// When the text applies
     search_due: Option<Instant>,
     /// When the library's changes search again
@@ -179,6 +181,7 @@ impl Library {
             typed: Query::parse(""),
             query: Query::parse(""),
             query_text: String::new(),
+            listed_query: Query::parse(""),
             search_due: None,
             refresh_due: None,
             last_search: None,
@@ -407,7 +410,22 @@ impl Library {
                 self.selection.deselect_all();
                 Vec::new()
             }
-            Msg::Open(path) => vec![Command::Push(Route::Details(path))],
+            Msg::Open(path) => {
+                // With what the list knew of the demo, which the search's terms of its folder and
+                // plays look at
+                let search = self
+                    .listed
+                    .demos
+                    .iter()
+                    .find(|listed| listed.demo.path == path)
+                    .filter(|_listed| !self.listed_query.matches_all())
+                    .map(|listed| Listing {
+                        query: self.listed_query.clone(),
+                        folder: listed.folder.clone(),
+                        played: listed.plays.is_played(),
+                    });
+                vec![Command::Push(Route::Details { path, search })]
+            }
             // `Services` refuses a path TF2 can't play, and the reply says why
             Msg::Play(path) => vec![Command::Request(Request::PlayDemo { path })],
             Msg::MarkPlayed { path, played } => vec![Command::Request(Request::MarkPlayed {
@@ -470,6 +488,8 @@ impl Library {
             Reply::Search { generation, result } if generation == self.generation => match result {
                 Ok(listed) => {
                     self.show(listed);
+                    // The reply to the last search, which `query` is until another is made
+                    self.listed_query.clone_from(&self.query);
                     self.answered = true;
                     self.error = None;
                     if self.known_stale {
@@ -653,7 +673,10 @@ impl Library {
 mod tests {
     use std::time::Instant;
 
-    use fragbook_core::demo::SortKey;
+    use fragbook_core::{
+        demo::SortKey,
+        library::{Folder, Listing},
+    };
 
     use super::{Empty, Library, Msg, REFRESH_INTERVAL, SEARCH_DELAY, Shown};
     use crate::{
@@ -1056,13 +1079,70 @@ mod tests {
     }
 
     #[test]
+    fn test_a_demo_opens_with_the_search_that_found_it() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+        library.update(
+            Msg::Edited {
+                text: "chat:gg".into(),
+                caret: 7,
+            },
+            &context(),
+            now,
+        );
+        let open = |library: &mut Library| {
+            library.update(Msg::Open("/demos/a.dem".into()), &context(), now)
+        };
+        // The one the list shows, not one still being typed or loading
+        let none = [Command::Push(Route::Details {
+            path: "/demos/a.dem".into(),
+            search: None,
+        })];
+        assert_eq!(open(&mut library), none);
+        let commands = library.tick(now + SEARCH_DELAY);
+        assert_eq!(open(&mut library), none);
+
+        let reply = Reply::Search {
+            generation: generation(&commands),
+            result: Ok(listed(&["a"])),
+        };
+        library.reply(reply, now);
+        // With the folder and plays it listed the demo with
+        assert_eq!(
+            open(&mut library),
+            [Command::Push(Route::Details {
+                path: "/demos/a.dem".into(),
+                search: Some(Listing {
+                    query: Query::parse("chat:gg"),
+                    folder: Folder {
+                        path: "/demos".into(),
+                        label: "Demos".into(),
+                    },
+                    played: false,
+                }),
+            })]
+        );
+        // Not for a demo it doesn't list
+        assert_eq!(
+            library.update(Msg::Open("/demos/b.dem".into()), &context(), now),
+            [Command::Push(Route::Details {
+                path: "/demos/b.dem".into(),
+                search: None,
+            })]
+        );
+    }
+
+    #[test]
     fn test_row_actions() {
         let now = Instant::now();
         let mut library = loaded(&["a"], now);
 
         assert_eq!(
             library.update(Msg::Open("/demos/a.dem".into()), &context(), now),
-            [Command::Push(Route::Details("/demos/a.dem".into()))]
+            [Command::Push(Route::Details {
+                path: "/demos/a.dem".into(),
+                search: None,
+            })]
         );
         assert_eq!(
             library.update(Msg::Play("/demos/a.dem".into()), &context(), now),

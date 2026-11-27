@@ -1,17 +1,32 @@
 //! The shared logic over the summary of a real demo: the fixture POV demo of `fragbook-core`
 
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 use fragbook_app::{
     describe::{Segment, describe},
     players::{Teams, class_times, main_player, round_tabs},
+    query::quote_value,
     timeline::{Category, TimelineFilter, player_choices},
 };
-use fragbook_core::{Backend, demo::analyzer::GameSummary};
+use fragbook_core::{
+    Backend,
+    demo::{
+        Demo,
+        analyzer::{GameSummary, Highlight, HighlightPlayerSnapshot, UserId},
+    },
+    library::{Folder, Listing, ParsedPlayers, found_highlights},
+    search::{Query, fold, kill_name},
+};
 
-fn summary() -> std::sync::Arc<GameSummary> {
+/// The fixture demo's header data and summary
+fn load() -> (Arc<Demo>, Arc<GameSummary>) {
     let demo =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/src/tests/data/demos/test_demo.dem");
+    let path = demo.to_str().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let backend = Backend::start(
         dir.path(),
@@ -21,17 +36,18 @@ fn summary() -> std::sync::Arc<GameSummary> {
     )
     .unwrap();
 
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .unwrap()
-        .block_on(backend.get_demo_details(demo.to_str().unwrap()))
-        .unwrap()
+        .unwrap();
+    let demo = runtime.block_on(backend.get_demo(path.to_owned())).unwrap();
+    let summary = runtime.block_on(backend.get_demo_details(path)).unwrap();
+    (demo, summary)
 }
 
 #[test]
 fn test_fixture_demo() {
-    let summary = summary();
+    let (_demo, summary) = load();
 
     // Every highlight has a sentence
     for highlight in &summary.highlights {
@@ -45,7 +61,7 @@ fn test_fixture_demo() {
     }
 
     // Hiding a category hides its highlights, and only them
-    let all = TimelineFilter::default().apply(&summary);
+    let all = TimelineFilter::default().apply(&summary, &[]);
     assert_eq!(all.len(), summary.highlights.len());
     for category in Category::ALL {
         let mut filter = TimelineFilter::default();
@@ -56,7 +72,7 @@ fn test_fixture_demo() {
             .filter(|highlight| Category::of(&highlight.event) == category)
             .count();
         assert_eq!(
-            filter.apply(&summary).len(),
+            filter.apply(&summary, &[]).len(),
             all.len() - hidden,
             "{category:?}"
         );
@@ -67,7 +83,7 @@ fn test_fixture_demo() {
     assert_eq!(player.user_id, summary.local_user_id);
     let mut filter = TimelineFilter::default();
     filter.players = vec![player.user_id];
-    let shown = filter.apply(&summary).len();
+    let shown = filter.apply(&summary, &[]).len();
     assert!(0 < shown && shown < all.len());
 
     let teams = Teams::of(&summary);
@@ -83,4 +99,88 @@ fn test_fixture_demo() {
         round_tabs(&summary, player).len(),
         summary.num_rounds as usize
     );
+}
+
+/// What a search of chat or kills finds on the timeline is each highlight that has it, of the
+/// players of the summary
+#[test]
+fn test_the_highlights_a_search_found() {
+    let (demo, summary) = load();
+    let players = ParsedPlayers::new(&summary);
+    let found = |query: &str| {
+        let listing = Listing {
+            query: Query::parse(query),
+            folder: Folder::default(),
+            played: false,
+        };
+        found_highlights(&listing, &demo, &players, 0)
+    };
+    let known: HashSet<UserId> = summary
+        .players
+        .iter()
+        .map(|player| player.user_id)
+        .collect();
+    let is_known = |snapshot: &HighlightPlayerSnapshot| {
+        let user_id = summary
+            .aliases
+            .get(&snapshot.user_id)
+            .copied()
+            .unwrap_or(snapshot.user_id);
+        known.contains(&user_id)
+    };
+
+    // The warm-up before the match
+    let first_warm_up = summary
+        .warm_ups
+        .first()
+        .map(|warm_up| (warm_up.start, warm_up.end));
+    assert_eq!(first_warm_up, Some((0u32.into(), 41_454u32.into())));
+
+    // Each line, by what it says
+    let mut lines: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut icons: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, highlight) in summary.highlights.iter().enumerate() {
+        match &highlight.event {
+            Highlight::ChatMessage { sender, text }
+                if is_known(sender) && !fold(text).is_empty() =>
+            {
+                lines.entry(fold(text)).or_default().push(index);
+            }
+            Highlight::Kill {
+                killer,
+                victim,
+                kill_icon,
+                feign: false,
+                ..
+            } if is_known(killer)
+                && killer.user_id != victim.user_id
+                // Whose kills count for no kind of kill
+                && !summary.in_warm_up(highlight.tick) =>
+            {
+                icons.entry(kill_icon).or_default().push(index);
+            }
+            _ => {}
+        }
+    }
+    assert!(!lines.is_empty() && !icons.is_empty());
+    for (line, highlights) in &lines {
+        assert_eq!(
+            &found(&format!("chat:={}", quote_value(line))),
+            highlights,
+            "{line}"
+        );
+    }
+    // At least the kills with the icon, as a kill's weapon or item can be named the same, and
+    // none in a warm-up
+    for (icon, highlights) in &icons {
+        let found = found(&format!("kill:={}", quote_value(&kill_name(icon))));
+        assert!(
+            highlights.iter().all(|index| found.contains(index)),
+            "{icon}"
+        );
+        assert!(found.iter().all(|&index| {
+            let highlight = &summary.highlights[index];
+            matches!(highlight.event, Highlight::Kill { .. }) && !summary.in_warm_up(highlight.tick)
+        }));
+    }
 }

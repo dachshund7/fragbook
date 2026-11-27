@@ -1,6 +1,12 @@
 //! The details of one demo: its header data, which arrives first, then the parse that the tabs
 //! show (players, bookmarks, the timeline)
 //!
+//! A page opened from a search that looks for what the highlights show (lines of chat and kills
+//! with `chat:` and `kill:`, and airshots and streaks with `airshots:` and `streak:`) opens on the
+//! timeline, showing only what the search found there, until the user asks for everything,
+//! which marks what it found. It goes back to the players if the search found nothing there, as
+//! one that matched the demo by its tags does, unless the user picked a tab meanwhile.
+//!
 //! Each half loads with its own generation and shows its own error. Switching tabs doesn't load
 //! anything; tag and bookmark edits reload the header data, and a rename or delete changes the
 //! page itself: a renamed demo keeps its page under the new path, a deleted one closes it.
@@ -14,10 +20,12 @@
 use std::{sync::Arc, time::Instant};
 
 use fragbook_core::{
+    backend::unix_now,
     demo::{
         Demo, DemoEvent,
         analyzer::{GameSummary, PlayerSummary, UserId},
     },
+    library::{Listing, ParsedPlayers, found_highlights},
     plays::{PlayMethod, PlayStats},
 };
 
@@ -60,6 +68,8 @@ pub enum Msg {
     /// The players the timeline is about, none for all
     TimelinePlayers(Vec<UserId>),
     ChatSearch(String),
+    /// Shows only what the library's search found on the timeline, or everything
+    FoundOnly(bool),
     /// A click on a play option: the main button's or the menu's
     Play(PlayOption),
     /// Marks the demo as played or unplayed
@@ -244,9 +254,20 @@ pub struct Details {
     player: Option<UserId>,
     scoreboard: ScoreboardTab,
     filter: TimelineFilter,
+    /// The library's search the page was opened from, if it can find highlights (see
+    /// [`Query::finds_highlights`](crate::query::Query::finds_highlights)), with what it knew of
+    /// the demo
+    search: Option<Listing>,
+    /// The parse's players as the search reads them, made once for each parse
+    parsed_players: Option<ParsedPlayers>,
+    /// The indices of the highlights the search found, in order
+    found: Arc<[usize]>,
+    /// Whether the page is on the timeline for the search, which it leaves if the search finds
+    /// nothing there, until the user picks a tab or it's known
+    awaiting_found: bool,
     /// The indices of the highlights that pass the filter
     highlights: Arc<[usize]>,
-    /// Bumped whenever `highlights` changes
+    /// Bumped whenever `highlights` or `marked` changes
     highlights_revision: u64,
     play: PlayButton,
     tag_picker: TagPicker,
@@ -256,18 +277,27 @@ pub struct Details {
 }
 
 impl Details {
-    /// The details of the demo at `path`, and the commands that load them
+    /// The details of the demo at `path`, opened from the library's `search`, and the commands
+    /// that load them
     #[must_use]
-    pub fn new(path: String) -> (Self, Vec<Command>) {
+    pub fn new(path: String, search: Option<Listing>) -> (Self, Vec<Command>) {
+        let search = search.filter(|search| search.query.finds_highlights());
+        let finds = search.is_some();
+        let mut filter = TimelineFilter::default();
+        filter.found_only = finds;
         let mut details = Self {
             path,
             demo: Load::new(),
             summary: Load::new(),
             plays: Load::new(),
-            tab: Tab::default(),
+            tab: if finds { Tab::Timeline } else { Tab::default() },
             player: None,
             scoreboard: ScoreboardTab::default(),
-            filter: TimelineFilter::default(),
+            filter,
+            awaiting_found: finds,
+            search,
+            parsed_players: None,
+            found: Arc::new([]),
             highlights: Arc::new([]),
             highlights_revision: 0,
             play: PlayButton::default(),
@@ -330,6 +360,23 @@ impl Details {
     #[must_use]
     pub const fn highlights(&self) -> &Arc<[usize]> {
         &self.highlights
+    }
+
+    /// The indices of the highlights the library's search found, in order
+    #[must_use]
+    pub const fn found(&self) -> &Arc<[usize]> {
+        &self.found
+    }
+
+    /// The indices of the highlights to mark as the search's finds, in order: those it found,
+    /// while the timeline shows the others too
+    #[must_use]
+    pub fn marked(&self) -> &[usize] {
+        if self.filter.found_only {
+            &[]
+        } else {
+            &self.found
+        }
     }
 
     #[must_use]
@@ -405,7 +452,10 @@ impl Details {
 
     pub fn update(&mut self, msg: Msg, context: &Context, now: Instant) -> Vec<Command> {
         match msg {
-            Msg::Tab(tab) => self.tab = tab,
+            Msg::Tab(tab) => {
+                self.tab = tab;
+                self.awaiting_found = false;
+            }
             Msg::Player(player) => self.player = Some(player),
             Msg::Scoreboard(tab) => self.scoreboard = tab,
             Msg::Category(category, visible) => {
@@ -422,6 +472,14 @@ impl Details {
             }
             Msg::ChatSearch(search) => {
                 self.filter.chat_search = search;
+                self.filter_highlights();
+            }
+            Msg::FoundOnly(found_only) => {
+                if found_only != self.filter.found_only && !self.found.is_empty() {
+                    // What's marked changes, even where the list stays the same
+                    self.highlights_revision += 1;
+                }
+                self.filter.found_only = found_only;
                 self.filter_highlights();
             }
             Msg::Play(option) => return self.play(option, context, now),
@@ -548,6 +606,10 @@ impl Details {
                 if self.write == Write::Reloading {
                     self.write = Write::Idle;
                 }
+                // The search may look at the header, as `client:me chat:gg` does
+                if self.search.is_some() {
+                    self.find();
+                }
             }
             Reply::Details { generation, result } if self.summary.is_current(generation) => {
                 match &result {
@@ -559,8 +621,13 @@ impl Details {
                     }
                     Err(error) => log::error!("Could not analyze {}: {error}", self.path),
                 }
+                self.parsed_players = self
+                    .search
+                    .as_ref()
+                    .and(result.as_ref().ok())
+                    .map(|summary| ParsedPlayers::new(summary));
                 self.summary.value = Some(result);
-                self.filter_highlights();
+                self.find();
             }
             Reply::KnownTags(known) => self.tag_picker.set_known_tags(known),
             Reply::TagsSet { path, result } if path == self.path => {
@@ -651,6 +718,7 @@ impl Details {
     fn load_all(&mut self) -> Vec<Command> {
         let mut commands = self.load_demo();
         self.summary.value = None;
+        self.parsed_players = None;
         commands.push(Command::Request(Request::Details {
             generation: self.summary.start(),
             path: self.path.clone(),
@@ -689,10 +757,40 @@ impl Details {
         self.write == Write::Idle && self.loaded_demo().is_some()
     }
 
+    /// Works out what the search found in the demo, once the header data and the parse have
+    /// loaded, and the highlights to show
+    fn find(&mut self) {
+        let found: Arc<[usize]> = match (&self.search, self.loaded_demo(), &self.parsed_players) {
+            // The clock is read for the relative dates, `recorded:-7d`, which change what's
+            // found only inside a player's terms
+            (Some(search), Some(demo), Some(players)) => {
+                found_highlights(search, demo, players, unix_now()).into()
+            }
+            _ => Arc::new([]),
+        };
+        // Known once both have arrived, or failed: a search finds nothing in a demo whose header
+        // data couldn't be read
+        if self.awaiting_found && self.demo.get().is_some() && self.summary.get().is_some() {
+            if found.is_empty() {
+                self.tab = Tab::default();
+            }
+            self.awaiting_found = false;
+        }
+        if found != self.found {
+            self.found = found;
+            // What's marked changes, even where the list stays the same
+            self.highlights_revision += 1;
+        }
+        self.filter_highlights();
+    }
+
     fn filter_highlights(&mut self) {
+        // None while the search waits for the header data, rather than every highlight until then
+        let waiting = self.search.is_some() && self.demo.get().is_none();
         let highlights: Arc<[usize]> = self
             .loaded_summary()
-            .map_or_else(Vec::new, |summary| self.filter.apply(summary))
+            .filter(|_summary| !waiting)
+            .map_or_else(Vec::new, |summary| self.filter.apply(summary, &self.found))
             .into();
         if highlights != self.highlights {
             self.highlights = highlights;
@@ -895,6 +993,14 @@ mod tests {
             .expect("a load")
     }
 
+    /// The generation of the parse among `commands`
+    fn parse_generation(commands: &[Command]) -> u64 {
+        match commands.get(1) {
+            Some(Command::Request(Request::Details { generation, .. })) => *generation,
+            _ => panic!("no parse: {commands:?}"),
+        }
+    }
+
     fn match_demo(events: Vec<DemoEvent>) -> Arc<Demo> {
         let mut demo = Arc::unwrap_or_clone(demo("match", 1, &["pub"]));
         demo.events = events;
@@ -903,7 +1009,7 @@ mod tests {
     }
 
     fn loaded(events: Vec<DemoEvent>) -> Details {
-        let (mut details, commands) = Details::new(PATH.into());
+        let (mut details, commands) = Details::new(PATH.into(), None);
         details.reply(
             Reply::Demo {
                 generation: generation(&commands),
@@ -924,7 +1030,7 @@ mod tests {
 
     #[test]
     fn test_loads_both_halves() {
-        let (details, commands) = Details::new(PATH.into());
+        let (details, commands) = Details::new(PATH.into(), None);
 
         assert_eq!(
             commands,
@@ -1107,11 +1213,8 @@ mod tests {
     #[test]
     fn test_a_change_doesnt_drop_the_parse() {
         let now = Instant::now();
-        let (mut details, commands) = Details::new(PATH.into());
-        let Some(Command::Request(Request::Details { generation, .. })) = commands.get(1) else {
-            panic!("no parse: {commands:?}")
-        };
-        let parse = *generation;
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        let parse = parse_generation(&commands);
         details.reply(
             Reply::Demo {
                 generation: 1,
@@ -1477,12 +1580,155 @@ mod tests {
     }
 
     #[test]
+    fn test_a_search_shows_what_it_found_on_the_timeline() {
+        use fragbook_core::{
+            demo::analyzer::HighlightEvent,
+            library::{Folder, Listing},
+        };
+
+        use super::Tab;
+        use crate::{
+            query::Query,
+            timeline::tests::{chat, kill},
+        };
+
+        // As the library would have listed the demo
+        let search = |query: &str| {
+            Some(Listing {
+                query: Query::parse(query),
+                folder: Folder::default(),
+                played: false,
+            })
+        };
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into(), search("chat:gg"));
+        assert_eq!(details.tab(), Tab::Timeline);
+        assert!(details.filter().found_only);
+
+        let chat = |text: &str| chat(1, "Alice", text);
+        let summary = GameSummary {
+            players: vec![PlayerSummary {
+                user_id: 1_u16.into(),
+                name: "Alice".into(),
+                ..PlayerSummary::default()
+            }],
+            highlights: [chat("gg"), kill(1, 2), chat("hello"), chat("GG")]
+                .into_iter()
+                .map(|event| HighlightEvent {
+                    tick: 0_u32.into(),
+                    event,
+                })
+                .collect(),
+            ..GameSummary::default()
+        };
+        details.reply(
+            Reply::Details {
+                generation: parse_generation(&commands),
+                result: Ok(Arc::new(summary)),
+            },
+            now,
+        );
+        // Not before the header data, which the search may look at, and nothing shows meanwhile
+        assert_eq!(&**details.found(), Vec::<usize>::new());
+        assert_eq!(&**details.highlights(), Vec::<usize>::new());
+
+        details.reply(
+            Reply::Demo {
+                generation: generation_of(&commands),
+                result: Ok(match_demo(Vec::new())),
+            },
+            now,
+        );
+        assert_eq!(&**details.found(), [0, 3]);
+        assert_eq!(&**details.highlights(), [0, 3]);
+        // All of them are, so none stands out
+        assert_eq!(details.marked(), Vec::<usize>::new());
+
+        // Everything, with what it found marked
+        let revision = details.highlights_revision();
+        details.update(Msg::FoundOnly(false), &context(), now);
+        assert_eq!(&**details.highlights(), [0, 1, 2, 3]);
+        assert_eq!(details.marked(), [0, 3]);
+        assert!(details.highlights_revision() > revision);
+
+        // A search that can't find lines or kills opens the page as usual
+        for listing in [None, search("map:badwater -chat:gg")] {
+            let (details, _commands) = Details::new(PATH.into(), listing);
+            assert_eq!(details.tab(), Tab::Players);
+            assert!(!details.filter().found_only);
+        }
+
+        // One that found nothing in the demo goes back to the players, unless a tab was picked
+        for pick in [None, Some(Tab::Bookmarks), Some(Tab::Timeline)] {
+            let (mut details, commands) =
+                Details::new(PATH.into(), search("chat:nothing OR map:badwater"));
+            if let Some(tab) = pick {
+                details.update(Msg::Tab(tab), &context(), now);
+            }
+            for reply in [
+                Reply::Demo {
+                    generation: generation_of(&commands),
+                    result: Ok(match_demo(Vec::new())),
+                },
+                Reply::Details {
+                    generation: parse_generation(&commands),
+                    result: Ok(Arc::new(GameSummary::default())),
+                },
+            ] {
+                details.reply(reply, now);
+            }
+            assert_eq!(details.tab(), pick.unwrap_or(Tab::Players), "{pick:?}");
+        }
+    }
+
+    /// A search finds nothing in a demo whose header data or parse couldn't be read, and goes
+    /// back to the players as it does for one in which it found nothing
+    #[test]
+    fn test_a_search_finds_nothing_in_what_could_not_be_read() {
+        use fragbook_core::library::{Folder, Listing};
+
+        use super::Tab;
+        use crate::query::Query;
+
+        let now = Instant::now();
+        let failures: [(Result<_, String>, Result<_, String>); 2] = [
+            (
+                Err("unreadable".into()),
+                Ok(Arc::new(GameSummary::default())),
+            ),
+            (Ok(match_demo(Vec::new())), Err("damaged".into())),
+        ];
+        for (demo, summary) in failures {
+            let search = Listing {
+                query: Query::parse("chat:gg"),
+                folder: Folder::default(),
+                played: false,
+            };
+            let (mut details, commands) = Details::new(PATH.into(), Some(search));
+            assert_eq!(details.tab(), Tab::Timeline);
+            let failed = (demo.is_err(), summary.is_err());
+            details.reply(
+                Reply::Demo {
+                    generation: generation_of(&commands),
+                    result: demo,
+                },
+                now,
+            );
+            details.reply(
+                Reply::Details {
+                    generation: parse_generation(&commands),
+                    result: summary,
+                },
+                now,
+            );
+            assert_eq!(details.tab(), Tab::Players, "{failed:?}");
+        }
+    }
+
+    #[test]
     fn test_steam_buttons() {
         let now = Instant::now();
-        let (mut details, commands) = Details::new(PATH.into());
-        let Some(Command::Request(Request::Details { generation, .. })) = commands.get(1) else {
-            panic!("no parse: {commands:?}")
-        };
+        let (mut details, commands) = Details::new(PATH.into(), None);
         let summary = GameSummary {
             players: vec![
                 PlayerSummary {
@@ -1500,7 +1746,7 @@ mod tests {
         };
         details.reply(
             Reply::Details {
-                generation: *generation,
+                generation: parse_generation(&commands),
                 result: Ok(Arc::new(summary)),
             },
             now,

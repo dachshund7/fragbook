@@ -1,7 +1,11 @@
 //! The details page's timeline: the category toggles, the chat search, the player filter, and
 //! the highlights that pass them
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use adw::{prelude::*, subclass::prelude::*};
 use fragbook_app::{
@@ -28,13 +32,17 @@ mod imp {
         #[template_child]
         pub categories_button: gtk::TemplateChild<gtk::MenuButton>,
         #[template_child]
-        pub categories_popover: gtk::TemplateChild<gtk::Popover>,
+        pub popover_filters: gtk::TemplateChild<gtk::Box>,
+        #[template_child]
+        pub search_row: gtk::TemplateChild<gtk::Box>,
         #[template_child]
         pub chat_search: gtk::TemplateChild<gtk::SearchEntry>,
         #[template_child]
         pub players_button: gtk::TemplateChild<gtk::MenuButton>,
         #[template_child]
         pub players_list: gtk::TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub found_check: gtk::TemplateChild<gtk::CheckButton>,
         #[template_child]
         pub list: gtk::TemplateChild<gtk::ListView>,
     }
@@ -67,26 +75,35 @@ glib::wrapper! {
 
 impl TimelineTab {
     /// Puts the categories in the Show button's popover, one a line, for a narrow page, which
-    /// they would otherwise take several rows of; or back above the chat search
+    /// they would otherwise take several rows of, with the search's check button, which the row
+    /// of the chat search has no room for; or back above the chat search and in its row
     pub fn set_narrow(&self, narrow: bool) {
         let imp = self.imp();
         let categories = &*imp.categories;
-        // Not by the parent: a popover holds its child inside a widget of its own
-        let in_popover = imp.categories_popover.child().as_ref() == Some(categories.upcast_ref());
+        let found = &*imp.found_check;
+        let popover = &*imp.popover_filters;
+        let in_popover = categories.parent().as_ref() == Some(popover.upcast_ref());
         if narrow == in_popover {
             return;
         }
         if narrow {
             imp.filters.remove(categories);
+            imp.search_row.remove(found);
             categories.set_max_children_per_line(1);
             categories.set_min_children_per_line(1);
-            imp.categories_popover.set_child(Some(categories));
+            popover.append(found);
+            popover.append(categories);
         } else {
-            imp.categories_popover.set_child(None::<&gtk::Widget>);
+            popover.remove(found);
+            popover.remove(categories);
             categories.set_min_children_per_line(2);
             categories.set_max_children_per_line(8);
             imp.filters.prepend(categories);
+            // After the players' button
+            imp.search_row.append(found);
         }
+        // In line with the categories, which their flow box's children pad
+        found.set_margin_start(if narrow { 3 } else { 0 });
         imp.categories_button.set_visible(narrow);
     }
 }
@@ -98,12 +115,20 @@ pub struct Timeline {
     store: gio::ListStore,
     /// The parse whose highlights the rows show, read when a row is bound
     summary: Rc<RefCell<Option<Arc<GameSummary>>>>,
+    /// The indices of the highlights to mark as the search's finds, in order, read when a row is
+    /// bound
+    marked: Rc<RefCell<Vec<usize>>>,
+    /// The number of highlights the search found, which the found check button shows, and whether
+    /// only they show, which the Show button says
+    shown_found: Option<(usize, bool)>,
     shown_revision: Option<u64>,
     all: gtk::CheckButton,
     categories: Vec<(Category, gtk::CheckButton)>,
     /// The players offered, with their check buttons
     players: Rc<RefCell<Vec<(UserId, gtk::CheckButton)>>>,
     shown_filter: Option<TimelineFilter>,
+    /// The scroll that waits for the list to lay out its last splice, which the next cancels
+    scroll: Option<gtk::TickCallbackId>,
     /// Set while rendering, so that the check buttons' own signals don't come back as clicks
     rendering: Rendering,
 }
@@ -149,21 +174,36 @@ impl Timeline {
             move |search| send(Msg::ChatSearch(search.text().into()))
         });
 
+        imp.found_check.connect_toggled({
+            let send = Rc::clone(send);
+            let rendering = rendering.clone();
+            move |check| {
+                if !rendering.is_on() {
+                    send(Msg::FoundOnly(check.is_active()));
+                }
+            }
+        });
+
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let summary = Rc::new(RefCell::new(None));
+        let marked = Rc::new(RefCell::new(Vec::new()));
         imp.list
             .set_model(Some(&gtk::NoSelection::new(Some(store.clone()))));
-        imp.list.set_factory(Some(&factory(&summary, images)));
+        imp.list
+            .set_factory(Some(&factory(&summary, &marked, images)));
 
         Self {
             tab,
             store,
             summary,
+            marked,
+            shown_found: None,
             shown_revision: None,
             all,
             categories,
             players: Rc::new(RefCell::new(Vec::new())),
             shown_filter: None,
+            scroll: None,
             rendering,
         }
     }
@@ -195,18 +235,58 @@ impl Timeline {
         }
 
         if self.shown_revision != Some(details.highlights_revision()) {
+            // What the search found shows among the rest again: the one at the top stays there
+            let unfiltered = self
+                .shown_filter
+                .as_ref()
+                .is_some_and(|filter| filter.found_only)
+                && !details.filter().found_only;
+            let kept = if unfiltered { self.top_row() } else { None };
+            // Before the splice, which binds the rows anew
+            details.marked().clone_into(&mut self.marked.borrow_mut());
             let items: Vec<glib::BoxedAnyObject> = details
                 .highlights()
                 .iter()
                 .map(|&index| glib::BoxedAnyObject::new(index))
                 .collect();
+            // Its position is in the list it was for. GTK goes by the callback's ID, which it
+            // never gives another, so one that ran already isn't removed again.
+            if let Some(scroll) = self.scroll.take() {
+                scroll.remove();
+            }
             self.store.splice(0, self.store.n_items(), &items);
             self.shown_revision = Some(details.highlights_revision());
+            if let Some(index) = kept
+                && let Ok(position) = details.highlights().binary_search(&index)
+            {
+                self.scroll = Some(self.scroll_to_top(position));
+            }
         }
 
+        let imp = self.tab.imp();
+        let found = details.found().len();
         let filter = details.filter();
+        let shown_found = (found, found > 0 && filter.found_only);
+        // Only when they change: a menu button builds its child anew for each label
+        if self.shown_found != Some(shown_found) {
+            let (found, found_only) = shown_found;
+            imp.found_check
+                .set_label(Some(&format!("Only search matches ({found})")));
+            imp.found_check.set_visible(found > 0);
+            imp.categories_button.set_tooltip_text(Some(if found > 0 {
+                "Categories, and what the search found"
+            } else {
+                "Categories"
+            }));
+            // So that a narrow page, whose Show popover has the check button, says it's filtered
+            imp.categories_button
+                .set_label(if found_only { "Matches" } else { "Show" });
+            self.shown_found = Some(shown_found);
+        }
+
         if self.shown_filter.as_ref() != Some(filter) {
             self.rendering.during(|| {
+                imp.found_check.set_active(filter.found_only);
                 let all = filter.all();
                 self.all.set_active(all == TriState::On);
                 self.all.set_inconsistent(all == TriState::Mixed);
@@ -218,7 +298,6 @@ impl Timeline {
                 }
             });
 
-            let imp = self.tab.imp();
             imp.players_button.set_label(&match filter.players.len() {
                 0 => "All Players".to_owned(),
                 1 => "1 Player".to_owned(),
@@ -231,6 +310,46 @@ impl Timeline {
                 .set_sensitive(filter.is_visible(Category::Chat));
             self.shown_filter = Some(filter.clone());
         }
+    }
+
+    /// The highlight of the row at the top of the list, as near as its scroll position tells: its
+    /// rows are all as high
+    fn top_row(&self) -> Option<usize> {
+        let adjustment = self.tab.imp().list.vadjustment()?;
+        let count = self.store.n_items();
+        let height = row_height(&adjustment, count)?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a position in the list, positive and below its count"
+        )]
+        let position = ((adjustment.value() + height / 2.0) / height) as u32;
+        highlight_index(self.store.item(position.min(count.saturating_sub(1)))?)
+    }
+
+    /// Scrolls the list so that the row at `position` is at its top, once it has laid out the rows
+    /// it was just given: the list knows its new height only then, and `ListView::scroll_to`, which
+    /// scrolls as little as shows the row, goes by where the rows were before
+    fn scroll_to_top(&self, position: usize) -> gtk::TickCallbackId {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a position in the list, far below 2^52"
+        )]
+        let position = position as f64;
+        let store = self.store.clone();
+        // A tick callback runs before the frame's layout, so the second runs after the first's
+        let first = Cell::new(true);
+        self.tab.imp().list.add_tick_callback(move |list, _clock| {
+            if first.replace(false) {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(adjustment) = list.vadjustment()
+                && let Some(height) = row_height(&adjustment, store.n_items())
+            {
+                adjustment.set_value(position * height);
+            }
+            glib::ControlFlow::Break
+        })
     }
 
     /// Offers the players of `summary` in the player filter
@@ -275,8 +394,16 @@ impl Timeline {
     }
 }
 
+/// The height of each of the `count` rows of the list that `adjustment` scrolls, which are all as
+/// high
+fn row_height(adjustment: &gtk::Adjustment, count: u32) -> Option<f64> {
+    let height = adjustment.upper() / f64::from(count);
+    (count > 0 && height.is_finite() && height > 0.0).then_some(height)
+}
+
 fn factory(
     summary: &Rc<RefCell<Option<Arc<GameSummary>>>>,
+    marked: &Rc<RefCell<Vec<usize>>>,
     images: &Rc<Images>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
@@ -293,13 +420,14 @@ fn factory(
     });
 
     let summary = Rc::clone(summary);
+    let marked = Rc::clone(marked);
     let images = Rc::clone(images);
     factory.connect_bind(move |_factory, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
         let summary = summary.borrow();
-        let Some(highlight) = shown_highlight(item, summary.as_deref()) else {
+        let Some((index, highlight)) = shown_highlight(item, summary.as_deref()) else {
             return;
         };
         let Some(row) = item.child().and_downcast::<gtk::Box>() else {
@@ -312,6 +440,15 @@ fn factory(
             return;
         };
 
+        // Only when it changes, as setting a class restyles the row even when it has it
+        let found = marked.borrow().binary_search(&index).is_ok();
+        if row.has_css_class("found") != found {
+            if found {
+                row.add_css_class("found");
+            } else {
+                row.remove_css_class("found");
+            }
+        }
         tick.set_label(&u32::from(highlight.tick).to_string());
         segments::render(
             &content,
@@ -323,17 +460,20 @@ fn factory(
     factory
 }
 
-/// The highlight that `item` shows, of the parse shown
+/// The index of the highlight that `item`, one of the list's, stands for
+fn highlight_index(item: glib::Object) -> Option<usize> {
+    let object = item.downcast::<glib::BoxedAnyObject>().ok()?;
+    let index = *object.borrow::<usize>();
+    Some(index)
+}
+
+/// The highlight that `item` shows, of the parse shown, with its index in the parse's
 fn shown_highlight<'s>(
     item: &gtk::ListItem,
     summary: Option<&'s GameSummary>,
-) -> Option<&'s HighlightEvent> {
-    let index = item
-        .item()
-        .and_downcast::<glib::BoxedAnyObject>()
-        .map(|object| *object.borrow::<usize>())?;
-
-    summary?.highlights.get(index)
+) -> Option<(usize, &'s HighlightEvent)> {
+    let index = highlight_index(item.item()?)?;
+    Some((index, summary?.highlights.get(index)?))
 }
 
 /// A row of the list, whose segments' tooltips say what they do of the highlight `item` shows
@@ -351,17 +491,15 @@ fn row(item: &gtk::ListItem, summary: &Rc<RefCell<Option<Arc<GameSummary>>>>) ->
         move || {
             let item = item.upgrade()?;
             let summary = summary.borrow();
-            Some(fragbook_app::describe::describe(
-                &shown_highlight(&item, summary.as_deref())?.event,
-            ))
+            let (_index, highlight) = shown_highlight(&item, summary.as_deref())?;
+            Some(fragbook_app::describe::describe(&highlight.event))
         }
     });
-    // Wider at the end, where kill rows end in the victim's name: the scrolled window's
-    // overlay scrollbar takes about 14 pixels there while hovered
+    // Its ends padded in `style.css` rather than with margins, so that the mark of a highlight the
+    // search found fills the row
     let row = gtk::Box::builder()
         .spacing(12)
-        .margin_start(12)
-        .margin_end(24)
+        .css_classes(["highlight"])
         .build();
     row.append(&tick);
     row.append(&content);

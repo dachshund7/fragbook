@@ -22,7 +22,7 @@ template $FragbookTimelineTab: Gtk.Box {
       column-spacing: 12;
     }
 
-    Gtk.Box {
+    Gtk.Box search_row {
       spacing: 6;
 
       Gtk.SearchEntry chat_search {
@@ -35,7 +35,12 @@ template $FragbookTimelineTab: Gtk.Box {
         tooltip-text: "Categories";
         visible: false;
 
-        popover: Gtk.Popover categories_popover {};
+        popover: Gtk.Popover {
+          child: Gtk.Box popover_filters {
+            orientation: vertical;
+            spacing: 6;
+          };
+        };
       }
 
       Gtk.MenuButton players_button {
@@ -58,6 +63,12 @@ template $FragbookTimelineTab: Gtk.Box {
             };
           };
         };
+      }
+
+      // Shows only what the library's search found, when the page was opened from one that
+      // found some
+      Gtk.CheckButton found_check {
+        visible: false;
       }
     }
   }

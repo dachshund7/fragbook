@@ -983,3 +983,352 @@ fn test_what_the_players_did_and_said() {
     fixture.library.deleted(renamed).recv().unwrap();
     assert_eq!(player_texts(), 0);
 }
+
+mod found_highlights {
+    //! What the details view's timeline shows of a search: the highlights it found
+
+    use std::collections::HashMap;
+
+    use super::super::{
+        Folder, Listing, ParsedPlayers, found_highlights,
+        records::tests::{chat, snapshot},
+    };
+    use crate::{
+        demo::{
+            Demo,
+            analyzer::{GameSummary, Highlight, HighlightEvent, PlayerSummary, UserId},
+        },
+        search::Query,
+        tests::{nested_players, soon},
+    };
+
+    /// A kill with the kill icon `icon`, of a victim of the class numbered `victim_class`
+    fn kill(killer: u16, victim: u16, icon: &str, victim_class: u8) -> Highlight {
+        Highlight::Kill {
+            killer: snapshot(killer),
+            assister: None,
+            victim: snapshot(victim),
+            weapon: icon.into(),
+            kill_icon: icon.into(),
+            streak: 0,
+            drop: false,
+            airshot: false,
+            feign: false,
+            victim_class,
+            item: None,
+            weapon_id: 0,
+            killer_life: 0,
+        }
+    }
+
+    /// Players Alice (1), Bob (2) and the recorder, Me (3), who had the user ID 9 before
+    /// reconnecting, with these highlights
+    fn summary(highlights: Vec<Highlight>) -> GameSummary {
+        let player = |user_id: u16, name: &str| PlayerSummary {
+            user_id: user_id.into(),
+            name: name.into(),
+            names: vec![name.into()],
+            steam_id: format!("7656119800000000{user_id}"),
+            ..PlayerSummary::default()
+        };
+        GameSummary {
+            local_user_id: UserId::from(3u16),
+            players: vec![player(1, "Alice"), player(2, "Bob"), player(3, "Me")],
+            highlights: highlights
+                .into_iter()
+                .map(|event| HighlightEvent {
+                    tick: 0u32.into(),
+                    event,
+                })
+                .collect(),
+            aliases: HashMap::from([(UserId::from(9u16), UserId::from(3u16))]),
+            ..GameSummary::default()
+        }
+    }
+
+    /// A POV demo of Me's on badwater
+    fn demo() -> Demo {
+        Demo {
+            name: "match".into(),
+            path: "/demos/match.dem".into(),
+            birthtime: 1_700_000_000,
+            filesize: 1000,
+            events: Vec::new(),
+            tags: Vec::new(),
+            server_name: "127.0.0.1:27015".into(),
+            client_name: "Me".into(),
+            map_name: "pl_badwater".into(),
+            playback_time: 600.0,
+            num_ticks: 40_000,
+            is_stv: false,
+        }
+    }
+
+    /// `query` as the library listed the demo with it: in the folder Demos, at `/demos`, and
+    /// `played` or not
+    fn listing(query: &str, played: bool) -> Listing {
+        Listing {
+            query: Query::parse(query),
+            folder: Folder {
+                path: "/demos".into(),
+                label: "Demos".into(),
+            },
+            played,
+        }
+    }
+
+    /// What `query` found, in a demo that wasn't played
+    fn found(query: &str, summary: &GameSummary) -> Vec<usize> {
+        let players = ParsedPlayers::new(summary);
+        found_highlights(&listing(query, false), &demo(), &players, 1_800_000_000)
+    }
+
+    /// The highlights of the tests
+    fn highlights() -> GameSummary {
+        summary(vec![
+            chat(1, "gg"),
+            chat(2, "GG wp"),
+            kill(1, 2, "backstab", 5),
+            kill(2, 1, "tf_projectile_rocket", 8),
+            chat(1, "gg"),
+            // The recorder, under the user ID they had before reconnecting
+            chat(9, "gg everyone"),
+            kill(1, 3, "backstab", 8),
+            // Nobody in the summary
+            chat(7, "gg"),
+        ])
+    }
+
+    #[test]
+    fn test_the_lines_and_kills_found() {
+        let summary = highlights();
+        // Each line that has it, said again or by a player who reconnected
+        assert_eq!(found("chat:gg", &summary), [0, 1, 4, 5]);
+        assert_eq!(found("kill:backstab", &summary), [2, 6]);
+        // One kill that's both
+        assert_eq!(found("kill:(backstab medic)", &summary), [2]);
+        assert_eq!(found("kill:backstab kill:rocket", &summary), [2, 3, 6]);
+        assert_eq!(found("chat:(gg -wp)", &summary), [0, 4, 5]);
+        assert_eq!(found("chat:nothing", &summary), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn test_only_of_the_players_the_search_is_about() {
+        let summary = highlights();
+        assert_eq!(found("player:alice chat:gg", &summary), [0, 4]);
+        assert_eq!(
+            found("player:alice (chat:gg OR kill:medic)", &summary),
+            [0, 2, 4]
+        );
+        // The recorder, as the header names them
+        assert_eq!(found("client:me chat:gg", &summary), [5]);
+        // Not a player the attributes are about
+        assert_eq!(
+            found("player:bob kill:backstab", &summary),
+            Vec::<usize>::new()
+        );
+        // A player of their own inside another's terms
+        assert_eq!(
+            found("player:alice (chat:zzz OR player:(bob chat:wp))", &summary),
+            [1]
+        );
+    }
+
+    #[test]
+    fn test_only_in_what_the_demo_holds() {
+        let summary = highlights();
+        assert_eq!(found("chat:gg OR map:nowhere", &summary), [0, 1, 4, 5]);
+        assert_eq!(found("chat:gg map:badwater", &summary), [0, 1, 4, 5]);
+        assert_eq!(found("chat:gg map:nowhere", &summary), Vec::<usize>::new());
+        // Only in the branch the demo holds
+        assert_eq!(
+            found(
+                "(map:nowhere player:alice chat:gg) OR (map:badwater player:bob chat:gg)",
+                &summary
+            ),
+            [1]
+        );
+        // Inside a player's too
+        assert_eq!(
+            found("player:alice (map:badwater OR class:spy) chat:gg", &summary),
+            [0, 4]
+        );
+        assert_eq!(
+            found("player:alice (map:nowhere OR class:spy) chat:gg", &summary),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn test_the_folder_and_plays_are_the_listings() {
+        let summary = highlights();
+        for query in [
+            "chat:gg folder:demos",
+            "chat:gg -folder:x",
+            "chat:gg -has:played",
+            "(chat:gg folder:demos) OR kill:nothing",
+        ] {
+            assert_eq!(found(query, &summary), [0, 1, 4, 5], "{query}");
+        }
+        for query in ["chat:gg folder:x", "chat:gg has:played"] {
+            assert_eq!(found(query, &summary), Vec::<usize>::new(), "{query}");
+        }
+        // Only in the branch the library found the demo by
+        let query = "(has:played chat:gg) OR kill:backstab";
+        assert_eq!(found(query, &summary), [2, 6]);
+        assert_eq!(
+            found_highlights(
+                &listing(query, true),
+                &demo(),
+                &ParsedPlayers::new(&summary),
+                1_800_000_000
+            ),
+            [0, 1, 2, 4, 5, 6]
+        );
+        assert_eq!(
+            found("player:alice (folder:demos OR class:spy) chat:gg", &summary),
+            [0, 4]
+        );
+        assert_eq!(
+            found("player:alice (folder:x OR class:spy) chat:gg", &summary),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn test_players_inside_each_others_are_looked_into_once() {
+        // 16 players, who each said "gg"
+        let players = (1..=16_u16)
+            .map(|user_id| PlayerSummary {
+                user_id: user_id.into(),
+                name: format!("Player {user_id}"),
+                names: vec![format!("Player {user_id}")],
+                ..PlayerSummary::default()
+            })
+            .collect();
+        let summary = GameSummary {
+            players,
+            highlights: (1..=16)
+                .map(|user_id| HighlightEvent {
+                    tick: 0_u32.into(),
+                    event: chat(user_id, "gg"),
+                })
+                .collect(),
+            ..GameSummary::default()
+        };
+        // Each level holds for each player, and each player's would be looked into for each
+        // player around it: 16 to the 9th times the innermost
+        let all: Vec<usize> = (0..16).collect();
+        assert_eq!(
+            soon(move || found(&nested_players(10, "kills:>=0", "chat:gg"), &summary)),
+            all
+        );
+    }
+
+    #[test]
+    fn test_nothing_is_found_where_nothing_is_looked_for() {
+        let summary = highlights();
+        for query in [
+            "",
+            "-chat:gg",
+            "NOT kill:backstab",
+            "-(chat:gg map:x)",
+            "player:alice",
+            "-streak:>=1",
+            // The scoreboard's counts, which the players show
+            "kills:0",
+            "headshots:<=1 class:spy",
+            "ubers:0",
+            // An error matches nothing
+            "chat:gg recorded:abc",
+        ] {
+            assert!(!Query::parse(query).finds_highlights(), "{query}");
+            assert_eq!(found(query, &summary), Vec::<usize>::new(), "{query}");
+        }
+        assert!(Query::parse("map:x (chat:gg OR -kill:y)").finds_highlights());
+    }
+
+    /// A kill in which `assister` helped
+    fn assisted(mut highlight: Highlight, by: u16) -> Highlight {
+        if let Highlight::Kill { assister, .. } = &mut highlight {
+            *assister = Some(snapshot(by));
+        }
+        highlight
+    }
+
+    /// Alice's streaks of 3, 1 and 2, Bob's of 1, and the recorder's assist, airshot and
+    /// suicide, with the scoreboards to match
+    fn counted() -> GameSummary {
+        let mut summary = summary(vec![
+            kill(1, 2, "backstab", 5),
+            kill(1, 3, "headshot", 2),
+            kill(1, 2, "tf_projectile_rocket", 5),
+            assisted(kill(2, 1, "scattergun", 3), 9),
+            // Alice's death ended her streak
+            kill(1, 2, "backstab", 5),
+            Highlight::Airshot {
+                attacker: snapshot(9),
+                victim: snapshot(1),
+            },
+            Highlight::RoundStart { full_reset: false },
+            kill(1, 3, "headshot", 2),
+            kill(1, 2, "huntsman_headshot", 5),
+            kill(3, 3, "#suicide", 2),
+        ]);
+        for (player, (kills, deaths, assists, headshots, backstabs)) in summary
+            .players
+            .iter_mut()
+            .zip([(6, 1, 0, 3, 2), (1, 4, 0, 0, 0), (0, 3, 1, 0, 0)])
+        {
+            let scoreboard = &mut player.scoreboard;
+            scoreboard.kills = kills;
+            scoreboard.deaths = deaths;
+            scoreboard.assists = assists;
+            scoreboard.headshots = headshots;
+            scoreboard.backstabs = backstabs;
+        }
+        summary
+    }
+
+    #[test]
+    fn test_the_airshots_found() {
+        let summary = counted();
+        assert_eq!(found("airshots:1", &summary), [5]);
+        assert_eq!(found("player:me airshots:>=1", &summary), [5]);
+        assert_eq!(
+            found("player:alice airshots:>=1", &summary),
+            Vec::<usize>::new()
+        );
+        // Not the scoreboard's counts, which the players show
+        for query in [
+            "player:alice kills:>=5",
+            "deaths:>=4",
+            "assists:1",
+            "headshots:>=1",
+            "backstabs:2",
+        ] {
+            assert!(!Query::parse(query).finds_highlights(), "{query}");
+            assert_eq!(found(query, &summary), Vec::<usize>::new(), "{query}");
+        }
+        // Beside what's found
+        assert_eq!(
+            found("player:alice backstabs:2 kill:huntsman", &summary),
+            [8]
+        );
+        assert_eq!(found("airshots:1 OR kills:>=5", &summary), [5]);
+    }
+
+    #[test]
+    fn test_each_streak_the_search_is_for() {
+        let summary = counted();
+        // Not only the longest
+        assert_eq!(found("streak:>=2", &summary), [0, 1, 2, 7, 8]);
+        assert_eq!(found("streak:3", &summary), [0, 1, 2]);
+        // Bob's, as Alice's longest is longer
+        assert_eq!(found("streak:1", &summary), [3]);
+        assert_eq!(found("streak:<=2", &summary), [3]);
+        assert_eq!(found("streak:2..3", &summary), [0, 1, 2, 7, 8]);
+        assert_eq!(found("streak:>=4", &summary), Vec::<usize>::new());
+        assert_eq!(found("kill:huntsman streak:3", &summary), [0, 1, 2, 8]);
+    }
+}

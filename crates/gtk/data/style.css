@@ -96,8 +96,33 @@ row.syntax label.title {
   font-family: monospace;
 }
 
-.timeline row {
-  min-height: 40px;
+/* Without libadwaita's padding, so that the mark of a highlight the search found fills the row,
+   as high as the padding made it */
+.timeline > row {
+  min-height: 44px;
+  padding: 0;
+}
+
+/* A highlight's row. Wider at the end, where kill rows end in the victim's name: the scrolled
+   window's overlay scrollbar takes about 14 pixels there while hovered. */
+.timeline .highlight {
+  padding-left: 12px;
+  padding-right: 24px;
+}
+
+.timeline .highlight:dir(rtl) {
+  padding-left: 24px;
+  padding-right: 12px;
+}
+
+/* A highlight the library's search found, while the others show too, with a bar at its start */
+.timeline .highlight.found {
+  background-color: alpha(@accent_bg_color, 0.15);
+  box-shadow: inset 3px 0 @accent_bg_color;
+}
+
+.timeline .highlight.found:dir(rtl) {
+  box-shadow: inset -3px 0 @accent_bg_color;
 }
 
 /* The teams' tables, as dark as a view rather than a card in a dark style, as DemoMan's are, and

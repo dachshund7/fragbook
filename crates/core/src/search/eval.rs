@@ -55,6 +55,9 @@ pub struct Player<'a> {
     /// if unknown, then the kill's names (`kill_name`s of its kill icon, weapon and item, and
     /// `drop` and `airshot` for its marks), each after a tab
     pub kill_kinds: &'a str,
+    /// The kills of each of their streaks, in order, which only what a search found looks at
+    /// (see [`found`]): a search of `streak:` is of the longest, in `counts`
+    pub streaks: &'a [u32],
 }
 
 /// What the terms inside the nodes around a node are about
@@ -66,14 +69,180 @@ struct Scope<'p, 'a> {
     item: Option<&'a str>,
 }
 
+/// What's known of a demo's [`Node::AnyPlayer`]s, each of which tests the demo's players in turn
+/// whatever the nodes around it are about, so that one inside another's is looked at once, rather
+/// than once for each player around it, which would make a search's time grow exponentially with
+/// how deep they're nested
+#[derive(Default)]
+struct Memo<'n> {
+    /// Whether each of those inside another's holds
+    truths: Vec<(&'n Node, Truth)>,
+    /// Those [`find`] has looked into
+    found: Vec<&'n Node>,
+}
+
 pub(super) fn matches(node: &Node, demo: &Candidate) -> Truth {
-    eval(node, demo, Scope::default())
+    eval(node, demo, Scope::default(), &mut Memo::default())
+}
+
+/// Something of a player's that a query's terms found, which their highlights show. `player` is
+/// their index in the candidate's players.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// One of their items, by its line in their `chat` ([`Field::Chat`]) or `kill_kinds`
+    /// ([`Field::Kill`])
+    Item {
+        player: usize,
+        field: Field,
+        line: usize,
+    },
+    /// Their airshots, which `airshots:` counts
+    Airshots { player: usize },
+    /// One of their streaks, by its index in their `streaks`
+    Streak { player: usize, streak: usize },
+}
+
+/// What the terms of `node` found in `demo`, outside every NOT: for each [`Node::AnyItem`] there,
+/// the items that make it true, and for each term of `airshots:` and `streak:`, the counts made
+/// from the highlights, what it counts, of each player who makes the [`Node::AnyPlayer`] around
+/// it true, in the branches of AND and OR the demo holds. A term of `streak:` finds each streak
+/// it would hold for, were it the longest, so `streak:>=5` finds every one of 5 kills or more.
+pub(super) fn found(node: &Node, demo: &Candidate) -> Vec<Found> {
+    let mut memo = Memo::default();
+    let mut found = Vec::new();
+    if eval(node, demo, Scope::default(), &mut memo) == Truth::True {
+        find(node, demo, None, &mut memo, &mut found);
+    }
+    found
+}
+
+/// What makes `node` hold for `player`, the player of the [`Node::AnyPlayer`] around it, if any,
+/// by their index in the demo's. Every node it's called on holds: an AND that does has no part
+/// that doesn't, and of the others, only the parts that hold are looked into.
+fn find<'n, 'a>(
+    node: &'n Node,
+    demo: &Candidate<'a>,
+    player: Option<(usize, &Player<'a>)>,
+    memo: &mut Memo<'n>,
+    found: &mut Vec<Found>,
+) {
+    let scope = Scope {
+        player: player.map(|(_index, of)| of),
+        item: None,
+    };
+    match node {
+        // All of them hold
+        Node::And(nodes) => {
+            for node in nodes {
+                find(node, demo, player, memo, found);
+            }
+        }
+        Node::Or(nodes) => {
+            for node in nodes {
+                if eval(node, demo, scope, memo) == Truth::True {
+                    find(node, demo, player, memo, found);
+                }
+            }
+        }
+        // Inside another player's too, which `bind` leaves for an identity beside an attribute in
+        // an OR: `player:x (class:spy OR player:y)`. It's about the demo's players whoever the
+        // player around it is, so what it finds is the same for each, and it's looked into once.
+        Node::AnyPlayer(inner) => {
+            if memo.found.iter().any(|of| std::ptr::eq(*of, node)) {
+                return;
+            }
+            memo.found.push(node);
+            for (index, of) in demo.players.unwrap_or_default().iter().enumerate() {
+                let scope = Scope {
+                    player: Some(of),
+                    item: None,
+                };
+                if eval(inner, demo, scope, memo) == Truth::True {
+                    find(inner, demo, Some((index, of)), memo, found);
+                }
+            }
+        }
+        Node::AnyItem(field, inner) => {
+            let Some((player, of)) = player else {
+                return;
+            };
+            for (line, item) in items(*field, of).enumerate() {
+                let scope = Scope {
+                    item: Some(item),
+                    ..scope
+                };
+                if eval(inner, demo, scope, memo) == Truth::True {
+                    found.push(Found::Item {
+                        player,
+                        field: *field,
+                        line,
+                    });
+                }
+            }
+        }
+        Node::Term(Term {
+            field: Field::Count(count @ (Count::Airshots | Count::Streak)),
+            test,
+        }) => {
+            let Some((player, of)) = player else {
+                return;
+            };
+            if *count == Count::Streak {
+                // Of which the longest is one, as the term holds
+                for (streak, &kills) in of.streaks.iter().enumerate() {
+                    if number_passes(test, kills.into()) {
+                        found.push(Found::Streak { player, streak });
+                    }
+                }
+            } else {
+                found.push(Found::Airshots { player });
+            }
+        }
+        // Gone once bound
+        Node::Group(inner) | Node::PlayerGroup(inner) | Node::ItemGroup(_, inner) => {
+            find(inner, demo, player, memo, found);
+        }
+        // What a NOT leaves out isn't there to be found
+        Node::Not(_)
+        | Node::All
+        | Node::Word(_)
+        | Node::SteamId(_)
+        | Node::Term(_)
+        | Node::Has(_)
+        | Node::Type(_)
+        | Node::IsRecorder => {}
+    }
+}
+
+/// Whether `node` has terms outside every NOT that [`found`] can find something of
+pub(super) fn finds(node: &Node) -> bool {
+    match node {
+        Node::AnyItem(..) => true,
+        Node::Term(term) => matches!(term.field, Field::Count(Count::Airshots | Count::Streak)),
+        Node::And(nodes) | Node::Or(nodes) => nodes.iter().any(finds),
+        Node::AnyPlayer(node)
+        | Node::Group(node)
+        | Node::PlayerGroup(node)
+        | Node::ItemGroup(_, node) => finds(node),
+        Node::Not(_)
+        | Node::All
+        | Node::Word(_)
+        | Node::SteamId(_)
+        | Node::Has(_)
+        | Node::Type(_)
+        | Node::IsRecorder => false,
+    }
 }
 
 /// Whether `node` holds for `demo`, and for the player and item in `scope`. Terms about players,
 /// and about the server's name where the header only has its address, are unknown for a demo that
 /// hasn't been analyzed, and AND, OR and NOT treat unknown as Kleene's logic does.
-fn eval<'a>(node: &Node, demo: &Candidate<'a>, scope: Scope<'_, 'a>) -> Truth {
+fn eval<'n, 'a>(
+    node: &'n Node,
+    demo: &Candidate<'a>,
+    scope: Scope<'_, 'a>,
+    memo: &mut Memo<'n>,
+) -> Truth {
     let player = scope.player;
     match node {
         Node::All => Truth::True,
@@ -95,19 +264,35 @@ fn eval<'a>(node: &Node, demo: &Candidate<'a>, scope: Scope<'_, 'a>) -> Truth {
             DemoType::Stv => demo.is_stv,
         }
         .into(),
-        Node::Not(node) => !eval(node, demo, scope),
-        Node::And(nodes) => Truth::all(nodes.iter().map(|node| eval(node, demo, scope))),
-        Node::Or(nodes) => Truth::any(nodes.iter().map(|node| eval(node, demo, scope))),
-        Node::AnyPlayer(node) => demo.players.map_or(Truth::Unknown, |players| {
-            Truth::any(players.iter().map(|player| {
-                let scope = Scope {
-                    player: Some(player),
-                    item: None,
-                };
-                eval(node, demo, scope)
-            }))
-        }),
-        Node::AnyItem(field, node) => {
+        Node::Not(inner) => !eval(inner, demo, scope, memo),
+        Node::And(nodes) => Truth::all(nodes.iter().map(|node| eval(node, demo, scope, memo))),
+        Node::Or(nodes) => Truth::any(nodes.iter().map(|node| eval(node, demo, scope, memo))),
+        Node::AnyPlayer(inner) => {
+            // One inside another's is the same for each player around it
+            let nested = player.is_some();
+            if nested
+                && let Some(&(_node, truth)) = memo
+                    .truths
+                    .iter()
+                    .find(|(of, _truth)| std::ptr::eq(*of, node))
+            {
+                return truth;
+            }
+            let truth = demo.players.map_or(Truth::Unknown, |players| {
+                Truth::any(players.iter().map(|player| {
+                    let scope = Scope {
+                        player: Some(player),
+                        item: None,
+                    };
+                    eval(inner, demo, scope, memo)
+                }))
+            });
+            if nested {
+                memo.truths.push((node, truth));
+            }
+            truth
+        }
+        Node::AnyItem(field, inner) => {
             let Some(player) = player else {
                 return Truth::False;
             };
@@ -116,13 +301,13 @@ fn eval<'a>(node: &Node, demo: &Candidate<'a>, scope: Scope<'_, 'a>) -> Truth {
                     item: Some(item),
                     ..scope
                 };
-                eval(node, demo, scope)
+                eval(inner, demo, scope, memo)
             }))
         }
         Node::IsRecorder => player.is_some_and(|player| player.is_recorder).into(),
         // Gone once bound
-        Node::Group(node) | Node::PlayerGroup(node) | Node::ItemGroup(_, node) => {
-            eval(node, demo, scope)
+        Node::Group(inner) | Node::PlayerGroup(inner) | Node::ItemGroup(_, inner) => {
+            eval(inner, demo, scope, memo)
         }
     }
 }
@@ -158,13 +343,18 @@ fn text_matches<'a>(test: &Test, mut values: impl Iterator<Item = &'a str>) -> b
     }
 }
 
-fn eval_term(term: &Term, demo: &Candidate, scope: Scope) -> Truth {
-    let player = scope.player;
-    let number = |n: i64| match &term.test {
+/// Whether `n` passes a test of numbers or dates
+fn number_passes(test: &Test, n: i64) -> bool {
+    match test {
         Test::Numbers(range) => range.contains(n),
         Test::Dates(range) => range.contains(n),
         _ => false,
-    };
+    }
+}
+
+fn eval_term(term: &Term, demo: &Candidate, scope: Scope) -> Truth {
+    let player = scope.player;
+    let number = |n: i64| number_passes(&term.test, n);
     let truth = match term.field {
         Field::Name => text_matches(&term.test, [demo.name].into_iter()),
         Field::Map => text_matches(&term.test, [demo.map].into_iter()),

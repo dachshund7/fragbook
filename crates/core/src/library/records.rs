@@ -3,6 +3,9 @@
 //! - The counts the scoreboard has come from it. `airshots` counts the `Airshot` highlights,
 //!   which a POV demo has for the recorder only, but not `CrossbowAirshot`: `crossbow_heal` gives
 //!   its players' user IDs in a byte each, which is wrong on servers past 255.
+//! - The kinds of kill, `airshots` and `streak` leave out the warm-ups
+//!   ([`GameSummary::warm_ups`]), as the scoreboard does: their kills and airshots are no kind of
+//!   kill and count for no streak. Their chat is kept, for `chat:`.
 //! - `streak` is the most kills a player made in one life, counted from the kills, as the game's
 //!   own counter (`kill_streak_total`) counts only with a Killstreak Kit: about half the kills of
 //!   987 demos had it at 0. A life ends at the player's death, a round's start, their change of
@@ -17,8 +20,10 @@
 //!   once: the victim's class, and the names `kill:` looks for, the kill icon, the weapon, the
 //!   name of the weapon that made it, by the item held or the icon (see [`weapons`]), and the
 //!   marks `drop` and `airshot`.
+//! - What a search found is shown by the highlights it came from ([`Sources`]): each line and
+//!   kind of kill, a player's `Airshot`s, and the kills of each of their streaks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::{
     demo::analyzer::{
@@ -48,31 +53,61 @@ pub(super) struct PlayerRecord {
     pub(super) kill_kinds: String,
 }
 
-/// What a player did through the highlights
+/// What a player did through the highlights, by the indices of the highlights
 #[derive(Default)]
 struct Tally {
-    /// Kills in this life
-    streak: u32,
+    /// The kills of the streak going on
+    streak: Vec<usize>,
     /// The `killer_life` of the player's last kill
     life: u32,
-    longest_streak: u32,
-    airshots: u32,
+    /// The kills of each streak that ended
+    streaks: Vec<Vec<usize>>,
+    airshots: Vec<usize>,
     chat: Unique,
     kill_kinds: Unique,
 }
 
-/// Lines, each once, in the order first seen
+impl Tally {
+    /// Ends the streak going on, if any
+    fn end_streak(&mut self) {
+        if !self.streak.is_empty() {
+            self.streaks.push(std::mem::take(&mut self.streak));
+        }
+    }
+
+    fn longest_streak(&self) -> u32 {
+        let longest = self.streaks.iter().map(Vec::len).max().unwrap_or(0);
+        u32::try_from(longest).unwrap_or(u32::MAX)
+    }
+
+    fn airshots(&self) -> u32 {
+        u32::try_from(self.airshots.len()).unwrap_or(u32::MAX)
+    }
+}
+
+/// Lines, each once, in the order first seen, with the highlights each came from
 #[derive(Default)]
 struct Unique {
     lines: Vec<String>,
-    seen: HashSet<String>,
+    /// By line, the indices of the highlights it came from, in order
+    sources: Vec<Vec<usize>>,
+    /// The index of each line
+    seen: HashMap<String, usize>,
 }
 
 impl Unique {
-    fn add(&mut self, line: String) {
-        if !self.seen.contains(&line) {
-            self.seen.insert(line.clone());
+    /// Adds `line`, which the highlight at `highlight` gave
+    fn add(&mut self, line: String, highlight: usize) {
+        if let Some(sources) = self
+            .seen
+            .get(&line)
+            .and_then(|&index| self.sources.get_mut(index))
+        {
+            sources.push(highlight);
+        } else {
+            self.seen.insert(line.clone(), self.lines.len());
             self.lines.push(line);
+            self.sources.push(vec![highlight]);
         }
     }
 
@@ -82,8 +117,30 @@ impl Unique {
     }
 }
 
+/// The highlights that what a player did came from, by their indices in the summary's
+/// highlights, in order
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Sources {
+    /// For each line of their record's `chat`, those that gave it
+    pub(super) chat: Vec<Vec<usize>>,
+    /// For each line of their record's `kill_kinds`, those that gave it
+    pub(super) kill_kinds: Vec<Vec<usize>>,
+    /// Their `Airshot`s, which `airshots` counts
+    pub(super) airshots: Vec<usize>,
+    /// The kills of each of their streaks, in order, of which `streak` is the longest
+    pub(super) streaks: Vec<Vec<usize>>,
+}
+
 /// The players of `summary`, as the library keeps them
 pub(super) fn records(summary: &GameSummary) -> Vec<PlayerRecord> {
+    records_with_sources(summary)
+        .into_iter()
+        .map(|(record, _sources)| record)
+        .collect()
+}
+
+/// The players of `summary`, as the library keeps them, with the highlights their items came from
+pub(super) fn records_with_sources(summary: &GameSummary) -> Vec<(PlayerRecord, Sources)> {
     let tick_seconds = tick_seconds(summary.interval_per_tick);
     summary
         .players
@@ -109,10 +166,10 @@ pub(super) fn records(summary: &GameSummary) -> Vec<PlayerRecord> {
                 Count::Headshots => scoreboard.headshots,
                 Count::Backstabs => scoreboard.backstabs,
                 Count::Dominations => scoreboard.dominations,
-                Count::Airshots => tally.airshots,
-                Count::Streak => tally.longest_streak,
+                Count::Airshots => tally.airshots(),
+                Count::Streak => tally.longest_streak(),
             });
-            PlayerRecord {
+            let record = PlayerRecord {
                 steam_id: player.steam_id.parse().unwrap_or_default(),
                 name: player.name.clone(),
                 names: names.join("\n"),
@@ -121,7 +178,14 @@ pub(super) fn records(summary: &GameSummary) -> Vec<PlayerRecord> {
                 counts,
                 chat: tally.chat.joined(),
                 kill_kinds: tally.kill_kinds.joined(),
-            }
+            };
+            let sources = Sources {
+                chat: tally.chat.sources,
+                kill_kinds: tally.kill_kinds.sources,
+                airshots: tally.airshots,
+                streaks: tally.streaks,
+            };
+            (record, sources)
         })
         .collect()
 }
@@ -144,7 +208,8 @@ fn tallies(summary: &GameSummary) -> Vec<Tally> {
     };
 
     let mut tallies: Vec<Tally> = summary.players.iter().map(|_| Tally::default()).collect();
-    for highlight in &summary.highlights {
+    for (index, highlight) in summary.highlights.iter().enumerate() {
+        let warm_up = summary.in_warm_up(highlight.tick);
         match &highlight.event {
             Highlight::Kill { feign: true, .. } => {}
             Highlight::Kill {
@@ -168,39 +233,35 @@ fn tallies(summary: &GameSummary) -> Vec<Tally> {
                     // They spawned since their last kill
                     if tally.life != *killer_life {
                         tally.life = *killer_life;
-                        tally.streak = 0;
+                        tally.end_streak();
                     }
-                    tally.streak += 1;
-                    tally.longest_streak = tally.longest_streak.max(tally.streak);
-                    let item = kill_item_name(*item, *weapon_id, weapon);
-                    tally.kill_kinds.add(kind_of_kill(
-                        *victim_class,
-                        kill_icon,
-                        weapon,
-                        item,
-                        *drop,
-                        *airshot,
-                    ));
+                    if !warm_up {
+                        tally.streak.push(index);
+                        let item = kill_item_name(*item, *weapon_id, weapon);
+                        let kind =
+                            kind_of_kill(*victim_class, kill_icon, weapon, item, *drop, *airshot);
+                        tally.kill_kinds.add(kind, index);
+                    }
                 }
                 if let Some(tally) = victim.and_then(|victim| tallies.get_mut(victim)) {
-                    tally.streak = 0;
+                    tally.end_streak();
                 }
             }
             Highlight::RoundStart { .. } => {
                 for tally in &mut tallies {
-                    tally.streak = 0;
+                    tally.end_streak();
                 }
             }
             Highlight::PlayerTeamChange { player, .. }
             | Highlight::PlayerDisconnected { player, .. } => {
                 if let Some(tally) = player_of(player).and_then(|player| tallies.get_mut(player)) {
-                    tally.streak = 0;
+                    tally.end_streak();
                 }
             }
-            Highlight::Airshot { attacker, .. } => {
+            Highlight::Airshot { attacker, .. } if !warm_up => {
                 if let Some(tally) = player_of(attacker).and_then(|player| tallies.get_mut(player))
                 {
-                    tally.airshots += 1;
+                    tally.airshots.push(index);
                 }
             }
             Highlight::ChatMessage { sender, text } => {
@@ -208,11 +269,14 @@ fn tallies(summary: &GameSummary) -> Vec<Tally> {
                 if let Some(tally) = player_of(sender).and_then(|player| tallies.get_mut(player))
                     && !line.is_empty()
                 {
-                    tally.chat.add(line);
+                    tally.chat.add(line, index);
                 }
             }
             _ => {}
         }
+    }
+    for tally in &mut tallies {
+        tally.end_streak();
     }
     tallies
 }
@@ -248,7 +312,7 @@ fn kind_of_kill(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![expect(clippy::indexing_slicing, reason = "tests index what they just built")]
 
     use std::collections::HashMap;
@@ -262,7 +326,7 @@ mod tests {
         search::Count,
     };
 
-    fn snapshot(user_id: u16) -> HighlightPlayerSnapshot {
+    pub(crate) fn snapshot(user_id: u16) -> HighlightPlayerSnapshot {
         HighlightPlayerSnapshot {
             user_id: user_id.into(),
             name: format!("player {user_id}"),
@@ -305,7 +369,7 @@ mod tests {
         highlight
     }
 
-    fn chat(sender: u16, text: &str) -> Highlight {
+    pub(crate) fn chat(sender: u16, text: &str) -> Highlight {
         Highlight::ChatMessage {
             sender: snapshot(sender),
             text: text.into(),
@@ -436,6 +500,39 @@ mod tests {
             ]),
             [2, 0, 0]
         );
+    }
+
+    #[test]
+    fn test_warm_ups_count_for_no_kill_streak_or_airshot() {
+        let airshot = |attacker| Highlight::Airshot {
+            attacker: snapshot(attacker),
+            victim: snapshot(2),
+        };
+        let mut headshot = kill(1, 3);
+        if let Highlight::Kill { kill_icon, .. } = &mut headshot {
+            *kill_icon = "headshot".into();
+        }
+        // The highlights at ticks 0, 10, 20 and so on, of which the first four are in a warm-up
+        let mut summary = summary(vec![
+            kill(1, 2),
+            headshot,
+            airshot(1),
+            chat(1, "gg"),
+            Highlight::RoundStart { full_reset: true },
+            kill(1, 2),
+            airshot(1),
+        ]);
+        for (tick, highlight) in (0u32..).step_by(10).zip(&mut summary.highlights) {
+            highlight.tick = tick.into();
+        }
+        summary.warm_ups = vec![0u32.into()..40u32.into()];
+
+        let records = records(&summary);
+        assert_eq!(records[0].counts[Count::Streak.index()], 1);
+        assert_eq!(records[0].counts[Count::Airshots.index()], 1);
+        // Not the headshot, but what they said
+        assert_eq!(records[0].kill_kinds, "0\tbackstab\tknife");
+        assert_eq!(records[0].chat, "gg");
     }
 
     #[test]

@@ -35,6 +35,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::watch;
 
+use records::{PlayerRecord, Sources};
 pub use scan::normalize_folder;
 use writer::{Job, Writer};
 
@@ -44,17 +45,26 @@ use crate::{
         compare_demos_by, error::Result,
     },
     plays::PlayStats,
-    search::{Candidate, Count, Needs, Player, Query, Truth, fold},
+    search::{Candidate, Count, Field, Found, Needs, Player, Query, Truth, fold},
 };
 
 /// How many demos a scan has the writer read in one go
 const BATCH: usize = 200;
 
 /// A folder of the library, as the settings have it
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folder {
     pub path: String,
     pub label: String,
+}
+
+/// A search of the library, with what it knew of a demo it found that the demo's details don't,
+/// which its terms of them look at: the folder it's in and whether it was played
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listing {
+    pub query: Query,
+    pub folder: Folder,
+    pub played: bool,
 }
 
 /// A demo a search found
@@ -649,7 +659,7 @@ fn demo_rows(connection: &Connection, version: &str) -> rusqlite::Result<Vec<Dem
 }
 
 /// A player as a search reads it
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PlayerRow {
     steam_id: u64,
     names: Vec<String>,
@@ -661,6 +671,38 @@ struct PlayerRow {
     chat: String,
     /// As `search::Player::kill_kinds` has them; empty unless the search reads them
     kill_kinds: String,
+}
+
+impl From<PlayerRecord> for PlayerRow {
+    /// The player as the library keeps them, decoded as a search reads them
+    fn from(record: PlayerRecord) -> Self {
+        Self {
+            steam_id: u64::try_from(record.steam_id).unwrap_or_default(),
+            names: record.names.split('\n').map(str::to_owned).collect(),
+            class_seconds: db::class_seconds(&record.class_seconds),
+            is_recorder: record.is_recorder,
+            counts: record.counts,
+            chat: record.chat,
+            kill_kinds: record.kill_kinds,
+        }
+    }
+}
+
+impl PlayerRow {
+    /// The player as a query looks at them, whose streaks have `streaks` kills each, which only
+    /// what a search found looks at (see `search::Player::streaks`)
+    fn player<'a>(&'a self, streaks: &'a [u32]) -> Player<'a> {
+        Player {
+            steam_id: self.steam_id,
+            names: &self.names,
+            class_seconds: self.class_seconds,
+            is_recorder: self.is_recorder,
+            counts: self.counts,
+            chat: &self.chat,
+            kill_kinds: &self.kill_kinds,
+            streaks,
+        }
+    }
 }
 
 /// Every player of the library, by the path of their demo, with what they said and the kinds of
@@ -703,28 +745,23 @@ fn player_rows(
     let mut rows = statement.query([])?;
     let mut players: HashMap<String, Vec<PlayerRow>> = HashMap::new();
     while let Some(row) = rows.next()? {
-        let steam_id: i64 = row.get(1)?;
-        let names: String = row.get(2)?;
-        let bytes: Vec<u8> = row.get(3)?;
-        let mut class_seconds = [0.0; 9];
-        let (chunks, _rest) = bytes.as_chunks::<8>();
-        for (seconds, chunk) in class_seconds.iter_mut().zip(chunks) {
-            *seconds = f64::from_le_bytes(*chunk);
-        }
         let mut counts = [0; Count::ALL.len()];
         for (index, count) in counts.iter_mut().enumerate() {
             let value: i64 = row.get(COUNTS_AT + index)?;
             *count = u32::try_from(value).unwrap_or_default();
         }
-        players.entry(row.get(0)?).or_default().push(PlayerRow {
-            steam_id: u64::try_from(steam_id).unwrap_or_default(),
-            names: names.split('\n').map(str::to_owned).collect(),
-            class_seconds,
+        let record = PlayerRecord {
+            steam_id: row.get(1)?,
+            // Not read: a search goes by every name they had
+            name: String::new(),
+            names: row.get(2)?,
+            class_seconds: row.get(3)?,
             is_recorder: row.get(4)?,
             counts,
             chat: row.get(CHAT_AT)?,
             kill_kinds: row.get(CHAT_AT + 1)?,
-        });
+        };
+        players.entry(row.get(0)?).or_default().push(record.into());
     }
     Ok(players)
 }
@@ -738,13 +775,41 @@ impl DemoRow {
         path: &str,
         played: bool,
     ) -> Truth {
-        let demo = &self.demo;
-        let name = fold(&demo.name);
-        let map = fold(&demo.map_name);
-        let server = fold(&demo.server_name);
-        let client = fold(&demo.client_name);
-        let hostname = self.hostname.as_deref().map(fold);
-        let tags: Vec<String> = demo.tags.iter().map(|tag| fold(tag)).collect();
+        let folded = FoldedDemo::new(&self.demo, self.hostname.as_deref());
+        let players: Vec<Player> = players.iter().map(|player| player.player(&[])).collect();
+        // A failed parse knows no more than none, but for the players an earlier parse found,
+        // which `players` has only when the query needs them
+        let analyzed = self.analysis == Some(db::ANALYZED) || self.has_players;
+        let candidate = Candidate {
+            folder_label: label,
+            folder_path: path,
+            played,
+            players: analyzed.then_some(players.as_slice()),
+            ..folded.candidate()
+        };
+        query.matches_resolved(&candidate)
+    }
+}
+
+/// What a search reads of a demo's header data and sidecar, its text folded
+struct FoldedDemo {
+    name: String,
+    map: String,
+    server: String,
+    client: String,
+    hostname: Option<String>,
+    tags: Vec<String>,
+    bookmarks: Vec<String>,
+    killstreaks: Vec<String>,
+    recorded: i64,
+    length: i64,
+    size: i64,
+    is_stv: bool,
+}
+
+impl FoldedDemo {
+    /// The text of `demo`, recorded on the server named `hostname` if it's known
+    fn new(demo: &Demo, hostname: Option<&str>) -> Self {
         let events = |kind: DemoEventType| -> Vec<String> {
             demo.events
                 .iter()
@@ -752,43 +817,155 @@ impl DemoRow {
                 .map(|event: &DemoEvent| fold(&event.value))
                 .collect()
         };
-        let bookmarks = events(DemoEventType::Bookmark);
-        let killstreaks = events(DemoEventType::Killstreak);
-        let players: Vec<Player> = players
-            .iter()
-            .map(|player| Player {
-                steam_id: player.steam_id,
-                names: &player.names,
-                class_seconds: player.class_seconds,
-                is_recorder: player.is_recorder,
-                counts: player.counts,
-                chat: &player.chat,
-                kill_kinds: &player.kill_kinds,
-            })
-            .collect();
-        // A failed parse knows no more than none, but for the players an earlier parse found,
-        // which `players` has only when the query needs them
-        let analyzed = self.analysis == Some(db::ANALYZED) || self.has_players;
-        let candidate = Candidate {
-            name: &name,
-            map: &map,
-            server: &server,
-            hostname: hostname.as_deref(),
-            client: &client,
-            folder_label: label,
-            folder_path: path,
-            tags: &tags,
-            bookmarks: &bookmarks,
-            killstreaks: &killstreaks,
+        Self {
+            name: fold(&demo.name),
+            map: fold(&demo.map_name),
+            server: fold(&demo.server_name),
+            client: fold(&demo.client_name),
+            hostname: hostname.map(fold),
+            tags: demo.tags.iter().map(|tag| fold(tag)).collect(),
+            bookmarks: events(DemoEventType::Bookmark),
+            killstreaks: events(DemoEventType::Killstreak),
             recorded: i64::try_from(demo.birthtime).unwrap_or(i64::MAX),
             length: whole_seconds(demo.playback_time),
             size: i64::try_from(demo.filesize).unwrap_or(i64::MAX),
             is_stv: demo.is_stv,
-            played,
-            players: analyzed.then_some(players.as_slice()),
-        };
-        query.matches_resolved(&candidate)
+        }
     }
+
+    /// What a search looks at in the demo, without its folder, plays and players
+    fn candidate(&self) -> Candidate<'_> {
+        Candidate {
+            name: &self.name,
+            map: &self.map,
+            server: &self.server,
+            hostname: self.hostname.as_deref(),
+            client: &self.client,
+            tags: &self.tags,
+            bookmarks: &self.bookmarks,
+            killstreaks: &self.killstreaks,
+            recorded: self.recorded,
+            length: self.length,
+            size: self.size,
+            is_stv: self.is_stv,
+            ..Candidate::default()
+        }
+    }
+}
+
+/// The server's name that a parse found, which a search reads as the hostname: none for a
+/// SourceTV demo, whose server info names its relay (see `read_demo_start`)
+fn parsed_hostname(summary: &GameSummary) -> Option<&str> {
+    Some(summary.server_name.as_str()).filter(|name| !summary.is_stv && !name.is_empty())
+}
+
+/// The players of a parse as [`found_highlights`] searches them, with the highlights their lines,
+/// kills and streaks came from: made once for a parse, which the details page searches again each
+/// time it reads the demo's header data, as after a tag changes, since making them folds every
+/// line and names every kill
+#[derive(Debug)]
+pub struct ParsedPlayers {
+    rows: Vec<PlayerRow>,
+    sources: Vec<Sources>,
+    /// The kills of each of each player's streaks
+    streaks: Vec<Vec<u32>>,
+    /// As [`parsed_hostname`] has it
+    hostname: Option<String>,
+}
+
+impl ParsedPlayers {
+    #[must_use]
+    pub fn new(summary: &GameSummary) -> Self {
+        let (rows, sources): (Vec<PlayerRow>, Vec<Sources>) =
+            records::records_with_sources(summary)
+                .into_iter()
+                .map(|(record, sources)| (record.into(), sources))
+                .unzip();
+        let streaks = sources
+            .iter()
+            .map(|sources| {
+                sources
+                    .streaks
+                    .iter()
+                    .map(|kills| u32::try_from(kills.len()).unwrap_or(u32::MAX))
+                    .collect()
+            })
+            .collect();
+        Self {
+            rows,
+            sources,
+            streaks,
+            hostname: parsed_hostname(summary).map(str::to_owned),
+        }
+    }
+}
+
+/// The highlights of the parse whose `players` they are that the terms about players of the
+/// search that listed the demo found, by index in its highlights, in order, of the players they're
+/// about, in the branches of the search the demo holds, at the time `now` (in seconds since the
+/// epoch) for the relative dates: the lines that `chat:` found, the kills that `kill:` found, the
+/// airshots of whoever `airshots:>=3` finds, and the kills of each streak `streak:>=5` finds (see
+/// `search::eval::found`). Every line and kill has what made the library find it, so
+/// `player:x chat:gg` finds each time x said "gg", and nobody else's. The scoreboard's counts find
+/// nothing, as the details page's players show them.
+///
+/// `demo` is the demo's header data and sidecar, which the terms about the demo look at, as
+/// `client:` in `client:me chat:gg` does, and the folder and plays are the listing's, so that a
+/// branch the library didn't find the demo by finds nothing: `(has:played chat:gg) OR
+/// kill:backstab` of a demo that wasn't played finds the backstabs alone.
+#[must_use]
+pub fn found_highlights(
+    listing: &Listing,
+    demo: &Demo,
+    players: &ParsedPlayers,
+    now: i64,
+) -> Vec<usize> {
+    let query = &listing.query;
+    if !query.finds_highlights() {
+        return Vec::new();
+    }
+    let sources = &players.sources;
+    let players_searched: Vec<Player> = players
+        .rows
+        .iter()
+        .zip(&players.streaks)
+        .map(|(row, streaks)| row.player(streaks))
+        .collect();
+    let folded = FoldedDemo::new(demo, players.hostname.as_deref());
+    let label = fold(&listing.folder.label);
+    let path = fold(&listing.folder.path);
+    let candidate = Candidate {
+        folder_label: &label,
+        folder_path: &path,
+        played: listing.played,
+        players: Some(&players_searched),
+        ..folded.candidate()
+    };
+
+    let mut found: Vec<usize> = query
+        .found(&candidate, now)
+        .into_iter()
+        .filter_map(|found| match found {
+            Found::Item {
+                player,
+                field: Field::Chat,
+                line,
+            } => sources.get(player)?.chat.get(line),
+            Found::Item {
+                player,
+                field: Field::Kill,
+                line,
+            } => sources.get(player)?.kill_kinds.get(line),
+            Found::Item { .. } => None,
+            Found::Airshots { player } => Some(&sources.get(player)?.airshots),
+            Found::Streak { player, streak } => sources.get(player)?.streaks.get(streak),
+        })
+        .flatten()
+        .copied()
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// A playback time in whole seconds, 0 for one that isn't a time

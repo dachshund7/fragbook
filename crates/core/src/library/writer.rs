@@ -423,9 +423,7 @@ fn parsed(
     version: &str,
 ) -> rusqlite::Result<bool> {
     let (mtime, size) = db::stamp(stamp);
-    // Of a SourceTV demo, the name of its relay, which isn't the server's (see `read_demo_start`)
-    let hostname =
-        Some(summary.server_name.as_str()).filter(|name| !summary.is_stv && !name.is_empty());
+    let hostname = super::parsed_hostname(summary);
     // Made before the transaction, so that it's short
     let players = records(summary);
 

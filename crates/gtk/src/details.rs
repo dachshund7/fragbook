@@ -23,6 +23,7 @@ use crate::{
     alert::{Alert, Appearance},
     dialogs::{self, DemoDialog},
     images::{Images, ThemedTexture},
+    pickers,
     players_tab::{Players, PlayersTab},
     rendering::Rendering,
     timeline_tab::{Timeline, TimelineTab},
@@ -275,16 +276,7 @@ impl DetailsView {
             let send = Rc::clone(&send);
             move |_popover| send(Msg::TagsOpened)
         });
-        // Escape closes the popover, which the search would keep, as it takes Escape to stop
-        // searching
-        imp.tag_search.connect_stop_search({
-            let popover = imp.tags_popover.downgrade();
-            move |_search| {
-                if let Some(popover) = popover.upgrade() {
-                    popover.popdown();
-                }
-            }
-        });
+        pickers::close_on_stop_search(&imp.tag_search, &imp.tags_popover);
         // Every change, not `search-changed`, which comes late enough for a render to undo
         imp.tag_search.connect_changed({
             let send = Rc::clone(&send);

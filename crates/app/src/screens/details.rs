@@ -375,6 +375,13 @@ impl Details {
         &self.highlights
     }
 
+    /// Whether the timeline waits for the header data, which the library's search may look at, to
+    /// show what it found, and shows nothing until then, whatever its filters
+    #[must_use]
+    pub fn timeline_waits(&self) -> bool {
+        self.finds_highlights() && self.demo.get().is_none()
+    }
+
     /// The indices of the highlights the library's search found, in order
     #[must_use]
     pub const fn found(&self) -> &Arc<[usize]> {
@@ -782,14 +789,12 @@ impl Details {
     /// loaded, the highlights to show, and the player
     fn find(&mut self) {
         self.choose_player();
-        let found: Arc<[usize]> = match (&self.search, self.loaded_demo(), &self.parsed_players) {
-            // The clock is read for the relative dates, `recorded:-7d`, which change what's
-            // found only inside a player's terms
-            (Some(search), Some(demo), Some(players)) => {
-                found_highlights(search, demo, players, unix_now()).into()
-            }
-            _ => Arc::new([]),
-        };
+        let found: Arc<[usize]> = self
+            .searched()
+            .map_or_else(Vec::new, |(search, demo, players)| {
+                found_highlights(search, demo, players, unix_now())
+            })
+            .into();
         // Known once both have arrived, or failed: a search finds nothing in a demo whose header
         // data couldn't be read
         if self.awaiting_found && self.demo.get().is_some() && self.summary.get().is_some() {
@@ -806,6 +811,17 @@ impl Details {
         self.filter_highlights();
     }
 
+    /// The search the page was opened with, and the demo's header data and players it's tested on,
+    /// once both have loaded. The clock is read beside it for the relative dates, `recorded:-7d`,
+    /// which change what's found only inside a player's terms.
+    fn searched(&self) -> Option<(&Listing, &Arc<Demo>, &ParsedPlayers)> {
+        Some((
+            self.search.as_ref()?,
+            self.loaded_demo()?,
+            self.parsed_players.as_ref()?,
+        ))
+    }
+
     /// Picks the player to show first, unless one shows: once the parse has loaded, and for a
     /// search, once the header data has arrived or failed too, as what it finds may depend on it
     /// (`client:me player:x`). The first player it found, else the main player.
@@ -817,12 +833,11 @@ impl Details {
             return;
         };
         // A search finds nobody in a demo whose header data couldn't be read
-        let found = match (&self.search, self.loaded_demo(), &self.parsed_players) {
-            (Some(search), Some(demo), Some(players)) => {
+        let found = self
+            .searched()
+            .map_or_else(Vec::new, |(search, demo, players)| {
                 found_players(search, demo, players, unix_now())
-            }
-            _ => Vec::new(),
-        };
+            });
         self.player = players::first_found(summary, &found)
             .or_else(|| players::main_player(summary))
             .map(|player| player.user_id);
@@ -837,7 +852,7 @@ impl Details {
 
     fn filter_highlights(&mut self) {
         // None while the search waits for the header data, rather than every highlight until then
-        let waiting = self.finds_highlights() && self.demo.get().is_none();
+        let waiting = self.timeline_waits();
         let highlights: Arc<[usize]> = self
             .loaded_summary()
             .filter(|_summary| !waiting)
@@ -1684,6 +1699,7 @@ mod tests {
         // Not before the header data, which the search may look at, and nothing shows meanwhile
         assert_eq!(&**details.found(), Vec::<usize>::new());
         assert_eq!(&**details.highlights(), Vec::<usize>::new());
+        assert!(details.timeline_waits());
 
         details.reply(
             Reply::Demo {
@@ -1694,6 +1710,7 @@ mod tests {
         );
         assert_eq!(&**details.found(), [0, 3]);
         assert_eq!(&**details.highlights(), [0, 3]);
+        assert!(!details.timeline_waits());
         // All of them are, so none stands out
         assert_eq!(details.marked(), Vec::<usize>::new());
 

@@ -197,7 +197,12 @@ fn test_the_timeline_finds_what_kill_finds() {
         .highlights
         .iter()
         .flat_map(|highlight| kill_names(&highlight.event))
-        .chain(Class::ALL.iter().map(|class| class.name().to_owned()))
+        // A victim's class, by its short names too
+        .chain(Class::ALL.iter().flat_map(|class| {
+            std::iter::once(class.name())
+                .chain(class.aliases().iter().copied())
+                .map(ToOwned::to_owned)
+        }))
         .collect();
     names.sort_unstable();
     names.dedup();

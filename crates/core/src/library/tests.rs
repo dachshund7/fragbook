@@ -1349,6 +1349,11 @@ mod found_highlights {
         // Of the first term about players, in the search's order
         assert_eq!(players_found("player:bob player:alice", &summary), [1]);
         assert_eq!(players_found("player:bob OR player:alice", &summary), [1]);
+        // Before a group, whose players are bound before those beside it
+        assert_eq!(
+            players_found("player:alice (player:bob kills:>=1)", &summary),
+            [0]
+        );
         // In the branches the demo holds
         assert_eq!(
             players_found("player:nobody OR player:alice", &summary),

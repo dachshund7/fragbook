@@ -9,7 +9,7 @@ use std::{
 
 use adw::{prelude::*, subclass::prelude::*};
 use fragbook_app::{
-    TriState,
+    TriState, format,
     screens::details::{Details, Msg},
     timeline::{self, Category, TimelineFilter},
 };
@@ -112,10 +112,8 @@ impl TimelineTab {
             (if found_only { "Matches" } else { "Show" }).to_owned()
         } else if shown == Category::ALL.len() {
             "All Categories".to_owned()
-        } else if shown == 1 {
-            "1 Category".to_owned()
         } else {
-            format!("{shown} Categories")
+            format::count(shown, "Category", "Categories")
         };
         // Only when it changes: a menu button builds its child anew for each label
         if imp.categories_button.label().as_deref() != Some(label.as_str()) {
@@ -287,11 +285,8 @@ impl Timeline {
         let found = details.found().len();
         let filter = details.filter();
         if self.shown_found != Some(found) {
-            imp.found_toggle.set_label(&if found == 1 {
-                "1 Search Match".to_owned()
-            } else {
-                format!("{found} Search Matches")
-            });
+            imp.found_toggle
+                .set_label(&format::count(found, "Search Match", "Search Matches"));
             imp.found_toggle.set_visible(found > 0);
             imp.categories_button.set_tooltip_text(Some(if found > 0 {
                 "Categories, and what the search found"
@@ -323,19 +318,26 @@ impl Timeline {
             if imp.search.text() != filter.text {
                 imp.search.set_text(&filter.text);
             }
-            let shown = Category::ALL
-                .into_iter()
-                .filter(|category| filter.is_visible(*category))
-                .count();
-            imp.shown.set(Some((shown, found > 0 && filter.found_only)));
-            self.tab.label_categories();
             self.shown_filter = Some(filter.clone());
         }
 
-        // Nothing shown: what the filters left out, unless there's nothing to leave out. A search
-        // waiting for the header data shows nothing yet, with the filters as they start.
+        // Of the filter, and of what was found, which can come after the filter shows, when the
+        // parse arrives before the header data
+        let shown = Category::ALL
+            .into_iter()
+            .filter(|category| filter.is_visible(*category))
+            .count();
+        let shown = Some((shown, found > 0 && filter.found_only));
+        if imp.shown.get() != shown {
+            imp.shown.set(shown);
+            self.tab.label_categories();
+        }
+
+        // Nothing shown: that the demo has no highlights, or what the filters left out, unless
+        // there's nothing to leave out. A search waiting for the header data shows nothing yet,
+        // which isn't the filters'.
         let empty = details.highlights().is_empty()
-            && (!filter.is_reset() || summary.highlights.is_empty());
+            && (summary.highlights.is_empty() || (!filter.is_reset() && !details.timeline_waits()));
         imp.list_stack
             .set_visible_child_name(if empty { "empty" } else { "list" });
         if empty {

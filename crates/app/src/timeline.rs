@@ -261,7 +261,8 @@ fn is_same_player(
 pub struct SearchText {
     /// What its row says, folded
     text: String,
-    /// For a kill, the names `kill:` finds it by, then its victim's class, if known
+    /// For a kill, the names `kill:` finds it by, then its victim's class and the short names for
+    /// it (`engie`), if known
     kill_names: Vec<String>,
 }
 
@@ -275,6 +276,7 @@ impl SearchText {
                 .find(|class| class.index() + 1 == usize::from(*victim_class))
         {
             kill_names.push(class.name().to_owned());
+            kill_names.extend(class.aliases().iter().map(|&alias| alias.to_owned()));
         }
         Self {
             text: fold(&describe(highlight).text()),
@@ -284,10 +286,12 @@ impl SearchText {
 
     fn has(&self, word: &Word) -> bool {
         self.text.contains(&word.folded)
-            || self
-                .kill_names
-                .iter()
-                .any(|name| name.contains(&word.kill_name))
+            // One that's only `_` or `-` is no name, which every one would have
+            || (!word.kill_name.is_empty()
+                && self
+                    .kill_names
+                    .iter()
+                    .any(|name| name.contains(&word.kill_name)))
     }
 }
 
@@ -315,7 +319,7 @@ fn words(text: &str) -> Vec<Word> {
             folded: fold(word),
             kill_name: kill_name(word),
         })
-        .filter(|word| !word.folded.is_empty() && !word.kill_name.is_empty())
+        .filter(|word| !word.folded.is_empty())
         .collect()
 }
 
@@ -418,6 +422,15 @@ pub(crate) mod tests {
         highlight
     }
 
+    /// A kill by player 1 of player 2, an Engineer
+    fn engineer_kill() -> Highlight {
+        let mut highlight = kill(1, 2);
+        if let Highlight::Kill { victim_class, .. } = &mut highlight {
+            *victim_class = 9;
+        }
+        highlight
+    }
+
     #[test]
     fn test_categories() {
         let summary = summary(vec![
@@ -498,6 +511,7 @@ pub(crate) mod tests {
                 cappers: vec![snapshot(4, "Dan_the_man", Team::Red)],
             },
             Highlight::Pause { pause: true },
+            engineer_kill(),
         ]);
         let mut filter = TimelineFilter::default();
         let mut search = |text: &str| {
@@ -506,8 +520,8 @@ pub(crate) mod tests {
         };
 
         // Nothing, or nothing but spaces: everything
-        assert_eq!(search(""), [0, 1, 2, 3, 4, 5, 6]);
-        assert_eq!(search("  "), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(search(""), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(search("  "), [0, 1, 2, 3, 4, 5, 6, 7]);
         // Ignoring case and accents, in what was said or who said it
         assert_eq!(search("gg"), [0, 1]);
         assert_eq!(search("HELLO"), [2]);
@@ -516,15 +530,19 @@ pub(crate) mod tests {
         assert_eq!(search("gg wp"), [1]);
         assert_eq!(search("wp alice"), Vec::<usize>::new());
         // The players a kill names, and its weapon, as `kill:` has it
-        assert_eq!(search("victim"), [3, 4]);
-        assert_eq!(search("rocket"), [3]);
+        assert_eq!(search("victim"), [3, 4, 7]);
+        assert_eq!(search("rocket"), [3, 7]);
         assert_eq!(search("Black_Rose"), [4]);
         assert_eq!(search("rose backstab"), [4]);
-        // The victim's class
+        // The victim's class, by a short name for it too, as `kill:` takes it
         assert_eq!(search("medic"), [4]);
+        assert_eq!(search("engie"), [7]);
+        assert_eq!(search("Engineer"), [7]);
         // The point captured, and a capper by their name as it's written
         assert_eq!(search("radio tower"), [5]);
         assert_eq!(search("dan_the"), [5]);
+        // Punctuation alone, in what a row says, but in no kill's names
+        assert_eq!(search("_"), [5]);
         // A pause, by what its row says
         assert_eq!(search("paused"), [6]);
         // Not the library's syntax

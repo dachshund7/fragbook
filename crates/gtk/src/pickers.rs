@@ -4,13 +4,19 @@
 //!
 //! Return in the popover's search picks the first offer of what's typed there, but doesn't take
 //! it out if it's picked already, as picking it again does, and does nothing with nothing typed,
-//! where the first offer is only the first of the list; Escape closes the popover, which the search would keep, as
-//! it takes Escape to stop searching. A pick closes the popover and gives the search field the
-//! focus back with its caret at the end, without selecting its text, as giving it the focus does,
-//! which the next key would replace. Only an open popover lists what it offers, which a long list
-//! of players makes for each render.
+//! where the first offer is only the first of the list. Where the list is of what was typed before,
+//! as the key that changed it and Return can come before the render, it waits for the render that
+//! lists what's typed now. Escape closes the popover, which the search would keep, as it takes
+//! Escape to stop searching. A pick closes the popover and gives the search field the focus back
+//! with its caret at the end, without selecting its text, as giving it the focus does, which the
+//! next key would replace. Only an open popover lists what it offers, and only once what they're
+//! made from has changed (`Library::offers_revision`), as a long list of players makes them slowly
+//! and renders come for much else, as progress.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use adw::prelude::*;
 use fragbook_app::{
@@ -18,6 +24,19 @@ use fragbook_app::{
     screens::library::{Library, Msg},
 };
 use gtk::pango;
+
+/// Has Escape close `popover`, which its search would otherwise keep open, as the search takes
+/// Escape to stop searching
+pub fn close_on_stop_search(search: &gtk::SearchEntry, popover: &gtk::Popover) {
+    search.connect_stop_search({
+        let popover = popover.downgrade();
+        move |_search| {
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+        }
+    });
+}
 
 /// The icon of each picker's button
 const fn icon(picker: Picker) -> &'static str {
@@ -27,8 +46,22 @@ const fn icon(picker: Picker) -> &'static str {
     }
 }
 
-/// The term each row of the list picks, Any's `None`, and whether the search has it
-type Rows = Rc<RefCell<Vec<(Option<String>, bool)>>>;
+/// What the list shows: the text of the popover's search it's of, and the term each row picks,
+/// Any's `None`, with whether the search has it
+#[derive(Default)]
+struct Rows {
+    text: String,
+    terms: Vec<(Option<String>, bool)>,
+}
+
+/// What the list was made from: the offers, whether the search picks, which Any is shown for, and
+/// whether anything is typed, which says why there are no offers
+#[derive(PartialEq)]
+struct Shown {
+    offers: Vec<Offer>,
+    picking: bool,
+    typed: bool,
+}
 
 pub struct PickerButton {
     picker: Picker,
@@ -36,9 +69,14 @@ pub struct PickerButton {
     popover: gtk::Popover,
     search: gtk::SearchEntry,
     list: gtk::ListBox,
-    terms: Rows,
-    /// What the list shows: the offers, and whether the search picks, which Any is shown for
-    shown: Option<(Vec<Offer>, bool)>,
+    rows: Rc<RefCell<Rows>>,
+    shown: Option<Shown>,
+    /// The `Library::offers_revision` the list was made at
+    listed: Option<u64>,
+    /// What Return does, if the list is of what's typed, and whether it was
+    pick_first: Rc<dyn Fn() -> bool>,
+    /// Whether Return came while the list was of what was typed before
+    return_pending: Rc<Cell<bool>>,
 }
 
 impl PickerButton {
@@ -61,6 +99,7 @@ impl PickerButton {
             &gtk::ScrolledWindow::builder()
                 .child(&list)
                 .hscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_width(true)
                 .propagate_natural_height(true)
                 .max_content_height(360)
                 .build(),
@@ -88,25 +127,18 @@ impl PickerButton {
                 }
             }
         });
-        search.connect_stop_search({
-            let popover = popover.downgrade();
-            move |_search| {
-                if let Some(popover) = popover.upgrade() {
-                    popover.popdown();
-                }
-            }
-        });
+        close_on_stop_search(&search, &popover);
 
-        let terms: Rows = Rc::default();
+        let rows: Rc<RefCell<Rows>> = Rc::default();
         // Picks the row at an index, or only closes the popover with `again` off where the search
         // has its term already
         let pick = {
             let send = Rc::clone(send);
             let popover = popover.downgrade();
             let entry = entry.downgrade();
-            let terms = Rc::clone(&terms);
+            let rows = Rc::clone(&rows);
             move |index: usize, again: bool| {
-                let Some((term, has_it)) = terms.borrow().get(index).cloned() else {
+                let Some((term, has_it)) = rows.borrow().terms.get(index).cloned() else {
                     return;
                 };
                 if let Some(popover) = popover.upgrade() {
@@ -128,18 +160,12 @@ impl PickerButton {
                 }
             }
         });
+        let pick_first = pick_first(&search, &rows, pick);
+        let return_pending = Rc::new(Cell::new(false));
         search.connect_activate({
-            let terms = Rc::clone(&terms);
-            move |search| {
-                if search.text().trim().is_empty() {
-                    return;
-                }
-                // The first offer, after Any
-                let first = terms.borrow().iter().position(|(term, _)| term.is_some());
-                if let Some(index) = first {
-                    pick(index, false);
-                }
-            }
+            let pick_first = Rc::clone(&pick_first);
+            let return_pending = Rc::clone(&return_pending);
+            move |_search| return_pending.set(!pick_first())
         });
 
         Self {
@@ -148,8 +174,11 @@ impl PickerButton {
             popover,
             search,
             list,
-            terms,
+            rows,
             shown: None,
+            listed: None,
+            pick_first,
+            return_pending,
         }
     }
 
@@ -170,30 +199,51 @@ impl PickerButton {
             self.search.set_text(library.picker_text(self.picker));
         }
         if !self.popover.is_visible() {
+            self.return_pending.set(false);
             return;
         }
 
-        let shown = (library.offers(self.picker), picking);
+        self.list_offers(library, picking);
+        library
+            .picker_text(self.picker)
+            .clone_into(&mut self.rows.borrow_mut().text);
+        if self.return_pending.take() {
+            // Only once: what's typed now may have changed again since
+            (self.pick_first)();
+        }
+    }
+
+    /// Lists what `picker` offers, where it's changed
+    fn list_offers(&mut self, library: &Library, picking: bool) {
+        // Of the texts and the known values, which `picking` follows too
+        let revision = library.offers_revision();
+        if self.listed.replace(revision) == Some(revision) {
+            return;
+        }
+        let shown = Shown {
+            offers: library.offers(self.picker),
+            picking,
+            typed: !library.picker_text(self.picker).is_empty(),
+        };
         if self.shown.as_ref() == Some(&shown) {
             return;
         }
         self.list.remove_all();
         let mut terms = Vec::new();
-        let (offers, picking) = &shown;
-        if *picking {
+        if shown.picking {
             self.list.append(&row(self.picker.any(), false));
             terms.push((None, false));
         }
-        for offer in offers {
+        for offer in &shown.offers {
             self.list.append(&row(&offer.label, offer.picked));
             terms.push((Some(offer.term.clone()), offer.picked));
         }
-        if offers.is_empty() {
+        if shown.offers.is_empty() {
             let label = gtk::Label::builder()
-                .label(if library.picker_text(self.picker).is_empty() {
-                    "None known yet"
-                } else {
+                .label(if shown.typed {
                     "Nothing found"
+                } else {
+                    "None known yet"
                 })
                 .css_classes(["dim-label"])
                 .margin_top(12)
@@ -207,9 +257,42 @@ impl PickerButton {
                     .build(),
             );
         }
-        *self.terms.borrow_mut() = terms;
+        self.rows.borrow_mut().terms = terms;
         self.shown = Some(shown);
     }
+}
+
+/// What Return in `search` does with `pick`, which picks the row at an index, and whether it
+/// could: not where the list is of what was typed before
+fn pick_first(
+    search: &gtk::SearchEntry,
+    rows: &Rc<RefCell<Rows>>,
+    pick: impl Fn(usize, bool) + 'static,
+) -> Rc<dyn Fn() -> bool> {
+    let search = search.downgrade();
+    let rows = Rc::clone(rows);
+    Rc::new(move || {
+        let Some(search) = search.upgrade() else {
+            return true;
+        };
+        let text = search.text();
+        if rows.borrow().text != text {
+            return false;
+        }
+        if text.trim().is_empty() {
+            return true;
+        }
+        // The first offer, after Any
+        let first = rows
+            .borrow()
+            .terms
+            .iter()
+            .position(|(term, _)| term.is_some());
+        if let Some(index) = first {
+            pick(index, false);
+        }
+        true
+    })
 }
 
 /// A row of the list, with a check mark where its term is picked
@@ -222,7 +305,8 @@ fn row(label: &str, picked: bool) -> gtk::ListBoxRow {
         .ellipsize(pango::EllipsizeMode::End)
         .hexpand(true)
         .build();
-    let content = gtk::Box::builder().spacing(6).build();
+    // With the row's padding, clear of the scrollbar, which shows over the row's end
+    let content = gtk::Box::builder().spacing(6).margin_end(6).build();
     content.append(&check);
     content.append(&label);
     gtk::ListBoxRow::builder().child(&content).build()

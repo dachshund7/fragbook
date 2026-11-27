@@ -198,9 +198,23 @@ fn players() -> Section {
                     .map(|class| class.name())
                     .collect::<Vec<_>>()
                     .join(", "),
-                "The classes; demo, heavyweapons, engi and engie work too",
+                format!("The classes; {} work too", short_class_names()),
             ),
         ],
+    }
+}
+
+/// The short names `class:` and `kill:` take, as `solly, demo, … and med`
+fn short_class_names() -> String {
+    let names: Vec<&str> = Class::ALL
+        .iter()
+        .flat_map(|class| class.aliases())
+        .copied()
+        .collect();
+    match names.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
     }
 }
 
@@ -238,7 +252,12 @@ fn values() -> Section {
 mod tests {
     use fragbook_core::search::Query;
 
-    use super::sections;
+    use super::{sections, short_class_names};
+
+    #[test]
+    fn test_short_class_names() {
+        assert_eq!(short_class_names(), "solly, demo, engie, engy and med");
+    }
 
     /// Every example that's one search parses without an error
     #[test]

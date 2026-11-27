@@ -31,7 +31,8 @@
 //!
 //! The result is a tree in which every term about a player is inside a [`Node::AnyPlayer`], where
 //! it's tested on each player in turn, every term about an item (a line, a kind of kill) inside a
-//! [`Node::AnyItem`], and without groups.
+//! [`Node::AnyItem`], and without groups. Of the parts of each AND and OR, those that test each
+//! player, or each item, come after those that don't, which are quicker (see [`loops_last`]).
 
 use super::{
     Field, Node, Term, Test,
@@ -42,7 +43,7 @@ use super::{
 pub(super) fn bind(root: Node) -> Node {
     let bound = bind_node(root);
     let node = settle(bound);
-    any_player_for_each_attribute(node)
+    loops_last(any_player_for_each_attribute(node))
 }
 
 /// A node after binding what it can, and what's left for the nodes around it
@@ -128,43 +129,44 @@ fn bind_node(node: Node) -> Bound {
 
 /// Terms joined by AND: each identity among them takes the loose attributes of the others, but
 /// `client:` only where no `player:` is beside it
+///
+/// The terms stay in the search's order, so that the players it names first come first in the
+/// tree, which [`players_found`](super::eval::players_found) goes by: `player:x (player:y
+/// class:spy)` is about x. [`loops_last`] then puts the tests of the demo before them.
 fn bind_and(nodes: Vec<Node>) -> Bound {
-    let mut identities = Vec::new();
-    let mut attributes = Vec::new();
-    let mut rest = Vec::new();
-    for node in nodes {
-        let bound = bind_node(node);
-        if bound.identity {
-            identities.push(bound.node);
-        } else if bound.loose {
-            attributes.push(bound.node);
-        } else {
-            rest.push(bound.node);
-        }
-    }
-
-    if identities.is_empty() {
+    let bound: Vec<Bound> = nodes.into_iter().map(bind_node).collect();
+    if !bound.iter().any(|node| node.identity) {
         // Left for the group around, or for any player at the top
-        let loose = !attributes.is_empty();
-        rest.extend(attributes);
+        let loose = bound.iter().any(|node| node.loose);
         return Bound {
-            node: and(rest),
+            node: and(bound.into_iter().map(|node| node.node).collect()),
             identity: false,
             loose,
         };
     }
 
-    let attributes = and(attributes);
-    let players_named = identities.iter().any(names_other_players);
-    for identity in identities {
-        let attributes = if players_named && !names_other_players(&identity) {
-            Node::All
-        } else {
-            attributes.clone()
-        };
-        rest.push(any_player(identity, attributes));
-    }
-    Bound::other(and(rest))
+    let (attributes, rest): (Vec<Bound>, Vec<Bound>) = bound
+        .into_iter()
+        .partition(|node| !node.identity && node.loose);
+    let attributes = and(attributes.into_iter().map(|node| node.node).collect());
+    let players_named = rest
+        .iter()
+        .any(|node| node.identity && names_other_players(&node.node));
+    let nodes = rest
+        .into_iter()
+        .map(|node| {
+            if !node.identity {
+                return node.node;
+            }
+            let attributes = if players_named && !names_other_players(&node.node) {
+                Node::All
+            } else {
+                attributes.clone()
+            };
+            any_player(node.node, attributes)
+        })
+        .collect();
+    Bound::other(and(nodes))
 }
 
 /// An attribute as it's tested on a player: a term about their items, or a group of them, inside
@@ -304,6 +306,56 @@ fn any_player_for_each_attribute(node: Node) -> Node {
     }
 }
 
+/// `node` with the parts of each AND and OR that test each of the demo's players, or of a
+/// player's items, after those that don't, each in the order it had: AND stops at the first part
+/// that's False, and OR at the first that's True, and a test of the demo, as `map:`, takes far less
+/// than one of each of its players, as `chat:`. The players' tests keep their order, which
+/// [`players_found`](super::eval::players_found) goes by.
+fn loops_last(node: Node) -> Node {
+    let parts = |nodes: Vec<Node>| {
+        let (loops, rest): (Vec<Node>, Vec<Node>) =
+            nodes.into_iter().map(loops_last).partition(loops);
+        rest.into_iter().chain(loops).collect()
+    };
+    match node {
+        Node::And(nodes) => Node::And(parts(nodes)),
+        Node::Or(nodes) => Node::Or(parts(nodes)),
+        Node::Not(inner) => Node::Not(Box::new(loops_last(*inner))),
+        Node::AnyPlayer(inner) => Node::AnyPlayer(Box::new(loops_last(*inner))),
+        Node::AnyItem(field, inner) => Node::AnyItem(field, Box::new(loops_last(*inner))),
+        // Gone in binding
+        Node::Group(_)
+        | Node::PlayerGroup(_)
+        | Node::ItemGroup(..)
+        | Node::All
+        | Node::Word(_)
+        | Node::SteamId(_)
+        | Node::Term(_)
+        | Node::Has(_)
+        | Node::Type(_)
+        | Node::IsRecorder => node,
+    }
+}
+
+/// Whether `node` tests each of the demo's players, or of a player's items
+fn loops(node: &Node) -> bool {
+    match node {
+        Node::AnyPlayer(_) | Node::AnyItem(..) => true,
+        Node::And(nodes) | Node::Or(nodes) => nodes.iter().any(loops),
+        Node::Not(inner)
+        | Node::Group(inner)
+        | Node::PlayerGroup(inner)
+        | Node::ItemGroup(_, inner) => loops(inner),
+        Node::All
+        | Node::Word(_)
+        | Node::SteamId(_)
+        | Node::Term(_)
+        | Node::Has(_)
+        | Node::Type(_)
+        | Node::IsRecorder => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::Query;
@@ -311,6 +363,27 @@ mod tests {
     /// The bound tree of a query, as the tests compare it
     fn tree(query: &str) -> String {
         format!("{:?}", Query::parse(query).root)
+    }
+
+    #[test]
+    fn test_the_demos_tests_go_before_its_players() {
+        assert_eq!(tree("chat:gg map:badwater"), tree("map:badwater chat:gg"));
+        assert_eq!(
+            tree("player:x (player:y class:spy) tag:z"),
+            tree("tag:z player:x (player:y class:spy)")
+        );
+        assert_eq!(tree("chat:gg OR map:x"), tree("map:x OR chat:gg"));
+        // Inside a player's too, before their lines
+        assert_eq!(
+            tree("player:(chat:gg class:spy)"),
+            tree("player:(class:spy chat:gg)")
+        );
+        // The players keep their order, which says who the search is about first
+        assert_ne!(tree("player:x player:y"), tree("player:y player:x"));
+        assert_ne!(
+            tree("player:x (player:y class:spy)"),
+            tree("(player:y class:spy) player:x")
+        );
     }
 
     #[test]

@@ -274,42 +274,39 @@ fn first_players<'n>(node: &'n Node, demo: &Candidate, memo: &mut Memo<'n>) -> O
 /// Whether `node` has a [`Node::AnyPlayer`] outside every NOT, whose players [`players_found`]
 /// can find
 pub(super) fn finds_players(node: &Node) -> bool {
-    match node {
-        Node::AnyPlayer(_) => true,
-        Node::And(nodes) | Node::Or(nodes) => nodes.iter().any(finds_players),
-        Node::Group(node) | Node::PlayerGroup(node) | Node::ItemGroup(_, node) => {
-            finds_players(node)
-        }
-        Node::Not(_)
-        | Node::All
-        | Node::Word(_)
-        | Node::SteamId(_)
-        | Node::Term(_)
-        | Node::Has(_)
-        | Node::Type(_)
-        | Node::IsRecorder
-        | Node::AnyItem(..) => false,
-    }
+    has_outside_not(node, |node| matches!(node, Node::AnyPlayer(_)))
 }
 
 /// Whether `node` has terms outside every NOT that [`found`] can find something of
 pub(super) fn finds(node: &Node) -> bool {
-    match node {
+    has_outside_not(node, |node| match node {
         Node::AnyItem(..) => true,
         Node::Term(term) => matches!(term.field, Field::Count(Count::Airshots | Count::Streak)),
-        Node::And(nodes) | Node::Or(nodes) => nodes.iter().any(finds),
-        Node::AnyPlayer(node)
-        | Node::Group(node)
-        | Node::PlayerGroup(node)
-        | Node::ItemGroup(_, node) => finds(node),
-        Node::Not(_)
-        | Node::All
-        | Node::Word(_)
-        | Node::SteamId(_)
-        | Node::Has(_)
-        | Node::Type(_)
-        | Node::IsRecorder => false,
-    }
+        _ => false,
+    })
+}
+
+/// Whether `node` is, or has outside every NOT, a node that `is` holds for
+fn has_outside_not(node: &Node, is: fn(&Node) -> bool) -> bool {
+    is(node)
+        || match node {
+            Node::And(nodes) | Node::Or(nodes) => {
+                nodes.iter().any(|node| has_outside_not(node, is))
+            }
+            Node::AnyPlayer(node)
+            | Node::Group(node)
+            | Node::PlayerGroup(node)
+            | Node::ItemGroup(_, node) => has_outside_not(node, is),
+            Node::Not(_)
+            | Node::All
+            | Node::Word(_)
+            | Node::SteamId(_)
+            | Node::Term(_)
+            | Node::Has(_)
+            | Node::Type(_)
+            | Node::IsRecorder
+            | Node::AnyItem(..) => false,
+        }
 }
 
 /// Whether `node` holds for `demo`, and for the player and item in `scope`. Terms about players,

@@ -200,12 +200,11 @@ impl KnownValues {
         }
     }
 
-    /// The players whose SteamIDs `typed` is the start of, in any form (see
-    /// [`starts_steam_id`]), then the others whose names contain it, folded, at most `limit` of
-    /// them in all. A player whose ID matches isn't offered by name too, as the labels would be
-    /// the same.
-    pub(crate) fn players(&self, typed: &str, limit: usize) -> Vec<Offer<'_>> {
-        let wanted = fold(typed);
+    /// The players whose SteamIDs `wanted`, folded, is the start of, in any form (see
+    /// [`starts_steam_id`], which ignores case), then the others whose names contain it, at most
+    /// `limit` of them in all. A player whose ID matches isn't offered by name too, as the labels
+    /// would be the same.
+    fn players(&self, wanted: &str, limit: usize) -> Vec<Offer<'_>> {
         let mut by_id = Vec::new();
         let mut by_name = Vec::new();
         // Until the IDs fill the list
@@ -213,16 +212,14 @@ impl KnownValues {
             if by_id.len() >= limit {
                 break;
             }
-            if starts_steam_id(typed, player.value.steam_id) {
-                by_id.push((
-                    Cow::Borrowed(player.value.name.as_str()),
-                    Some(&player.value),
-                ));
-            } else if by_name.len() < limit && player.folded.contains(&wanted) {
-                by_name.push((
-                    Cow::Borrowed(player.value.name.as_str()),
-                    Some(&player.value),
-                ));
+            let offer = (
+                Cow::Borrowed(player.value.name.as_str()),
+                Some(&player.value),
+            );
+            if starts_steam_id(wanted, player.value.steam_id) {
+                by_id.push(offer);
+            } else if by_name.len() < limit && player.folded.contains(wanted) {
+                by_name.push(offer);
             }
         }
         let left = limit.saturating_sub(by_id.len());
@@ -231,10 +228,18 @@ impl KnownValues {
     }
 }
 
-/// A player as a completion shows them: their name and their SteamID3, which their profile and
-/// the scoreboard show
-pub(crate) fn player_label(player: &KnownPlayer) -> String {
-    format!("{} · {}", player.name, steam3_text(player.steam_id))
+/// What a list of completions or a picker shows of `offer`, and the value it inserts: a player's
+/// SteamID3, which the label has beside their name, which their profile and the scoreboard show,
+/// as a name finds whoever else had it too, and misses the demos where they had another. A bot
+/// has none, and is offered by name.
+pub(crate) fn shown((value, player): Offer<'_>) -> (String, Cow<'_, str>) {
+    match player.filter(|player| player.steam_id != 0) {
+        Some(player) => {
+            let id = steam3_text(player.steam_id);
+            (format!("{} · {id}", player.name), Cow::Owned(id))
+        }
+        None => (value.to_string(), value),
+    }
 }
 
 /// Sorts `values` by their lowercase form, then as they are
@@ -266,8 +271,9 @@ pub fn begun(query: &str, caret: usize) -> bool {
         return false;
     };
     let typed = text::slice(query, word.range.start..caret);
-    group_of(query, word.range.start, typed)
-        .or_else(|| typed_term(typed).and_then(|term| Field::from_name(term.name)))
+    let field = typed_field(typed);
+    group_of(query, word.range.start, field)
+        .or(field)
         .is_none_or(completes_values)
 }
 
@@ -289,15 +295,16 @@ const fn completes_values(field: Field) -> bool {
     }
 }
 
-/// The field whose parentheses the word `typed`, from the byte offset `start` of `query`, is a
-/// value of, as `s` in `class:(scout OR s`; but not in `player:( … )` where `typed` is a term of
-/// a field about the player, as `player:(x class:sc`
-fn group_of(query: &str, start: usize, typed: &str) -> Option<Field> {
-    group_at(query, start).filter(|&group| {
-        !typed_term(typed)
-            .and_then(|term| Field::from_name(term.name))
-            .is_some_and(|inner| group.admits(inner))
-    })
+/// The field whose term `typed` is, as `class` of `class:sc`
+fn typed_field(typed: &str) -> Option<Field> {
+    typed_term(typed).and_then(|term| Field::from_name(term.name))
+}
+
+/// The field whose parentheses the word from the byte offset `start` of `query` is a value of, as
+/// `s` in `class:(scout OR s`; but not in `player:( … )` where the word is a term of `field`, one
+/// about the player (see [`typed_field`]), as `player:(x class:sc`
+fn group_of(query: &str, start: usize, field: Option<Field>) -> Option<Field> {
+    group_at(query, start).filter(|&group| !field.is_some_and(|field| group.admits(field)))
 }
 
 /// The word the caret, a byte offset on a character boundary, is in or at the end of, but not at
@@ -335,7 +342,7 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
     // The field, what's written before its value, and the value as typed so far. In a field's
     // parentheses, a bare value takes the field, so its name isn't written again; but in
     // `player:( … )`, a field about the player is a term of its own, as `player:(x class:sc`.
-    let group = group_of(query, start, typed);
+    let group = group_of(query, start, typed_field(typed));
     let (name, written, operator, value) = if let Some(field) = group {
         let name = field.name();
         let Some(TypedTerm {
@@ -380,20 +387,10 @@ pub fn suggest(query: &str, caret: Option<usize>, known: &KnownValues) -> Vec<Su
     // One space follows the completion. Another one would make an empty word.
     let after = after.strip_prefix(' ').unwrap_or(after);
 
-    // A player's value may be the start of a SteamID, whose players go first
-    let values = if Field::from_name(name) == Some(Field::Player) {
-        known.players(&value, MAX_SUGGESTIONS)
-    } else {
-        known.matching(name, &wanted, MAX_SUGGESTIONS)
-    };
-
-    // What's inserted: a player's SteamID3, which their label has beside their name, as the
-    // player picker inserts it: a name finds whoever else had it too, and misses the demos where
-    // they had another. A bot has none, and is completed by name.
-    let values = values.into_iter().map(|(value, player)| {
-        let player = player.filter(|player| player.steam_id != 0);
-        let label = player.map_or_else(|| value.to_string(), player_label);
-        let inserted = player.map_or(value, |player| Cow::Owned(steam3_text(player.steam_id)));
+    // A player by their SteamID3, as the player picker picks them
+    let values = known.matching(name, &wanted, MAX_SUGGESTIONS);
+    let values = values.into_iter().map(|offer| {
+        let (label, inserted) = shown(offer);
         // Without a name or an operator before it, a value starts a term
         let quoted = if group.is_some() && operator.is_empty() {
             query::quote_group_value(&inserted)

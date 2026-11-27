@@ -4,7 +4,7 @@
 
 use super::{
     Candidate, Count, Field, Player, ProblemKind, Query, Truth, field_terms, fold, same_terms,
-    with_term,
+    with_term, without_term,
 };
 use crate::tests::{nested_players, soon};
 
@@ -427,8 +427,8 @@ fn test_values_still_being_typed_are_left_out() {
         "upward size:56.",
         "upward kills:10.",
         "upward class:sc",
-        "upward class:Méd",
-        "upward class:\" med",
+        "upward class:Médi",
+        "upward class:\" medi",
         "upward map:\"",
         "upward chat:\"",
         "upward player:\"",
@@ -443,7 +443,7 @@ fn test_values_still_being_typed_are_left_out() {
     }
     // But not before more text, nor what can't become a value
     assert!(Query::parse("class:sc upward").has_errors());
-    assert!(Query::parse("class:Méd upward").has_errors());
+    assert!(Query::parse("class:Médi upward").has_errors());
     assert!(Query::parse("kills:10. upward").has_errors());
     assert!(Query::parse("kills:>10.").has_errors());
     assert!(Query::parse("recorded:2026-13").has_errors());
@@ -578,8 +578,14 @@ fn test_class_binds_to_the_player_beside_it() {
     // A class played for a second or less doesn't count
     assert_eq!(which("player:sherlock class:scout"), [false, false, false]);
     // Short names
-    assert_eq!(which("player:watson class:Medic"), [true, false, false]);
+    assert_eq!(which("player:watson class:Med"), [true, false, false]);
     assert_eq!(which("player:moriarty class:demo"), [false, false, false]);
+    assert_eq!(which("class:Solly"), which("class:soldier"));
+    assert_eq!(which("class:engy"), which("class:engineer"));
+    assert_eq!(
+        problems("class:hwg"),
+        [ProblemKind::NotAClass("hwg".into())]
+    );
 }
 
 #[test]
@@ -958,8 +964,9 @@ fn test_kills() {
     // A class is the victim's, whole: the Spy-cicle killed a Scout
     assert_eq!(which("kill:spy"), [true, false, false]);
     assert_eq!(which("kill:(spy -taunt)"), [false, false, false]);
-    assert_eq!(which("kill:Engi"), [false, false, false]);
     assert_eq!(which("kill:medic"), [true, true, false]);
+    // A short name too, rather than the kills whose names have it (Unarmed Combat)
+    assert_eq!(which("kill:Med"), [true, true, false]);
     // Folded, as every value is
     assert_eq!(which("kill:\"Medic \""), [true, true, false]);
     assert_eq!(which("kill:Médic"), [true, true, false]);
@@ -1127,6 +1134,16 @@ fn test_a_name_alone_and_its_value_are_a_term() {
     assert_eq!(pick("x map: \"pl b\""), "map:=pl_borneo x");
     assert_eq!(with_term("map: badwater", Field::Map, None), "");
     assert_eq!(pick("-map: badwater"), "map:=pl_borneo -map: badwater");
+    // Compared otherwise, as it would be written together
+    assert_eq!(pick("map: !=badwater"), "map:=pl_borneo map: !=badwater");
+    assert_eq!(
+        with_term("map: <>badwater x", Field::Map, None),
+        "map: <>badwater x"
+    );
+    assert_eq!(
+        field_terms("map: !=badwater", Field::Map),
+        Vec::<std::ops::Range<usize>>::new()
+    );
 }
 
 #[test]
@@ -1136,6 +1153,28 @@ fn test_terms_are_the_same_by_what_they_find() {
     assert!(same_terms("map:=koth", "MAP:==koth"));
     assert!(!same_terms("map:koth", "map:=koth"));
     assert!(!same_terms("class:sc map:x", "map:x"));
+}
+
+#[test]
+fn test_picking_again_takes_out_that_term_alone() {
+    let without = |text: &str, term: &str| without_term(text, Field::Map, term);
+    assert_eq!(
+        without("map:=a map:=b x", "map:=a").as_deref(),
+        Some("map:=b x")
+    );
+    assert_eq!(
+        without("x map:=a y map:=b", "map:=b").as_deref(),
+        Some("x map:=a y")
+    );
+    // However it's written, every time it's there
+    assert_eq!(
+        without("MAP:==a map:=b map:=a", "map:=a").as_deref(),
+        Some("map:=b")
+    );
+    // Not a term that finds more, or one the picker leaves
+    assert_eq!(without("map:a map:=b", "map:=a"), None);
+    assert_eq!(without("-map:=a (map:=a x)", "map:=a"), None);
+    assert_eq!(without("", "map:=a"), None);
 }
 
 #[test]
@@ -1159,6 +1198,11 @@ fn test_a_pick_doesnt_join_an_or() {
     assert_eq!(pick("a OR"), "map:=pl_borneo (a OR");
     assert_eq!(pick("a OR b -"), "map:=pl_borneo (a OR b -");
     assert_eq!(pick("a OR class:"), "map:=pl_borneo (a OR class:");
+    // Nor where what's typed next goes in parentheses of the search's own, left open, which
+    // closing them would end
+    assert_eq!(pick("a OR (b"), "map:=pl_borneo (a OR (b");
+    assert_eq!(pick("a OR class:("), "map:=pl_borneo (a OR class:(");
+    assert_eq!(pick("a OR (b) (c d"), "map:=pl_borneo (a OR (b) (c d");
     // A part after a stray `)` is joined to the rest by AND already
     assert_eq!(pick("a ) b OR c"), "map:=pl_borneo a ) b OR c");
 }
@@ -1167,7 +1211,7 @@ fn test_a_pick_doesnt_join_an_or() {
 /// keep, words of the fields the search treats apart (the flags, the ordered values, what a
 /// player's binds to), and most words apart
 fn random_searches(count: usize) -> Vec<String> {
-    const WORDS: [&str; 46] = [
+    const WORDS: [&str; 47] = [
         "(",
         ")",
         "(",
@@ -1189,6 +1233,8 @@ fn random_searches(count: usize) -> Vec<String> {
         "map:=pl_upward",
         "MAP:koth",
         "map:!=pl_borneo",
+        // After `map:`, a negated value of its own
+        "!=pl_borneo",
         "map:pl",
         "map:=pl_borneo",
         "map:\"pl_\"",
@@ -1281,6 +1327,50 @@ fn test_what_a_pick_takes_out_is_anded() {
     }
     // Enough of them had terms to take out to tell
     assert!(took_out > 2000, "{took_out}");
+}
+
+/// Taking out one of the terms a picker replaces leaves the field's others, and the rest meaning
+/// what it did, as taking out all of them does
+#[test]
+fn test_what_picking_again_takes_out_is_anded() {
+    let demos = pick_demos();
+    let mut kept_some = 0;
+    for text in random_searches(10_000) {
+        let terms: Vec<&str> = field_terms(&text, Field::Map)
+            .into_iter()
+            .filter_map(|span| text.get(span))
+            .collect();
+        for &term in &terms {
+            let rest = without_term(&text, Field::Map, term).expect("it has the term");
+            // But for the spaces at the end of the search, which it leaves out, as an unclosed
+            // phrase there has them
+            let others: Vec<&str> = terms
+                .iter()
+                .copied()
+                .filter(|other| !same_terms(other, term))
+                .map(str::trim_end)
+                .collect();
+            let left: Vec<&str> = field_terms(&rest, Field::Map)
+                .into_iter()
+                .filter_map(|span| rest.get(span))
+                .collect();
+            assert_eq!(left, others, "{text:?} - {term:?} → {rest:?}");
+            kept_some += usize::from(!others.is_empty());
+            if Query::parse(&text).has_errors() {
+                continue;
+            }
+            for demo in &demos {
+                assert_eq!(
+                    truth(&text, demo),
+                    Truth::all([truth(&rest, demo), truth(term, demo)]),
+                    "{text:?} - {term:?} → {rest:?}, {}",
+                    demo.name
+                );
+            }
+        }
+    }
+    // Enough of them had another term to keep to tell
+    assert!(kept_some > 200, "{kept_some}");
 }
 
 /// A pick finds what the rest of the search finds that the picked term finds, and is the one term

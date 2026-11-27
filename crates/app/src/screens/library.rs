@@ -145,6 +145,9 @@ pub struct Library {
     suggestions_revision: u64,
     /// The text of each picker's search, by [`Picker::index`]
     picker_texts: [String; Picker::ALL.len()],
+    /// Bumped whenever what [`Self::offers`] gives may have changed: the text, a picker's or the
+    /// known values
+    offers_revision: u64,
     /// The search the list shows, or is loading, and its text
     query: Query,
     query_text: String,
@@ -184,6 +187,7 @@ impl Library {
             suggestions: autocomplete::suggest("", Some(0), &known),
             suggestions_revision: 0,
             picker_texts: Default::default(),
+            offers_revision: 0,
             text: String::new(),
             caret: 0,
             typed: Query::parse(""),
@@ -252,10 +256,17 @@ impl Library {
             .map_or("", String::as_str)
     }
 
-    /// What `picker` offers for its search, marking what the search field's text picked
+    /// What `picker` offers for its search, marking what the search field's text picked, which
+    /// takes a while with many players known: see [`Self::offers_revision`]
     #[must_use]
     pub fn offers(&self, picker: Picker) -> Vec<picker::Offer> {
         picker::offers(picker, &self.known, self.picker_text(picker), &self.text)
+    }
+
+    /// Changes whenever [`Self::offers`] may have, of either picker
+    #[must_use]
+    pub const fn offers_revision(&self) -> u64 {
+        self.offers_revision
     }
 
     /// Whether the search field's text has a term that `picker` would replace
@@ -407,8 +418,11 @@ impl Library {
             }
             Msg::Suggest { revision, index } => self.apply_suggestion(revision, index, now),
             Msg::PickerSearch(picker, text) => {
-                if let Some(shown) = self.picker_texts.get_mut(picker.index()) {
+                if let Some(shown) = self.picker_texts.get_mut(picker.index())
+                    && *shown != text
+                {
                     *shown = text;
+                    self.offers_revision += 1;
                 }
                 Vec::new()
             }
@@ -539,6 +553,7 @@ impl Library {
             },
             Reply::KnownValues { generation, values } if generation == self.known_generation => {
                 self.known = values;
+                self.offers_revision += 1;
                 self.suggest();
                 Vec::new()
             }
@@ -656,8 +671,11 @@ impl Library {
     /// it at once, as a pick isn't typed
     fn pick(&mut self, picker: Picker, term: Option<&str>, now: Instant) -> Vec<Command> {
         let text = picker::pick(picker, &self.text, term);
-        if let Some(shown) = self.picker_texts.get_mut(picker.index()) {
+        if let Some(shown) = self.picker_texts.get_mut(picker.index())
+            && !shown.is_empty()
+        {
             shown.clear();
+            self.offers_revision += 1;
         }
         let caret = text.len();
         self.edited(text.clone(), caret, now);
@@ -681,6 +699,7 @@ impl Library {
         if text != self.text {
             self.typed = Query::parse(&text);
             self.text = text;
+            self.offers_revision += 1;
             self.search_due = Some(now + SEARCH_DELAY);
         }
         self.caret = text::floor_boundary(&self.text, caret);
@@ -984,6 +1003,52 @@ mod tests {
                 Command::Request(Request::Search { .. }),
             ] if text == "upward"
         ));
+    }
+
+    /// The offers change only with what they're made from, which the pickers go by to list them
+    /// again
+    #[test]
+    fn test_the_offers_revision_follows_what_they_are_made_of() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+        let mut revision = library.offers_revision();
+        let mut changed = |library: &Library| {
+            let had = std::mem::replace(&mut revision, library.offers_revision());
+            had != revision
+        };
+
+        let search = |text: &str| Msg::PickerSearch(Picker::Map, text.into());
+        library.update(search("bad"), &context(), now);
+        assert!(changed(&library));
+        // The same text, as the popover sends as it opens
+        library.update(search("bad"), &context(), now);
+        assert!(!changed(&library));
+
+        let edited = |text: &str| Msg::Edited {
+            text: text.into(),
+            caret: text.len(),
+        };
+        library.update(edited("upward"), &context(), now);
+        assert!(changed(&library));
+        // Only the caret
+        library.update(
+            Msg::Edited {
+                text: "upward".into(),
+                caret: 0,
+            },
+            &context(),
+            now,
+        );
+        assert!(!changed(&library));
+
+        // A pick, which sets the text and clears the picker's
+        library.update(
+            Msg::Pick(Picker::Map, Some("map:=pl_badwater".into())),
+            &context(),
+            now,
+        );
+        assert!(changed(&library));
+        assert_eq!(library.picker_text(Picker::Map), "");
     }
 
     #[test]

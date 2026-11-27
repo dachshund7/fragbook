@@ -67,11 +67,12 @@ pub fn starts_steam_id(typed: &str, id: u64) -> bool {
         return false;
     }
     if typed.bytes().all(|b| b.is_ascii_digit()) {
-        return id.to_string().starts_with(typed)
-            || (typed.len() >= ACCOUNT_DIGITS && account.to_string().starts_with(typed));
+        return written_starts_with(format_args!("{id}"), typed)
+            || (typed.len() >= ACCOUNT_DIGITS
+                && written_starts_with(format_args!("{account}"), typed));
     }
     let inner = typed.strip_prefix('[').unwrap_or(typed);
-    if inner.len() >= 2 && starts_with_ignore_case(&format!("u:1:{account}]"), inner) {
+    if inner.len() >= 2 && written_starts_with(format_args!("u:1:{account}]"), inner) {
         return true;
     }
     let Some(rest) = strip_prefix_ignore_case(typed, "steam_") else {
@@ -79,16 +80,28 @@ pub fn starts_steam_id(typed: &str, id: u64) -> bool {
     };
     match rest.as_bytes().first() {
         None => true,
-        Some(b'0'..=b'5') => format!(":{}:{}", account % 2, account / 2)
-            .starts_with(rest.get(1..).unwrap_or_default()),
+        Some(b'0'..=b'5') => written_starts_with(
+            format_args!(":{}:{}", account % 2, account / 2),
+            rest.get(1..).unwrap_or_default(),
+        ),
         Some(_) => false,
     }
 }
 
-/// Whether `text`, which is ASCII, starts with `prefix`, in either case
-fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
-    text.get(..prefix.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+/// Whether `text`, written out, starts with `prefix`, in either case. It's written into a buffer
+/// on the stack, as completions compare every player known with what's typed at each key; the IDs'
+/// forms fit.
+fn written_starts_with(text: std::fmt::Arguments<'_>, prefix: &str) -> bool {
+    let mut buffer = [0_u8; 32];
+    let mut free = buffer.as_mut_slice();
+    if std::io::Write::write_fmt(&mut free, text).is_err() {
+        return false;
+    }
+    let length = 32 - free.len();
+    buffer
+        .get(..length)
+        .and_then(|written| written.get(..prefix.len()))
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// A 64-bit ID: 17 digits, within the individual accounts

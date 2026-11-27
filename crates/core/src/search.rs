@@ -29,7 +29,7 @@ mod tests;
 
 use std::ops::Range;
 
-pub use edit::{field_terms, same_terms, with_term};
+pub use edit::{field_terms, same_terms, with_term, without_term};
 pub(crate) use eval::Found;
 pub use eval::{Candidate, Player};
 pub use fold::fold;
@@ -782,17 +782,25 @@ impl Class {
         }
     }
 
-    /// The class named `name` or by one of the short names players use, folded as values are, so
+    /// The short names players use for it, which `class:` and `kill:` take as its name, folded
+    #[must_use]
+    pub const fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Soldier => &["solly"],
+            Self::Demoman => &["demo"],
+            Self::Engineer => &["engie", "engy"],
+            Self::Medic => &["med"],
+            Self::Scout | Self::Pyro | Self::Heavy | Self::Sniper | Self::Spy => &[],
+        }
+    }
+
+    /// The class named `name` or one of its [`aliases`](Self::aliases), folded as values are, so
     /// that `"Medic "` and `médic` are the Medic as `medic` is
     fn from_name(name: &str) -> Option<Self> {
         let name = fold(name);
-        let alias = match name.as_str() {
-            "demo" => Some(Self::Demoman),
-            "heavyweapons" | "hwg" => Some(Self::Heavy),
-            "engi" | "engie" => Some(Self::Engineer),
-            _ => None,
-        };
-        alias.or_else(|| Self::ALL.into_iter().find(|class| class.name() == name))
+        Self::ALL
+            .into_iter()
+            .find(|class| class.name() == name || class.aliases().contains(&name.as_str()))
     }
 
     /// Its index in `PlayerSummary::time_on_class`, which follows the game's numbers for the

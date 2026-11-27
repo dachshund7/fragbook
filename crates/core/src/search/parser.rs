@@ -26,7 +26,7 @@ use super::{
 
 /// What a name before a colon is
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Name {
+pub(super) enum Name {
     Field(Field),
     Has,
     Type,
@@ -34,7 +34,7 @@ enum Name {
 
 impl Name {
     /// The name, ignoring ASCII case
-    fn parse(name: &str) -> Option<Self> {
+    pub(super) fn parse(name: &str) -> Option<Self> {
         if let Some(field) = Field::from_name(name) {
             Some(Self::Field(field))
         } else if name.eq_ignore_ascii_case("has") {
@@ -594,14 +594,10 @@ fn class_test(op: Op, value: &str, at_end: bool) -> Result<Test, ProblemKind> {
     if let Some(class) = Class::from_name(value) {
         return Ok(Test::Class(class));
     }
-    let names = Class::ALL.iter().map(|class| class.name()).chain([
-        "demo",
-        "heavyweapons",
-        "hwg",
-        "engi",
-        "engie",
-    ]);
-    // Folded, as `Class::from_name` reads it, so that `Méd` is on its way to `Médic`
+    let names = Class::ALL
+        .iter()
+        .flat_map(|class| std::iter::once(class.name()).chain(class.aliases().iter().copied()));
+    // Folded, as `Class::from_name` reads it, so that `Médi` is on its way to `Médic`
     if at_end && being_typed(&fold(value), names) {
         Err(ProblemKind::Incomplete)
     } else {

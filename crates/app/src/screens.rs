@@ -30,11 +30,21 @@ use std::time::{Duration, Instant};
 use fragbook_core::{Progress, library::Listing};
 
 use crate::{
+    clip::{self, ClipState, ClipStatus},
     progress::AnalysisPause,
     rcon_monitor::RconStatus,
     request::{Reply, Request},
     settings::{DemoDir, Imported, Settings, SettingsChange},
 };
+
+impl Context {
+    /// Whether TF2 can be sent commands of the user's over RCON: it's connected, and no clip
+    /// records, which they'd take TF2 off
+    #[must_use]
+    pub fn rcon_free(&self) -> bool {
+        self.rcon.is_connected() && !self.clip.state.is_running()
+    }
+}
 
 /// What every page sees of the app's state
 #[derive(Clone, Debug)]
@@ -48,6 +58,8 @@ pub struct Context {
     /// Whether a scan has ended since the folders last changed: until then, folders without
     /// demos may only not have been scanned yet
     pub scanned: bool,
+    /// The clip that's recording, or was last
+    pub clip: ClipStatus,
 }
 
 /// How long a folder must stay unchanged before it's scanned, so that a demo being copied or a
@@ -120,6 +132,8 @@ pub enum UiEffect {
     SetSearchText { text: String, caret: usize },
     /// Shows a short message that needs no answer, such as why a demo didn't play
     Notify(String),
+    /// Says that a clip was saved at this path, offering to show it in its folder
+    ClipSaved(String),
 }
 
 /// What [`App::update`] returns for a UI to carry out
@@ -161,6 +175,8 @@ pub enum Msg {
     /// The settings changed, here or in another instance of the app
     Settings(Settings),
     RconStatus(RconStatus),
+    /// The clip recording changed
+    Clip(ClipStatus),
     /// The pause of background analysis that the backend confirmed
     Pause(Option<AnalysisPause>),
     Progress(Progress),
@@ -222,6 +238,8 @@ pub struct App {
     starting: bool,
     /// DemoMan's settings, while the first launch asks whether to import them
     first_launch: Option<FirstLaunch>,
+    /// The last recording whose end was told
+    clip_told: u64,
 }
 
 impl App {
@@ -247,6 +265,7 @@ impl App {
             scan_again: false,
             starting: true,
             first_launch: None,
+            clip_told: 0,
         };
         let mut effects = Vec::new();
 
@@ -395,6 +414,7 @@ impl App {
                 self.context_changed(now, &mut effects);
             }
             Msg::RconStatus(status) => self.context.rcon = status,
+            Msg::Clip(status) => self.clip_changed(status, &mut effects),
             Msg::Pause(pause) => {
                 self.context.pause = pause;
                 self.context_changed(now, &mut effects);
@@ -587,6 +607,24 @@ impl App {
         });
     }
 
+    /// Takes in the clip's status, telling how a recording ended once: the page that asked for it
+    /// may have closed since
+    fn clip_changed(&mut self, status: ClipStatus, effects: &mut Vec<Effect>) {
+        if status.state.is_finished() && status.generation > self.clip_told {
+            self.clip_told = status.generation;
+            let told = match &status.state {
+                ClipState::Saved(path) => Some(UiEffect::ClipSaved(path.clone())),
+                ClipState::Failed(error) => Some(UiEffect::Notify(clip::failure_text(error))),
+                _ => None,
+            };
+            effects.extend(told.map(|effect| Effect::Ui {
+                target: Target::App,
+                effect,
+            }));
+        }
+        self.context.clip = status;
+    }
+
     fn context_changed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.broadcast(now, effects, |_id, page, context| match page {
             Page::Library(library) => library.context_changed(context, now),
@@ -677,6 +715,7 @@ pub(crate) mod tests {
             progress: Progress::default(),
             scanning: false,
             scanned: true,
+            clip: crate::clip::ClipStatus::default(),
         }
     }
 
@@ -783,6 +822,7 @@ pub(crate) mod tests {
         let now = Instant::now();
         let start = Context {
             scanned: false,
+            clip: crate::clip::ClipStatus::default(),
             ..context()
         };
         let scanned = Msg::Reply(Target::App, Reply::Scanned(Ok(())));
@@ -976,5 +1016,47 @@ pub(crate) mod tests {
 
         assert_eq!(app.pages().len(), 1);
         assert!(app.page(details).is_none());
+    }
+
+    /// The app tells how a recording ended, once, whichever page asked for it
+    #[test]
+    fn test_a_clips_end_is_told_once() {
+        use super::UiEffect;
+        use crate::clip::{ClipState, ClipStatus};
+
+        let now = Instant::now();
+        let (mut app, _effects) = App::new(context(), None, None, now);
+        let status = |generation, state| {
+            Msg::Clip(ClipStatus {
+                generation,
+                demo: "/demos/a.dem".into(),
+                state,
+                slow_in_background: false,
+            })
+        };
+        let told = |effects: Vec<Effect>| -> Vec<UiEffect> {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Ui { effect, .. } => Some(effect),
+                    Effect::Request { .. } => None,
+                })
+                .collect()
+        };
+        assert_eq!(told(app.update(status(1, ClipState::Starting), now)), []);
+        assert!(app.context().clip.state.is_running());
+        let saved = ClipState::Saved("/videos/a-1.mp4".into());
+        assert_eq!(
+            told(app.update(status(1, saved.clone()), now)),
+            [UiEffect::ClipSaved("/videos/a-1.mp4".into())]
+        );
+        assert_eq!(told(app.update(status(1, saved), now)), []);
+        assert_eq!(
+            told(app.update(status(2, ClipState::Failed("TF2 quit".into())), now)),
+            [UiEffect::Notify(
+                "Could not record the clip: TF2 quit".into()
+            )]
+        );
+        assert_eq!(told(app.update(status(3, ClipState::Canceled), now)), []);
     }
 }

@@ -51,7 +51,8 @@ impl PlayOption {
         }
     }
 
-    /// Whether the option can run, given whether RCON is connected
+    /// Whether the option can run, given whether RCON is connected and free: not while a clip
+    /// records, as playing would take TF2 off the clip
     #[must_use]
     pub const fn is_available(self, connected: bool) -> bool {
         match self {
@@ -60,11 +61,18 @@ impl PlayOption {
         }
     }
 
-    /// Why the option can't run, for a tooltip, if it can't
+    /// Why the option can't run, for a tooltip, if it can't, given whether RCON is connected and
+    /// a clip records
     #[must_use]
-    pub const fn unavailable_reason(self, connected: bool) -> Option<&'static str> {
-        if self.is_available(connected) {
+    pub const fn unavailable_reason(
+        self,
+        connected: bool,
+        recording: bool,
+    ) -> Option<&'static str> {
+        if self.is_available(connected && !recording) {
             None
+        } else if connected {
+            Some("A clip is being recorded")
         } else {
             Some("RCON connection required")
         }

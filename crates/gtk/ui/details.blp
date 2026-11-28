@@ -224,27 +224,56 @@ template $FragbookDetailsPage: Adw.NavigationPage {
                   valign: start;
                 }
 
+                // Beside the play button, rather than under it, so that the page's height stays
+                // the same while a clip records
                 Gtk.Box {
-                  halign: start;
+                  spacing: 12;
 
-                  styles [
-                    "linked",
-                  ]
-
-                  Gtk.Button play {
-                    child: Adw.ButtonContent play_content {};
+                  Gtk.Box {
+                    halign: start;
 
                     styles [
-                      "suggested-action",
+                      "linked",
                     ]
+
+                    Gtk.Button play {
+                      child: Adw.ButtonContent play_content {};
+
+                      styles [
+                        "suggested-action",
+                      ]
+                    }
+
+                    Gtk.MenuButton play_menu {
+                      tooltip-text: "Play Options";
+
+                      styles [
+                        "suggested-action",
+                      ]
+                    }
                   }
 
-                  Gtk.MenuButton play_menu {
-                    tooltip-text: "Play Options";
+                  // While a clip of the demo records
+                  Gtk.Box clip_progress {
+                    visible: false;
+                    spacing: 6;
 
-                    styles [
-                      "suggested-action",
-                    ]
+                    Gtk.Image clip_hint {
+                      icon-name: "dialog-warning-symbolic";
+                      visible: false;
+                    }
+
+                    Gtk.Label clip_label {
+                      ellipsize: end;
+                      xalign: 0;
+                    }
+
+                    Gtk.Button {
+                      label: "_Cancel";
+                      use-underline: true;
+                      tooltip-text: "Cancel the Clip";
+                      action-name: "details.cancel-clip";
+                    }
                   }
                 }
 

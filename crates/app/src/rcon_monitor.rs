@@ -64,6 +64,17 @@ pub(crate) trait Tf2: Send + Sync + 'static {
     ) -> impl Future<Output = Result<String, String>> + Send;
 }
 
+/// One TF2, shared: the monitor's and the clip recordings'
+impl<T: Tf2> Tf2 for std::sync::Arc<T> {
+    fn send(
+        &self,
+        command: &str,
+        password: &str,
+    ) -> impl Future<Output = Result<String, String>> + Send {
+        (**self).send(command, password)
+    }
+}
+
 /// TF2 over RCON, on this machine
 pub(crate) struct Rcon;
 

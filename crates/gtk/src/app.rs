@@ -94,6 +94,8 @@ pub fn main() -> ExitCode {
         }
     });
 
+    quit_on_signals(&gtk_app);
+
     // GApplication would refuse the file argument, which clap has read
     let program = std::env::args().next().unwrap_or_default();
     let code = gtk_app.run_with_args(&[program]);
@@ -146,6 +148,30 @@ fn start_services() -> Result<Services, String> {
     .map_err(|error| error.to_string())
 }
 
+/// Quits on `SIGTERM`, `SIGINT` and `SIGHUP` as on closing the window, so that `main` drops the
+/// services: a clip recording then lets TF2 go, rather than leave that to its guard
+fn quit_on_signals(gtk_app: &adw::Application) {
+    // Linux's numbers: the app is Linux's only
+    const SIGHUP: i32 = 1;
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    for signal in [SIGHUP, SIGINT, SIGTERM] {
+        let gtk_app = gtk_app.downgrade();
+        glib_unix::unix_signal_add_local(signal, move || {
+            if let Some(gtk_app) = gtk_app.upgrade() {
+                log::info!("Quitting on signal {signal}");
+                // The window keeps its size as it closes
+                for window in gtk_app.windows() {
+                    window.close();
+                }
+                gtk_app.quit();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+}
+
 fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<String>, state: &State) {
     let (sender, receiver) = async_channel::unbounded();
 
@@ -158,6 +184,7 @@ fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<Strin
     library.borrow_and_update();
     let mut plays = services.plays_revision();
     plays.borrow_and_update();
+    let mut clip = services.clip_status();
     let context = Context {
         settings: settings.borrow_and_update().clone(),
         rcon: rcon.borrow_and_update().clone(),
@@ -165,12 +192,14 @@ fn start(gtk_app: &adw::Application, services: &Rc<Services>, file: Option<Strin
         progress: *progress.borrow_and_update(),
         scanning: false,
         scanned: false,
+        clip: clip.borrow_and_update().clone(),
     };
     let first_launch = services.is_first_launch().then(find_first_launch);
     let (app, effects) = screens::App::new(context, file, first_launch, Instant::now());
 
     forward(services, settings, &sender, Msg::Settings);
     forward(services, rcon, &sender, Msg::RconStatus);
+    forward(services, clip, &sender, Msg::Clip);
     forward(services, pause, &sender, Msg::Pause);
     forward(services, progress, &sender, Msg::Progress);
     forward(services, library, &sender, |_revision| Msg::LibraryChanged);

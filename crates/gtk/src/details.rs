@@ -9,7 +9,7 @@ use fragbook_app::{
     play::{self, PlayOption, PlayState},
     screens::{
         Context, Msg as AppMsg, PageId, PageMsg,
-        details::{BookmarkDialog, Details, DetailsDialog, Msg, Tab},
+        details::{BookmarkDialog, ClipDialog, ClipFrom, Details, DetailsDialog, Msg, Tab},
         dialogs as dialog_model,
     },
 };
@@ -84,6 +84,12 @@ mod imp {
         pub play_content: gtk::TemplateChild<adw::ButtonContent>,
         #[template_child]
         pub play_menu: gtk::TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub clip_progress: gtk::TemplateChild<gtk::Box>,
+        #[template_child]
+        pub clip_hint: gtk::TemplateChild<gtk::Image>,
+        #[template_child]
+        pub clip_label: gtk::TemplateChild<gtk::Label>,
         #[template_child]
         pub tabs: gtk::TemplateChild<adw::ViewStack>,
         #[template_child]
@@ -193,9 +199,21 @@ struct BookmarkView {
     error: gtk::Label,
 }
 
+struct ClipView {
+    alert: Alert,
+    start: adw::EntryRow,
+    end: adw::EntryRow,
+    start_error: gtk::Label,
+    end_error: gtk::Label,
+    length: gtk::Label,
+    follow_error: gtk::Label,
+    error: gtk::Label,
+}
+
 enum DialogView {
     Demo(DemoDialog),
     Bookmark(BookmarkView),
+    Clip(ClipView),
     DeleteBookmark(Alert),
 }
 
@@ -328,6 +346,7 @@ impl DetailsView {
         match self.dialog.take() {
             Some(DialogView::Demo(dialog)) => dialogs::close(&dialog),
             Some(DialogView::Bookmark(view)) => view.alert.force_close(),
+            Some(DialogView::Clip(view)) => view.alert.force_close(),
             Some(DialogView::DeleteBookmark(alert)) => alert.force_close(),
             None => {}
         }
@@ -368,9 +387,29 @@ impl DetailsView {
                 .lookup_action(name)
                 .and_downcast::<gio::SimpleAction>()
             {
-                action.set_enabled(details.can_rename_or_delete());
+                action.set_enabled(
+                    details.can_rename_or_delete() && !context.clip.is_recording(details.path()),
+                );
             }
         }
+        if let Some(action) = self
+            .actions
+            .lookup_action("cancel-clip")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(context.clip.state.can_cancel());
+        }
+        let can_record = details.can_record_clip(context);
+        for name in ["record-clip", "record-clip-event", "record-clip-highlight"] {
+            if let Some(action) = self
+                .actions
+                .lookup_action(name)
+                .and_downcast::<gio::SimpleAction>()
+            {
+                action.set_enabled(can_record);
+            }
+        }
+        self.render_clip(details, context);
 
         self.rendering.during(|| {
             if imp.tabs.visible_child_name().as_deref() != Some(tab_name(details.tab())) {
@@ -392,6 +431,24 @@ impl DetailsView {
         self.render_play(details, context);
         self.render_tags(details);
         self.render_dialog(details, context);
+    }
+
+    /// The recording of the demo's clip, while one runs
+    fn render_clip(&self, details: &Details, context: &Context) {
+        let imp = self.page.imp();
+        let status = &context.clip;
+        let text = status
+            .is_recording(details.path())
+            .then(|| status.progress_text())
+            .flatten();
+        imp.clip_progress.set_visible(text.is_some());
+        if let Some(text) = text
+            && imp.clip_label.label() != text
+        {
+            imp.clip_label.set_label(&text);
+        }
+        imp.clip_hint.set_visible(status.hint().is_some());
+        imp.clip_hint.set_tooltip_text(status.hint());
     }
 
     fn render_demo(&self, demo: &Demo) {
@@ -482,6 +539,15 @@ impl DetailsView {
                 }
             };
             row.add_prefix(&prefix);
+            let record = gtk::Button::builder()
+                .icon_name("media-record-symbolic")
+                .tooltip_text("Record Clip…")
+                .valign(gtk::Align::Center)
+                .action_name("details.record-clip-event")
+                .action_target(&index.to_variant())
+                .css_classes(["flat"])
+                .build();
+            row.add_suffix(&record);
             if bookmarks::can_edit(event) {
                 let edit = gtk::Button::builder()
                     .icon_name("document-edit-symbolic")
@@ -523,7 +589,8 @@ impl DetailsView {
     fn render_play(&self, details: &Details, context: &Context) {
         let imp = self.page.imp();
         let preferred = context.settings.preferred_play_option;
-        let connected = context.rcon.is_connected();
+        let connected = context.rcon_free();
+        let recording = context.clip.state.is_running();
         let button = details.play_button();
         self.preferred.set(preferred);
 
@@ -541,7 +608,7 @@ impl DetailsView {
         imp.play
             .set_sensitive(button.is_enabled(preferred, connected));
         imp.play
-            .set_tooltip_text(preferred.unavailable_reason(connected));
+            .set_tooltip_text(preferred.unavailable_reason(context.rcon.is_connected(), recording));
         // Gray while the option can't run, as DemoMan's, rather than a faded blue; the menu
         // beside it stays blue, as its option can
         if preferred.is_available(connected) {
@@ -574,6 +641,9 @@ impl DetailsView {
             marks.append(Some("Mark as _Unplayed"), Some("details.mark-unplayed"));
         }
         menu.append_section(None, &marks);
+        let clips = gio::Menu::new();
+        clips.append(Some("_Record Clip…"), Some("details.record-clip"));
+        menu.append_section(None, &clips);
         imp.play_menu.set_menu_model(Some(&menu));
         imp.play_menu.set_sensitive(button.is_menu_enabled());
     }
@@ -643,6 +713,7 @@ impl DetailsView {
                     Some(DialogView::Bookmark(_)),
                     Some(DetailsDialog::Bookmark(_))
                 )
+                | (Some(DialogView::Clip(_)), Some(DetailsDialog::Clip(_)))
                 | (
                     Some(DialogView::DeleteBookmark(_)),
                     Some(DetailsDialog::DeleteBookmark { .. })
@@ -673,6 +744,18 @@ impl DetailsView {
                 }
                 if let Some(DialogView::Bookmark(view)) = &self.dialog {
                     render_bookmark(view, dialog, num_ticks, details.is_writing());
+                }
+            }
+            Some(DetailsDialog::Clip(dialog)) => {
+                if self.dialog.is_none()
+                    && let Some(Ok(summary)) = details.summary()
+                {
+                    self.dialog = Some(DialogView::Clip(self.clip_view(dialog, summary, &parent)));
+                }
+                if let (Some(DialogView::Clip(view)), Some(Ok(summary))) =
+                    (&self.dialog, details.summary())
+                {
+                    render_clip_dialog(view, dialog, summary);
                 }
             }
             Some(DetailsDialog::DeleteBookmark {
@@ -751,6 +834,125 @@ impl DetailsView {
             error,
         }
     }
+}
+
+impl DetailsView {
+    fn clip_view(
+        &self,
+        dialog: &ClipDialog,
+        summary: &GameSummary,
+        parent: &gtk::Widget,
+    ) -> ClipView {
+        let alert = dialogs::alert(
+            "Record Clip",
+            "TF2 plays the demo and records the clip, at 60 frames a second in its window's size, \
+             to your Videos folder. It runs slower than the demo while it records.",
+            "_Record",
+            Appearance::Suggested,
+            &self.send_dialog,
+        );
+        let entry = |title: &str, text: &str, msg: fn(String) -> Msg| {
+            let row = adw::EntryRow::builder()
+                .title(title)
+                .text(text)
+                .input_purpose(gtk::InputPurpose::Digits)
+                .activates_default(true)
+                .build();
+            let send = Rc::clone(&self.send);
+            row.connect_changed(move |entry| send(msg(entry.text().into())));
+            row
+        };
+        let start = entry("Start tick", dialog.start(), Msg::ClipStart);
+        let end = entry("End tick", dialog.end(), Msg::ClipEnd);
+
+        let (start_error, end_error, error) = (
+            dialogs::error_label(),
+            dialogs::error_label(),
+            dialogs::error_label(),
+        );
+        for (row, row_error) in [(&start, &start_error), (&end, &end_error)] {
+            let list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .css_classes(["boxed-list"])
+                .build();
+            list.append(row);
+            alert.extra().append(&list);
+            alert.extra().append(row_error);
+        }
+        let length = gtk::Label::builder()
+            .xalign(0.0)
+            .css_classes(["dim-label"])
+            .build();
+        alert.extra().append(&length);
+
+        // A SourceTV demo's camera goes wherever SourceTV's did, so its clip can follow a player
+        let follow_error = dialogs::error_label();
+        if summary.is_stv {
+            let players = fragbook_app::clip::followable(summary);
+            let mut names = vec!["SourceTV's camera".to_owned()];
+            names.extend(players.iter().map(|(_, name)| name.clone()));
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let row = adw::ComboRow::builder()
+                .title("Follow")
+                .model(&gtk::StringList::new(&names))
+                .use_subtitle(false)
+                .build();
+            let shown = dialog
+                .follow()
+                .and_then(|follow| players.iter().position(|(id, _)| *id == follow))
+                .map_or(0, |index| index + 1);
+            row.set_selected(u32::try_from(shown).unwrap_or(0));
+            row.connect_selected_notify({
+                let send = Rc::clone(&self.send);
+                move |row| {
+                    let follow = usize::try_from(row.selected())
+                        .ok()
+                        .and_then(|index| index.checked_sub(1))
+                        .and_then(|index| players.get(index))
+                        .map(|(id, _)| *id);
+                    send(Msg::ClipFollow(follow));
+                }
+            });
+            let list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .css_classes(["boxed-list"])
+                .build();
+            list.append(&row);
+            alert.extra().append(&list);
+            alert.extra().append(&follow_error);
+        }
+        alert.extra().append(&error);
+        alert.present(Some(parent));
+
+        ClipView {
+            alert,
+            start,
+            end,
+            start_error,
+            end_error,
+            length,
+            follow_error,
+            error,
+        }
+    }
+}
+
+fn render_clip_dialog(view: &ClipView, dialog: &ClipDialog, summary: &GameSummary) {
+    if view.start.text() != dialog.start() {
+        view.start.set_text(dialog.start());
+    }
+    if view.end.text() != dialog.end() {
+        view.end.set_text(dialog.end());
+    }
+    let errors = dialog.field_errors(summary);
+    dialogs::show_error(&view.start_error, errors.start);
+    dialogs::show_error(&view.end_error, errors.end);
+    dialogs::show_error(&view.follow_error, dialog.follow_error(summary));
+    dialogs::show_error(&view.error, dialog.error());
+    let length = dialog.length(summary).unwrap_or_default();
+    view.length.set_label(&length);
+    view.length.set_visible(!length.is_empty());
+    view.alert.set_confirm_enabled(dialog.can_record(summary));
 }
 
 fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32, writing: bool) {
@@ -873,6 +1075,8 @@ fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) -> gio::SimpleActionG
         ("add-bookmark", Msg::AddBookmark),
         ("mark-played", Msg::MarkPlayed(true)),
         ("mark-unplayed", Msg::MarkPlayed(false)),
+        ("record-clip", Msg::RecordClip(None)),
+        ("cancel-clip", Msg::CancelClip),
     ] {
         let action = gio::SimpleAction::new(name, None);
         let send = Rc::clone(send);
@@ -880,9 +1084,15 @@ fn add_actions(page: &DetailsPage, send: &Rc<dyn Fn(Msg)>) -> gio::SimpleActionG
         actions.add_action(&action);
     }
 
-    let with_index: [(&str, WithIndex); 2] = [
+    let with_index: [(&str, WithIndex); 4] = [
         ("edit-bookmark", Msg::EditBookmark),
         ("delete-bookmark", Msg::DeleteBookmark),
+        ("record-clip-event", |index| {
+            Msg::RecordClip(Some(ClipFrom::Event(index)))
+        }),
+        ("record-clip-highlight", |index| {
+            Msg::RecordClip(Some(ClipFrom::Highlight(index)))
+        }),
     ];
     for (name, msg) in with_index {
         let action = gio::SimpleAction::new(name, Some(glib::VariantTy::UINT32));

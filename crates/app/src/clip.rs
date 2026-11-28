@@ -1,0 +1,459 @@
+//! Recording a clip of a demo to an MP4 (`fragbook_core::clip`, on Linux): the clip's default
+//! range around what it starts from, the dialog's checks, and how a recording is going, as the
+//! pages show it
+//!
+//! A recording's status goes through a watch from the services, not a reply, so that a page
+//! closed meanwhile doesn't lose how it ended: the app tells of the end itself.
+
+use fragbook_core::demo::analyzer::{GameSummary, Highlight, UserId, tick_seconds};
+
+/// The frame rate clips are recorded at
+pub const FPS: u32 = 60;
+
+/// The most frames a clip can have
+pub const MAX_FRAMES: u32 = 9_999;
+
+/// How far before the demo's last tick a clip ends: TF2 may stop a demo before it runs the
+/// `.vdm`'s actions of its last ticks, as it handles the demo's end as soon as it's next (to be
+/// checked by hand), which would leave the clip's end commands unrun
+pub const END_MARGIN: u32 = 3;
+
+/// The last tick a clip of a demo that plays to `last_tick` can end at
+#[must_use]
+pub const fn playable_end(last_tick: u32) -> u32 {
+    last_tick.saturating_sub(END_MARGIN)
+}
+
+/// What a clip starts from, which decides how much it takes in before and after its tick
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Around {
+    /// A kill: 5 s before it, to see it coming, and 3 s after
+    Kill,
+    /// A bookmark, a killstreak or another highlight: 10 s before, as TF2 bookmarks after the
+    /// play, and 2 s after
+    Moment,
+}
+
+/// The earliest tick a clip can start at, 4 s into the demo: the `.vdm` skips to 2 s before the
+/// clip, and the movie starts once that's over. One from the demo's start began while TF2 still
+/// loaded the map, and came out short. As `fragbook_core::clip::earliest_start`, which is Linux's
+/// only.
+#[must_use]
+pub fn earliest_start(interval_per_tick: f32) -> u32 {
+    seconds_to_ticks(2.0, interval_per_tick).saturating_mul(2)
+}
+
+/// The ticks of a clip around `tick`, kept to the demo as it plays, which ends at `last_tick`, and
+/// starting no earlier than [`earliest_start`]
+#[must_use]
+pub fn default_range(
+    tick: u32,
+    around: Around,
+    last_tick: u32,
+    interval_per_tick: f32,
+) -> (u32, u32) {
+    let (before, after) = match around {
+        Around::Kill => (5.0, 3.0),
+        Around::Moment => (10.0, 2.0),
+    };
+    let ticks = |seconds: f64| seconds_to_ticks(seconds, interval_per_tick);
+    let last_tick = playable_end(last_tick);
+    let tick = tick.min(last_tick);
+    let start = tick
+        .saturating_sub(ticks(before))
+        .max(earliest_start(interval_per_tick));
+    let mut end = tick.saturating_add(ticks(after)).min(last_tick);
+    // Something before the earliest start: as long a clip from there
+    if end <= start {
+        end = start.saturating_add(ticks(before + after)).min(last_tick);
+    }
+    (start.min(end), end)
+}
+
+/// The ticks of a clip of the demo's first 10 seconds it can record, from [`earliest_start`], for
+/// a clip from nothing in particular
+#[must_use]
+pub fn opening_range(last_tick: u32, interval_per_tick: f32) -> (u32, u32) {
+    let last_tick = playable_end(last_tick);
+    let start = earliest_start(interval_per_tick);
+    let end = start
+        .saturating_add(seconds_to_ticks(10.0, interval_per_tick))
+        .min(last_tick);
+    (start.min(end), end)
+}
+
+fn seconds_to_ticks(seconds: f64, interval_per_tick: f32) -> u32 {
+    let tick = tick_seconds(interval_per_tick);
+    if tick <= 0.0 {
+        return 0;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to u32's range"
+    )]
+    let ticks = (seconds / tick).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+    ticks
+}
+
+/// The frames a clip of ticks `start` to `end` has
+#[must_use]
+pub fn frames(start: u32, end: u32, interval_per_tick: f32) -> u32 {
+    let seconds = f64::from(end.saturating_sub(start)) * tick_seconds(interval_per_tick);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to u32's range"
+    )]
+    let frames = (seconds * f64::from(FPS))
+        .round()
+        .clamp(0.0, f64::from(u32::MAX)) as u32;
+    frames
+}
+
+/// What's wrong with a clip's fields, for a demo that plays to `last_tick`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldErrors {
+    pub start: Option<&'static str>,
+    pub end: Option<&'static str>,
+}
+
+impl FieldErrors {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.start.is_none() && self.end.is_none()
+    }
+}
+
+fn parse_tick(text: &str) -> Result<u32, &'static str> {
+    text.trim()
+        .parse()
+        .map_err(|_error| "The tick must be a whole number")
+}
+
+/// Checks a clip's start and end ticks, as typed, against the demo, which plays to `last_tick`
+///
+/// # Errors
+/// What's wrong with each field
+pub fn validate(
+    start: &str,
+    end: &str,
+    last_tick: u32,
+    interval_per_tick: f32,
+) -> Result<(u32, u32), FieldErrors> {
+    let last_tick = playable_end(last_tick);
+    let earliest = earliest_start(interval_per_tick);
+    let start = parse_tick(start).and_then(|start| {
+        if start >= last_tick {
+            Err("The demo ends before this")
+        } else if start < earliest {
+            Err("Clips start 4 s into the demo at the earliest, once TF2 has loaded it")
+        } else {
+            Ok(start)
+        }
+    });
+    let end = parse_tick(end).and_then(|end| {
+        if end > last_tick {
+            Err("The demo ends before this")
+        } else {
+            Ok(end)
+        }
+    });
+    match (start, end) {
+        (Ok(start), Ok(end)) => {
+            let error = if end <= start {
+                Some("The clip must end after it starts")
+            } else if frames(start, end, interval_per_tick) > MAX_FRAMES {
+                Some("The clip can be at most 2 minutes 46 seconds long")
+            } else {
+                None
+            };
+            match error {
+                Some(error) => Err(FieldErrors {
+                    start: None,
+                    end: Some(error),
+                }),
+                None => Ok((start, end)),
+            }
+        }
+        (start, end) => Err(FieldErrors {
+            start: start.err(),
+            end: end.err(),
+        }),
+    }
+}
+
+/// Whether TF2 can be told to follow the player named `name`: it takes a name in quotes, which a
+/// `"` would end and a line break split, and a `;` may end the command even there. As
+/// `fragbook_core::clip::can_follow`, which is Linux's only.
+#[must_use]
+pub fn can_follow(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 128 && !name.contains(['"', ';', '\n', '\r'])
+}
+
+/// The name the player `user_id` had at `tick`: their first, as each name change up to then
+/// left it
+#[must_use]
+pub fn name_at(summary: &GameSummary, user_id: UserId, tick: u32) -> Option<String> {
+    let player = summary
+        .players
+        .iter()
+        .find(|player| player.user_id == user_id)?;
+    let mut name = player.names.first().unwrap_or(&player.name).clone();
+    for highlight in &summary.highlights {
+        if u32::from(highlight.tick) > tick {
+            break;
+        }
+        if let Highlight::NameChange { player, new, .. } = &highlight.event
+            && player.user_id == user_id
+        {
+            name.clone_from(new);
+        }
+    }
+    Some(name)
+}
+
+/// The players a SourceTV clip can follow, sorted by name: those who were on a team
+#[must_use]
+pub fn followable(summary: &GameSummary) -> Vec<(UserId, String)> {
+    let mut players: Vec<_> = summary
+        .players
+        .iter()
+        .filter(|player| player.time_on_team.iter().any(|&ticks| ticks > 0))
+        .map(|player| (player.user_id, player.name.clone()))
+        .collect();
+    players.sort_by_cached_key(|(_, name)| name.to_lowercase());
+    players
+}
+
+/// The length of a clip, as the dialog shows it: `8.0 s`
+#[must_use]
+pub fn length_text(start: u32, end: u32, interval_per_tick: f32) -> String {
+    let seconds = f64::from(end.saturating_sub(start)) * tick_seconds(interval_per_tick);
+    format!("{seconds:.1} s")
+}
+
+/// How a recording is going
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ClipState {
+    /// None has run
+    #[default]
+    Idle,
+    /// TF2 loads the demo and skips to the clip
+    Starting,
+    /// `frames` of the `expected` are in
+    Recording {
+        frames: u32,
+        expected: u32,
+    },
+    /// The clip is being made from the frames
+    Encoding,
+    /// Canceled, while TF2 is let go
+    Canceling,
+    /// The clip is at this path
+    Saved(String),
+    Canceled,
+    /// Why it failed
+    Failed(String),
+}
+
+impl ClipState {
+    /// Whether a recording runs
+    #[must_use]
+    pub const fn is_running(&self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Recording { .. } | Self::Encoding | Self::Canceling
+        )
+    }
+
+    /// Whether it can be canceled: it runs, and wasn't canceled already
+    #[must_use]
+    pub const fn can_cancel(&self) -> bool {
+        self.is_running() && !matches!(self, Self::Canceling)
+    }
+
+    /// Whether it has ended
+    #[must_use]
+    pub const fn is_finished(&self) -> bool {
+        matches!(self, Self::Saved(_) | Self::Canceled | Self::Failed(_))
+    }
+}
+
+/// The recording that runs, or ran last
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipStatus {
+    /// Goes up with each recording, so that the end of one is told once
+    pub generation: u64,
+    /// The demo it's of
+    pub demo: String,
+    pub state: ClipState,
+    /// Whether TF2 sleeps while unfocused (`engine_no_focus_sleep`), which slows a recording in
+    /// the background
+    pub slow_in_background: bool,
+}
+
+impl ClipStatus {
+    /// Whether a recording of the demo at `path` runs
+    #[must_use]
+    pub fn is_recording(&self, path: &str) -> bool {
+        self.state.is_running() && self.demo == path
+    }
+
+    /// What the demo's page says of the recording, while one runs
+    #[must_use]
+    pub fn progress_text(&self) -> Option<String> {
+        let text = match &self.state {
+            ClipState::Starting => "Skipping ahead…".into(),
+            ClipState::Recording { frames, expected } => {
+                let percent = u64::from(*frames) * 100 / u64::from((*expected).max(1));
+                format!("Recording… {}%", percent.min(100))
+            }
+            ClipState::Encoding => "Saving the clip…".into(),
+            ClipState::Canceling => "Canceling…".into(),
+            ClipState::Idle | ClipState::Saved(_) | ClipState::Canceled | ClipState::Failed(_) => {
+                return None;
+            }
+        };
+        Some(text)
+    }
+
+    /// The fraction recorded, for a progress bar
+    #[must_use]
+    pub fn fraction(&self) -> Option<f64> {
+        match self.state {
+            ClipState::Recording { frames, expected } => {
+                Some((f64::from(frames) / f64::from(expected.max(1))).min(1.0))
+            }
+            ClipState::Encoding => Some(1.0),
+            _ => None,
+        }
+    }
+
+    /// The hint shown while it records, if TF2 will be slow in the background
+    #[must_use]
+    pub const fn hint(&self) -> Option<&'static str> {
+        if self.slow_in_background && self.state.is_running() {
+            Some(
+                "TF2 records slowly while it isn't focused. Typing engine_no_focus_sleep 0 in its \
+                 console stops that.",
+            )
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a clip couldn't be recorded, as the toast says it
+#[must_use]
+pub fn failure_text(error: &str) -> String {
+    format!("Could not record the clip: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_range() {
+        // 66.67 ticks a second
+        assert_eq!(default_range(2000, Around::Kill, 9107, 0.015), (1667, 2200));
+        assert_eq!(
+            default_range(2000, Around::Moment, 9107, 0.015),
+            (1333, 2133)
+        );
+        // Kept to the demo
+        assert_eq!(default_range(100, Around::Kill, 9107, 0.015), (266, 300));
+        // Before the earliest start: a clip as long, from there
+        assert_eq!(default_range(30, Around::Kill, 9107, 0.015), (266, 799));
+        assert_eq!(default_range(9100, Around::Kill, 9107, 0.015), (8767, 9104));
+        // A tick past the end, as the header's can be
+        assert_eq!(
+            default_range(10_050, Around::Kill, 9107, 0.015),
+            (8771, 9104)
+        );
+        let (start, end) = default_range(0, Around::Kill, 0, 0.015);
+        assert!(start <= end);
+    }
+
+    #[test]
+    fn test_opening_range() {
+        assert_eq!(opening_range(9107, 0.015), (266, 933));
+        assert_eq!(earliest_start(0.015), 266);
+    }
+
+    #[test]
+    fn test_frames() {
+        assert_eq!(frames(312, 845, 0.015), 480);
+        assert_eq!(frames(845, 312, 0.015), 0);
+    }
+
+    #[test]
+    fn test_validate() {
+        assert_eq!(validate("312", " 845 ", 9107, 0.015), Ok((312, 845)));
+        // Short of the demo's last ticks
+        assert_eq!(validate("312", "9104", 9107, 0.015), Ok((312, 9104)));
+        assert!(validate("312", "9105", 9107, 0.015).is_err());
+        // 9,999 frames, the most
+        assert_eq!(validate("300", "11410", 20_000, 0.015), Ok((300, 11410)));
+        assert_eq!(
+            validate("265", "668", 9107, 0.015).unwrap_err().start,
+            Some("Clips start 4 s into the demo at the earliest, once TF2 has loaded it")
+        );
+        assert_eq!(
+            validate("300", "11500", 20_000, 0.015).map(|_| ()),
+            Err(FieldErrors {
+                start: None,
+                end: Some("The clip can be at most 2 minutes 46 seconds long"),
+            })
+        );
+        assert_eq!(
+            validate("845", "312", 9107, 0.015),
+            Err(FieldErrors {
+                start: None,
+                end: Some("The clip must end after it starts"),
+            })
+        );
+        assert_eq!(
+            validate("x", "9200", 9107, 0.015),
+            Err(FieldErrors {
+                start: Some("The tick must be a whole number"),
+                end: Some("The demo ends before this"),
+            })
+        );
+        assert_eq!(
+            validate("9107", "9107", 9107, 0.015).unwrap_err().start,
+            Some("The demo ends before this")
+        );
+        assert_eq!(length_text(312, 845, 0.015), "8.0 s");
+    }
+
+    #[test]
+    fn test_status_texts() {
+        let mut status = ClipStatus {
+            generation: 1,
+            demo: "/d/a.dem".into(),
+            state: ClipState::Starting,
+            slow_in_background: true,
+        };
+        assert!(status.is_recording("/d/a.dem"));
+        assert!(!status.is_recording("/d/b.dem"));
+        assert_eq!(status.progress_text().as_deref(), Some("Skipping ahead…"));
+        assert!(status.hint().is_some());
+        status.state = ClipState::Recording {
+            frames: 120,
+            expected: 480,
+        };
+        assert_eq!(status.progress_text().as_deref(), Some("Recording… 25%"));
+        assert_eq!(status.fraction(), Some(0.25));
+        assert!(status.state.can_cancel());
+        status.state = ClipState::Canceling;
+        assert_eq!(status.progress_text().as_deref(), Some("Canceling…"));
+        assert!(status.is_recording("/d/a.dem"));
+        assert!(!status.state.can_cancel());
+        status.state = ClipState::Saved("/v/a-1.mp4".into());
+        assert_eq!(status.progress_text(), None);
+        assert_eq!(status.hint(), None);
+        assert!(!status.is_recording("/d/a.dem"));
+    }
+}

@@ -105,7 +105,36 @@ pub enum Request {
     },
     /// Changes the settings
     Settings(SettingsChange),
+    /// Records ticks `start` to `end` of the demo at `path` to an MP4, in TF2 over RCON. The
+    /// recording's status comes through [`Services::clip_status`], the reply only tells whether
+    /// it started.
+    ///
+    /// [`Services::clip_status`]: crate::services::Services::clip_status
+    RecordClip {
+        path: String,
+        start: u32,
+        end: u32,
+        interval_per_tick: TickInterval,
+        /// Where the demo stops playing, from its parse
+        last_tick: u32,
+        /// The player a SourceTV demo's clip follows, by their name at its start
+        follow: Option<String>,
+    },
+    /// Cancels the recording that runs
+    CancelClip,
 }
+
+/// A demo's `interval_per_tick`, compared by its bits, so that requests can be compared
+#[derive(Clone, Copy, Debug)]
+pub struct TickInterval(pub f32);
+
+impl PartialEq for TickInterval {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for TickInterval {}
 
 /// What a [`Request`] returned. Errors are their messages, which the screens show.
 ///
@@ -175,6 +204,9 @@ pub enum Reply {
     },
     /// The settings after the change, or why it couldn't be saved
     Settings(Result<(), String>),
+    /// Whether the recording started: how it goes comes through the clip's status
+    ClipStarted(Result<(), String>),
+    ClipCanceled,
 }
 
 impl fmt::Debug for Reply {
@@ -310,6 +342,8 @@ impl fmt::Debug for Reply {
                 .field("result", result)
                 .finish(),
             Self::Settings(result) => f.debug_tuple("Settings").field(result).finish(),
+            Self::ClipStarted(result) => f.debug_tuple("ClipStarted").field(result).finish(),
+            Self::ClipCanceled => f.write_str("ClipCanceled"),
         }
     }
 }
@@ -337,7 +371,9 @@ impl Reply {
             | Self::PlayRecorded { .. }
             | Self::Marked { .. }
             | Self::PlayStats { .. }
-            | Self::Settings(_) => false,
+            | Self::Settings(_)
+            | Self::ClipStarted(_)
+            | Self::ClipCanceled => false,
         }
     }
 }
@@ -412,6 +448,8 @@ impl Request {
                 result: Err(error),
             },
             Self::Settings(_) => Reply::Settings(Err(error)),
+            Self::RecordClip { .. } => Reply::ClipStarted(Err(error)),
+            Self::CancelClip => Reply::ClipCanceled,
         }
     }
 }

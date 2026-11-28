@@ -30,10 +30,13 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod clip;
+
 use crate::{
     autocomplete::KnownValues,
     batch::Failure,
     bookmarks,
+    clip::ClipStatus,
     list::{Listed, ListedDemo},
     play,
     progress::AnalysisPause,
@@ -113,6 +116,7 @@ pub struct Services {
     plays: watch::Receiver<u64>,
     plays_in_flight: InFlight,
     rcon: rcon_monitor::Receivers,
+    clips: clip::Clips,
 }
 
 impl Services {
@@ -134,6 +138,7 @@ impl Services {
             plays_path,
             settings_path,
             rcon_monitor::Rcon,
+            system_clip_dirs(),
         )
     }
 
@@ -143,6 +148,7 @@ impl Services {
         plays_path: &Path,
         settings_path: PathBuf,
         tf2: impl rcon_monitor::Tf2,
+        clip_dirs: clip::ClipDirs,
     ) -> Result<Self, StartError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -169,15 +175,22 @@ impl Services {
         let plays = backend.plays_revision();
 
         let (settings_sender, settings_receiver) = watch::channel(settings.clone());
+        // The monitor's and the recordings' both
+        let tf2 = Arc::new(tf2);
         // Paused before it's enabled, so that no parse starts in between
         let paused_backend = Arc::clone(&backend);
         let rcon = rcon_monitor::start(
             runtime.handle(),
-            tf2,
+            Arc::clone(&tf2),
             settings_receiver.clone(),
             move |paused| paused_backend.set_background_analysis_paused(paused),
         );
         backend.set_background_analysis_enabled(settings.background_analysis);
+        let clips = clip::Clips::new(runtime.handle(), clip_dirs, clip::send_command(tf2));
+        let passwords = settings_receiver.clone();
+        clips.restore_on_connect(runtime.handle(), rcon.status.clone(), move || {
+            passwords.borrow().rcon_password.as_str().to_owned()
+        });
 
         let (settings_changes, changes) = mpsc::channel();
         let settings_writer = thread::Builder::new()
@@ -201,6 +214,7 @@ impl Services {
             plays,
             plays_in_flight: InFlight::default(),
             rcon,
+            clips,
         })
     }
 
@@ -285,6 +299,12 @@ impl Services {
         unchanged(&self.rcon.status)
     }
 
+    /// The clip that's recording, or was last
+    #[must_use]
+    pub fn clip_status(&self) -> watch::Receiver<ClipStatus> {
+        unchanged(&self.clips.status())
+    }
+
     /// Why background analysis is paused, if it is
     #[must_use]
     pub fn analysis_pause(&self) -> watch::Receiver<Option<AnalysisPause>> {
@@ -307,8 +327,16 @@ impl Services {
     }
 
     /// Plays the demo at `path` in TF2 over RCON, and records the play if TF2's answer says it
-    /// started
+    /// started. Not while a clip records.
     fn play_demo(&self, path: String) -> JoinHandle<Reply> {
+        // It would take TF2 off the clip
+        if self.clips.is_running() {
+            return self.spawn(std::future::ready(Reply::PlayDemo {
+                path,
+                played: Err("A clip is being recorded".into()),
+                recorded: None,
+            }));
+        }
         let answer = play::playdemo_command(&path)
             .map(|command| self.send_rcon_command(command))
             .map_err(|error| error.to_string());
@@ -423,6 +451,7 @@ impl Services {
                 })
             }
             Request::PlayDemo { path } => self.play_demo(path),
+            request @ (Request::RecordClip { .. } | Request::CancelClip) => self.run_clip(request),
             // Writes of the play history, which quitting waits for
             request @ (Request::RecordPlay { .. } | Request::MarkPlayed { .. }) => {
                 let in_flight = self.plays_in_flight.start();
@@ -445,6 +474,40 @@ impl Services {
                 })
             }
             request => self.spawn(run(Arc::clone(&self.backend), request)),
+        }
+    }
+}
+
+impl Services {
+    /// Records a clip, or cancels the recording
+    fn run_clip(&self, request: Request) -> JoinHandle<Reply> {
+        match request {
+            Request::RecordClip {
+                path,
+                start,
+                end,
+                interval_per_tick,
+                last_tick,
+                follow,
+            } => {
+                let password = self.settings.borrow().rcon_password.as_str().to_owned();
+                self.spawn(self.clips.record(
+                    clip::ClipRequest {
+                        path,
+                        start,
+                        end,
+                        interval_per_tick,
+                        last_tick,
+                        follow,
+                    },
+                    password,
+                ))
+            }
+            Request::CancelClip => {
+                self.clips.cancel();
+                self.spawn(std::future::ready(Reply::ClipCanceled))
+            }
+            request => self.spawn(std::future::ready(request.failed("not a clip request"))),
         }
     }
 }
@@ -553,7 +616,9 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
         | Request::KnownTags
         | Request::Rcon { .. }
         | Request::PlayDemo { .. }
-        | Request::Settings(_)) => request.failed("not a backend request"),
+        | Request::Settings(_)
+        | Request::RecordClip { .. }
+        | Request::CancelClip) => request.failed("not a backend request"),
     }
 }
 
@@ -663,10 +728,34 @@ fn write_settings(
     }
 }
 
+/// Where the recordings go: the folder in RAM, `~/Videos/Fragbook`, and the note in the data
+/// folder
+fn system_clip_dirs() -> clip::ClipDirs {
+    #[cfg(target_os = "linux")]
+    let (root, output) = (
+        fragbook_core::clip::root(),
+        fragbook_core::clip::output_dir(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (root, output) = (PathBuf::new(), None);
+    clip::ClipDirs {
+        root,
+        output,
+        note: fragbook_core::paths::data_dir()
+            .ok()
+            .map(|dir| dir.join("clip-restore.json")),
+        tf: None,
+    }
+}
+
 impl Drop for Services {
     /// Writes the settings changes and the plays recorded so far, but doesn't wait for the
     /// runtime's tasks: a parse for the details view can't be canceled
     fn drop(&mut self) {
+        // While the runtime runs: the recording lets TF2 go, sending the end commands over RCON
+        // with a short timeout
+        self.clips.quit();
+
         // A play is reported once it's written, but one whose report the app no longer waits
         // for may still be on its way, as one whose RCON answer hasn't come
         self.plays_in_flight.wait(PLAYS_AT_QUIT);
@@ -721,6 +810,12 @@ mod tests {
             &dir.path().join("plays.db"),
             dir.path().join("settings.json"),
             Closed,
+            super::clip::ClipDirs {
+                root: dir.path().join("clips"),
+                output: Some(dir.path().join("videos")),
+                note: Some(dir.path().join("clip-restore.json")),
+                tf: None,
+            },
         )
         .unwrap();
 

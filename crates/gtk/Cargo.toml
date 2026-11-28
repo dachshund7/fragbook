@@ -23,6 +23,8 @@ clap = { version = "4.5", features = ["derive"] }
 fragbook-app = { path = "../app" }
 fragbook-assets = { path = "../assets" }
 fragbook-core = { path = "../core" }
+# Quitting on SIGTERM, SIGINT and SIGHUP as on closing the window
+glib-unix = "0.22"
 gtk = { package = "gtk4", version = "0.11", features = ["gnome_46"] }
 log = "0.4"
 # The window's size, kept between launches

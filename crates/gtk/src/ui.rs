@@ -359,6 +359,26 @@ impl Ui {
                     .timeout(5)
                     .build(),
             ),
+            UiEffect::ClipSaved(path) => {
+                let toast = adw::Toast::builder()
+                    .title("Clip saved")
+                    .button_label("Show in Folder")
+                    .timeout(10)
+                    .build();
+                let weak = window.downgrade();
+                toast.connect_button_clicked(move |_toast| {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    gtk::FileLauncher::new(Some(&gio::File::for_path(&path)))
+                        .open_containing_folder(Some(&window), gio::Cancellable::NONE, |result| {
+                            if let Err(error) = result {
+                                log::error!("Could not show the clip in its folder: {error}");
+                            }
+                        });
+                });
+                window.toasts().add_toast(toast);
+            }
         }
     }
 

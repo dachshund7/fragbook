@@ -489,10 +489,13 @@ fn factory(
         let Some(row) = item.child().and_downcast::<gtk::Box>() else {
             return;
         };
-        let (Some(tick), Some(content)) = (
-            row.first_child().and_downcast::<gtk::Label>(),
-            row.last_child().and_downcast::<gtk::Box>(),
-        ) else {
+        // The tick, the segments, then the menu
+        let tick = row.first_child().and_downcast::<gtk::Label>();
+        let content = tick
+            .as_ref()
+            .and_then(WidgetExt::next_sibling)
+            .and_downcast::<gtk::Box>();
+        let (Some(tick), Some(content)) = (tick, content) else {
             return;
         };
 
@@ -559,6 +562,86 @@ fn row(item: &gtk::ListItem, summary: &Rc<RefCell<Option<Arc<GameSummary>>>>) ->
         .build();
     row.append(&tick);
     row.append(&content);
+    row.append(&row_menu(item));
+    add_context_menu(&row, item);
 
     row
+}
+
+/// The menu of the highlight `item` shows, if it shows one
+fn highlight_menu(item: &glib::WeakRef<gtk::ListItem>) -> Option<gio::Menu> {
+    let index = highlight_index(item.upgrade()?.item()?)?;
+    let menu = gio::Menu::new();
+    let record = gio::MenuItem::new(Some("_Record Clip…"), None);
+    record.set_action_and_target_value(
+        Some("details.record-clip-highlight"),
+        Some(&u32::try_from(index).ok()?.to_variant()),
+    );
+    menu.append_item(&record);
+    Some(menu)
+}
+
+/// The menu at the end of a row, made as it opens, as making it for each bind would cost a few
+/// milliseconds a row. The narrow layout's rows end past the page, as the list is as wide as its
+/// widest row, so the row's context menu has the same.
+fn row_menu(item: &gtk::ListItem) -> gtk::MenuButton {
+    let button = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text("Highlight Options")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    // Weak, as the item holds the row, which holds the button
+    let item = item.downgrade();
+    button.set_create_popup_func(move |button| {
+        button.set_menu_model(highlight_menu(&item).as_ref());
+    });
+    button
+}
+
+/// Opens the row's menu where it's right-clicked or long-pressed
+fn add_context_menu(row: &gtk::Box, item: &gtk::ListItem) {
+    let open = {
+        let row = row.downgrade();
+        let item = item.downgrade();
+        move |x: f64, y: f64| {
+            let (Some(row), Some(menu)) = (row.upgrade(), highlight_menu(&item)) else {
+                return;
+            };
+            let popover = gtk::PopoverMenu::from_model(Some(&menu));
+            popover.set_parent(&row);
+            popover.set_has_arrow(false);
+            popover.set_halign(gtk::Align::Start);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a point in the row, which is far smaller than i32's range"
+            )]
+            popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            // Made for each opening, and gone with it
+            popover.connect_closed(|popover| {
+                let popover = popover.clone();
+                glib::idle_add_local_once(move || popover.unparent());
+            });
+            popover.popup();
+        }
+    };
+
+    let click = gtk::GestureClick::builder()
+        .button(gtk::gdk::BUTTON_SECONDARY)
+        .build();
+    click.connect_pressed({
+        let open = open.clone();
+        move |gesture, _presses, x, y| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            open(x, y);
+        }
+    });
+    row.add_controller(click);
+
+    let press = gtk::GestureLongPress::builder().touch_only(true).build();
+    press.connect_pressed(move |gesture, x, y| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        open(x, y);
+    });
+    row.add_controller(press);
 }

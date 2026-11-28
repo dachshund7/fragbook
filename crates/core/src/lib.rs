@@ -5,6 +5,8 @@
 //! results are the types in [`demo`] and [`demo::analyzer`].
 
 pub mod backend;
+#[cfg(target_os = "linux")]
+pub mod clip;
 pub mod demo;
 pub mod library;
 pub mod logging;

@@ -549,7 +549,7 @@ mod tests {
         game_summaries::Claim,
         library::Library,
         parsed_demo_cache::ParsedDemoCache,
-        tests::{DEMO_AGE as OLD, SummariesFixture as Fixture},
+        tests::{DEMO_AGE as OLD, SummariesFixture as Fixture, eventually},
     };
 
     /// Queues the demos at `paths`, each modified that long ago
@@ -609,20 +609,6 @@ mod tests {
 
     fn queued(analysis: &BackgroundAnalysis) -> usize {
         analysis.shared.state().queue.len()
-    }
-
-    /// Waits up to 30 s for `condition`
-    fn eventually(condition: impl Fn() -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(30);
-
-        while Instant::now() < deadline {
-            if condition() {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        false
     }
 
     /// Dropping it ends its threads, which let go of what they shared, a parse in progress too

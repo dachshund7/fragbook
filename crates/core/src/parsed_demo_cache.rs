@@ -59,7 +59,7 @@ impl ParsedDemoCache {
 
     /// Version of the entry layout. Bump it whenever [`Entry`] changes, so that entries in an
     /// older layout are discarded.
-    const ENTRY_VERSION: u32 = 2;
+    const ENTRY_VERSION: u32 = 3;
 
     pub fn new(path: PathBuf) -> Self {
         Self {

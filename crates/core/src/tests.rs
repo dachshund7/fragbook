@@ -40,6 +40,20 @@ pub fn soon<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     }
 }
 
+/// Waits up to 30 s for `condition`
+pub fn eventually(condition: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+    while std::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    false
+}
+
 /// A search of `levels` players inside each other's terms, each of them any player with "player"
 /// in a name, with `beside` or the next, and the last with `inner`
 pub fn nested_players(levels: usize, beside: &str, inner: &str) -> String {

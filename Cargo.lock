@@ -565,6 +565,7 @@ dependencies = [
  "postcard",
  "rcon",
  "rusqlite",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",

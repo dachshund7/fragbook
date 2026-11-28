@@ -39,6 +39,8 @@ wyhash = "0.6.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# Recording clips: inotify, statvfs, poll and pidfds, without unsafe
+rustix = { version = "1.1", features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

@@ -1,0 +1,311 @@
+//! The game settings a recording reads over RCON, changes and puts back, and the note that keeps
+//! what to put back on disk, in case Fragbook or TF2 goes before it could
+
+use std::{io, path::Path};
+
+use serde::{Deserialize, Serialize};
+
+use super::vdm::{FPS, Restore};
+
+/// The command that reads the settings a recording needs
+pub const READ_COMMAND: &str = "host_framerate; snd_mute_losefocus; engine_no_focus_sleep; volume; spec_autodirector; \
+     cl_spec_carrieditems";
+
+/// The settings a recording needs, as TF2 has them
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    pub host_framerate: f32,
+    /// While it's 1, TF2 mutes its mixer as it loses focus, which the movie's sound is taken from
+    pub snd_mute_losefocus: f32,
+    /// The milliseconds an unfocused TF2 sleeps a frame (50 by default), which slows a recording
+    /// in the background
+    pub engine_no_focus_sleep: f32,
+    /// The game's volume, which is mixed into the movie's sound: the mux normalizes the sound,
+    /// rather than the recording setting it to 1, which would be heard loud, and stay if TF2 quit
+    pub volume: f32,
+    /// Whether SourceTV's director picks the camera's player, which a clip that follows one
+    /// turns off
+    pub spec_autodirector: f32,
+    /// Whether the spectator's view shows the panel of the player's items, which a clip hides
+    pub cl_spec_carrieditems: f32,
+}
+
+impl Settings {
+    /// Reads TF2's answer to [`READ_COMMAND`], or `None` if a setting is missing from it or isn't
+    /// a number
+    #[must_use]
+    pub fn parse(answer: &str) -> Option<Self> {
+        Some(Self {
+            host_framerate: value(answer, "host_framerate")?,
+            snd_mute_losefocus: value(answer, "snd_mute_losefocus")?,
+            engine_no_focus_sleep: value(answer, "engine_no_focus_sleep")?,
+            volume: value(answer, "volume")?,
+            spec_autodirector: value(answer, "spec_autodirector")?,
+            cl_spec_carrieditems: value(answer, "cl_spec_carrieditems")?,
+        })
+    }
+
+    /// Whether the movie's sound would be silence: TF2's volume is 0
+    #[must_use]
+    pub fn is_silent(&self) -> bool {
+        self.volume <= 0.0
+    }
+
+    /// The commands that make TF2 record sound while unfocused, if it doesn't: it mutes as it loses
+    /// focus while `snd_mute_losefocus` is 1, and only a focus change, or `snd_restart` with it at
+    /// 0, lifts that
+    #[must_use]
+    pub fn unmute_commands(&self) -> Option<&'static str> {
+        (self.snd_mute_losefocus != 0.0).then_some("snd_mute_losefocus 0; snd_restart")
+    }
+
+    /// What the end of a recording puts back, of one that follows a player if `follows`
+    #[must_use]
+    pub fn restore(&self, follows: bool) -> Restore {
+        Restore {
+            host_framerate: self.host_framerate,
+            snd_mute_losefocus: self.snd_mute_losefocus,
+            spec_autodirector: follows.then_some(self.spec_autodirector),
+            cl_spec_carrieditems: (self.cl_spec_carrieditems != 0.0)
+                .then_some(self.cl_spec_carrieditems),
+        }
+    }
+}
+
+/// The value of `name` in an answer that has a line like `"volume" = "0.09" ( def. "1.0" )`
+fn value(answer: &str, name: &str) -> Option<f32> {
+    answer.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix('"')?.strip_prefix(name)?;
+        let rest = rest.strip_prefix("\" = \"")?;
+        let (number, _) = rest.split_once('"')?;
+        number
+            .trim()
+            .parse()
+            .ok()
+            .filter(|value: &f32| value.is_finite())
+    })
+}
+
+/// What a recording changed, kept on disk from before the change until the settings are back
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    /// `host_framerate` before the recording, which the `.vdm` sets to [`FPS`]
+    pub host_framerate: f32,
+    /// `snd_mute_losefocus` before the recording, if the recording set it to 0
+    pub snd_mute_losefocus: Option<f32>,
+    /// `spec_autodirector` before the recording, if it followed a player, which sets it to 0. A
+    /// note of an earlier version has none.
+    #[serde(default)]
+    pub spec_autodirector: Option<f32>,
+    /// `cl_spec_carrieditems` before the recording, if it hid the panel. A note of an earlier
+    /// version has none.
+    #[serde(default)]
+    pub cl_spec_carrieditems: Option<f32>,
+}
+
+impl Note {
+    #[must_use]
+    /// What a recording with `settings` changes, of one that follows a player if `follows`
+    pub fn new(settings: &Settings, follows: bool) -> Self {
+        Self {
+            host_framerate: settings.host_framerate,
+            snd_mute_losefocus: settings
+                .unmute_commands()
+                .map(|_| settings.snd_mute_losefocus),
+            spec_autodirector: (follows && settings.spec_autodirector != 0.0)
+                .then_some(settings.spec_autodirector),
+            cl_spec_carrieditems: (settings.cl_spec_carrieditems != 0.0)
+                .then_some(settings.cl_spec_carrieditems),
+        }
+    }
+
+    /// The commands that put back what's still as the recording set it, by the settings TF2 has
+    /// now: what the user changed since stays
+    #[must_use]
+    #[expect(
+        clippy::float_cmp,
+        reason = "both are TF2's decimals as parsed, and 60 is exact"
+    )]
+    pub fn commands(&self, now: &Settings) -> Option<String> {
+        let mut commands = Vec::new();
+        #[expect(clippy::cast_precision_loss, reason = "60 is exact")]
+        let recording_rate = FPS as f32;
+        if now.host_framerate == recording_rate && self.host_framerate != recording_rate {
+            commands.push(format!("host_framerate {}", self.host_framerate));
+        }
+        if let Some(old) = self.snd_mute_losefocus
+            && now.snd_mute_losefocus == 0.0
+        {
+            commands.push(format!("snd_mute_losefocus {old}"));
+        }
+        if let Some(old) = self.spec_autodirector
+            && now.spec_autodirector == 0.0
+        {
+            commands.push(format!("spec_autodirector {old}"));
+        }
+        if let Some(old) = self.cl_spec_carrieditems
+            && now.cl_spec_carrieditems == 0.0
+        {
+            commands.push(format!("cl_spec_carrieditems {old}"));
+        }
+        (!commands.is_empty()).then(|| commands.join("; "))
+    }
+
+    /// Writes the note to `path`, synced, replacing one there
+    ///
+    /// # Errors
+    /// If it can't be written
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let json = serde_json::to_vec(self).map_err(io::Error::other)?;
+        crate::write_atomically(path, &json)
+    }
+
+    /// Reads the note at `path`, `None` if there's none
+    ///
+    /// # Errors
+    /// If it can't be read, or isn't a note
+    pub fn load(path: &Path) -> io::Result<Option<Self>> {
+        match std::fs::read(path) {
+            Ok(json) => serde_json::from_slice(&json)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ANSWER: &str = "\"host_framerate\" = \"0\"\n - Set to lock per-frame time elapse.\n\
+                          \"snd_mute_losefocus\" = \"1\" ( def. \"1\" )\n archive\n\
+                          \"engine_no_focus_sleep\" = \"50\" ( def. \"50\" )\n archive\n\
+                          \"volume\" = \"0.09\" ( def. \"1.0\" )\n archive\n\
+                          \"spec_autodirector\" = \"1\" ( def. \"1\" )\n\
+                          \"cl_spec_carrieditems\" = \"1\" ( def. \"1\" )\n archive\n";
+
+    #[test]
+    fn test_parse() {
+        let settings = Settings::parse(ANSWER).unwrap();
+        assert_eq!(
+            settings,
+            Settings {
+                host_framerate: 0.0,
+                snd_mute_losefocus: 1.0,
+                engine_no_focus_sleep: 50.0,
+                volume: 0.09,
+                spec_autodirector: 1.0,
+                cl_spec_carrieditems: 1.0,
+            }
+        );
+        assert_eq!(
+            settings.unmute_commands(),
+            Some("snd_mute_losefocus 0; snd_restart")
+        );
+    }
+
+    /// What doesn't parse refuses the recording, rather than putting RCON's text in the `.vdm`
+    #[test]
+    fn test_what_doesnt_parse() {
+        assert_eq!(Settings::parse(""), None);
+        assert_eq!(
+            Settings::parse(&ANSWER.replace("\"50\" (", "\"x; quit\" (")),
+            None
+        );
+        assert_eq!(
+            Settings::parse(&ANSWER.replace("\"0\"\n", "\"nan\"\n")),
+            None
+        );
+        // Another setting whose name starts with it
+        assert_eq!(
+            value("\"host_framerate_x\" = \"3\"", "host_framerate"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_note() {
+        let settings = Settings::parse(ANSWER).unwrap();
+        let note = Note::new(&settings, false);
+        assert_eq!(
+            note,
+            Note {
+                host_framerate: 0.0,
+                snd_mute_losefocus: Some(1.0),
+                spec_autodirector: None,
+                cl_spec_carrieditems: Some(1.0),
+            }
+        );
+
+        let as_set = Settings {
+            host_framerate: 60.0,
+            snd_mute_losefocus: 0.0,
+            engine_no_focus_sleep: 50.0,
+            volume: 1.0,
+            spec_autodirector: 0.0,
+            cl_spec_carrieditems: 0.0,
+        };
+        assert!(!as_set.is_silent());
+        assert!(
+            Settings {
+                volume: 0.0,
+                ..as_set
+            }
+            .is_silent()
+        );
+        assert_eq!(
+            note.commands(&as_set).as_deref(),
+            Some("host_framerate 0; snd_mute_losefocus 1; cl_spec_carrieditems 1")
+        );
+        // The user changed them since
+        let changed = Settings {
+            host_framerate: 30.0,
+            snd_mute_losefocus: 1.0,
+            cl_spec_carrieditems: 1.0,
+            ..as_set
+        };
+        assert_eq!(note.commands(&changed), None);
+        // A recording that didn't unmute leaves the setting be
+        let unmuted = Note::new(&as_set, false);
+        assert_eq!(unmuted.snd_mute_losefocus, None);
+
+        // One that followed a player turned the director off
+        let following = Note::new(&settings, true);
+        assert_eq!(following.spec_autodirector, Some(1.0));
+        assert_eq!(
+            following.commands(&as_set).as_deref(),
+            Some(
+                "host_framerate 0; snd_mute_losefocus 1; spec_autodirector 1; \
+                 cl_spec_carrieditems 1"
+            )
+        );
+        assert_eq!(settings.restore(true).spec_autodirector, Some(1.0));
+        assert_eq!(settings.restore(false).spec_autodirector, None);
+    }
+
+    /// A note of the version before, which had no director
+    #[test]
+    fn test_an_older_note() {
+        let note: Note =
+            serde_json::from_str(r#"{"host_framerate":0.0,"snd_mute_losefocus":1.0}"#).unwrap();
+        assert_eq!(note.spec_autodirector, None);
+        assert_eq!(note.cl_spec_carrieditems, None);
+    }
+
+    #[test]
+    fn test_note_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.json");
+        assert_eq!(Note::load(&path).unwrap(), None);
+        let note = Note {
+            host_framerate: 0.0,
+            snd_mute_losefocus: None,
+            spec_autodirector: Some(1.0),
+            cl_spec_carrieditems: None,
+        };
+        note.save(&path).unwrap();
+        assert_eq!(Note::load(&path).unwrap(), Some(note));
+    }
+}

@@ -60,7 +60,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 13;
+pub(crate) const ANALYZER_VERSION: u32 = 14;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -547,6 +547,10 @@ pub struct GameSummary {
     /// servers again after it. The restart that ends one sets the scoreboard to 0, and the
     /// library's counts of the highlights (`streak`, `airshots`) leave them out too.
     pub warm_ups: Vec<Range<DemoTick>>,
+    /// The tick of the last message the parse handled, where the demo stops playing: the header's
+    /// tick count can run past it (by 943 ticks, 14 s, over one of the user's demos), so a clip
+    /// must end by this one
+    pub last_tick: DemoTick,
 }
 
 impl GameSummary {
@@ -1638,6 +1642,7 @@ impl MessageHandler for GameDetailsAnalyzer {
             num_rounds: current_round + u32::from(round_in_progress.is_some()),
             aliases,
             warm_ups: match_state.warm_ups(demo_tick),
+            last_tick: demo_tick,
         }
     }
 }

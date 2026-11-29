@@ -2658,14 +2658,17 @@ mod tests {
                     },
                 ]
                 .into_iter()
+                // As the analyzer has a reconnect under another name: with the user ID from before
                 .chain((before != 1).then(|| HighlightEvent {
                     tick: 3000_u32.into(),
-                    event: Highlight::PlayerConnected {
+                    event: Highlight::NameChange {
                         player: snapshot(
-                            1,
-                            "Uno Again",
-                            fragbook_core::demo::analyzer::Team::Other,
+                            before,
+                            "El Uno Vegetal",
+                            fragbook_core::demo::analyzer::Team::Red,
                         ),
+                        old: "El Uno Vegetal".into(),
+                        new: "Uno Again".into(),
                     },
                 }))
                 .collect(),
@@ -2699,7 +2702,7 @@ mod tests {
                 let name_at = |tick| crate::clip::name_at(&summary, user_id.into(), tick);
                 assert_eq!(name_at(999).as_deref(), Some("Old Name"));
                 assert_eq!(name_at(1000).as_deref(), Some("El Uno Vegetal"));
-                // Back under another name, which no name change says
+                // Back under another name, after a reconnect
                 assert_eq!(name_at(3000).as_deref(), Some("Uno Again"));
             }
         }

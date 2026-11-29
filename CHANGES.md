@@ -118,7 +118,8 @@ Linux and GNOME.
   the demo's tags and bookmarks; it's written in full or not at all now
 - A path too long for TF2's console, which TF2 ignored, is refused with a message
 - A name change showed in the timeline as a chat line from the old name, "old: new". It reads
-  "old changed name to new" now, with the player joins
+  "old changed name to new" now, with the player joins, and the timeline also shows the changes
+  the chat doesn't announce: a server renaming a player, and a reconnect under another name
 - In POV demos, kills of players who had blast jumped out of view and landed could be marked as
   airshots
 

@@ -150,9 +150,10 @@ pub fn validate(
     }
 }
 
-/// The name the player `user_id` had at `tick`: their first, as each name change and connection
-/// up to then left it, as a reconnect may bring another name without a change. A player who
-/// reconnected had another user ID before, in the highlights of then too.
+/// The name the player `user_id` had at `tick`, as `spec_player` takes it: their first, as each
+/// name change up to then left it. The analyzer has one for each change the player info shows, as
+/// TF2's names are, a reconnect under another name too, whose player had another user ID before,
+/// in the highlights of then too.
 #[must_use]
 pub fn name_at(summary: &GameSummary, user_id: UserId, tick: u32) -> Option<String> {
     let user_id = timeline::player_of(user_id, &summary.aliases);
@@ -165,12 +166,7 @@ pub fn name_at(summary: &GameSummary, user_id: UserId, tick: u32) -> Option<Stri
         if u32::from(highlight.tick) > tick {
             break;
         }
-        let named = match &highlight.event {
-            Highlight::NameChange { player, new, .. } => Some((player, new)),
-            Highlight::PlayerConnected { player } => Some((player, &player.name)),
-            _ => None,
-        };
-        if let Some((player, new)) = named
+        if let Highlight::NameChange { player, new, .. } = &highlight.event
             && timeline::is_same_player(user_id, player, &summary.aliases)
         {
             name.clone_from(new);

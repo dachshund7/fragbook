@@ -60,7 +60,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 14;
+pub(crate) const ANALYZER_VERSION: u32 = 15;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -497,7 +497,9 @@ pub enum Highlight {
     Pause {
         pause: bool,
     },
-    /// A player took another name, which the game announces in the chat (`#TF_Name_Change`)
+    /// A player took another name: each change their player info shows, which the game announces
+    /// in the chat (`#TF_Name_Change`), but for a server's plugin renaming them and a reconnect
+    /// under another name, whose `player` has the user ID from before
     NameChange {
         player: HighlightPlayerSnapshot,
         old: String,
@@ -651,6 +653,9 @@ pub(crate) struct PlayerState {
     name: String,
     /// The names before `name`, each once
     earlier_names: Vec<String>,
+    /// The name the player's last [`Highlight::NameChange`] gave them, so that a change both the
+    /// chat and the player info show is one
+    announced_name: Option<String>,
     steam_id: u64,
     user_id: UserId,
     entity_id: EntityId,
@@ -835,6 +840,27 @@ impl PlayerState {
                 .stats
                 .observe_score_data_after_the_end(stat, value);
         }
+    }
+
+    /// Gives the player the name their player info has, and returns the change, unless the chat
+    /// announced it already
+    fn take_name(&mut self, name: String) -> Option<Highlight> {
+        if self.name == name {
+            return None;
+        }
+        // As it was, as the chat's are
+        let player = self.snapshot();
+        let old = self.name.clone();
+        self.rename(name);
+        if self.announced_name.as_ref() == Some(&self.name) {
+            return None;
+        }
+        self.announced_name = Some(self.name.clone());
+        Some(Highlight::NameChange {
+            player,
+            old,
+            new: self.name.clone(),
+        })
     }
 
     /// Gives the player a new name, keeping the one they had among the earlier ones
@@ -1046,10 +1072,14 @@ impl Players {
             .copied()
     }
 
-    pub fn insert_or_update_player(&mut self, user_info: UserInfo) {
+    /// Adds the player of `user_info`, or updates the one they are, and returns the change of name
+    /// it shows, unless the chat announced it already. The chat announces most, in the same tick
+    /// in SourceTV demos and a few ticks after in POV demos, but a server's plugin may rename a
+    /// player without a line, and a reconnect under another name has none.
+    pub fn insert_or_update_player(&mut self, user_info: UserInfo) -> Option<Highlight> {
         // The SourceTV and replay relays occupy a player slot, but don't play
         if user_info.player_info.is_hl_tv != 0 || user_info.player_info.is_replay != 0 {
-            return;
+            return None;
         }
 
         let steam_id = steam_id_from_steam3(&user_info.player_info.steam_id);
@@ -1060,14 +1090,11 @@ impl Players {
         self.by_entity_id.insert(entity_id, user_id);
 
         if let Some(player) = self.by_user_id.get_mut(&user_id) {
+            let renamed = player.take_name(name);
+
             // Not sure if these can ever change during a game.
             // I put logging in here to find cases where this happens,
             // and to enable us to investigate what best to do in these cases.
-
-            if player.name != name {
-                trace!("{user_id:?}: name changed from {} to {name}", player.name);
-                player.rename(name);
-            }
             if player.entity_id != entity_id {
                 trace!(
                     "{user_id:?}: entity_id changed from {:?} to {entity_id:?}",
@@ -1082,16 +1109,10 @@ impl Players {
                 );
                 player.steam_id = steam_id;
             }
+            renamed
         } else if let Some(old_user_id) = self.find_previous_user_id(steam_id) {
             let mut player = self.by_user_id.remove(&old_user_id).unwrap();
-
-            if player.name != name {
-                trace!(
-                    "Player reconnected with a different name: {} -> {name}",
-                    player.name
-                );
-                player.rename(name);
-            }
+            let renamed = player.take_name(name);
 
             player.user_id = user_id;
             player.entity_id = entity_id;
@@ -1110,6 +1131,7 @@ impl Players {
                     *alias_target = user_id;
                 }
             }
+            renamed
         } else {
             trace!("New player: {name} with {user_id:?}");
 
@@ -1126,7 +1148,21 @@ impl Players {
                     ..Default::default()
                 },
             );
+            None
         }
+    }
+
+    /// Notes that the chat announced that the player in the slot `entity_id` took the name
+    /// `name`, and returns whether that's news: the player info may have shown it first
+    fn announce_name(&mut self, entity_id: EntityId, name: &str) -> bool {
+        let Some(player) = self.get_by_entity_id_mut(entity_id) else {
+            return true;
+        };
+        if player.announced_name.as_deref() == Some(name) {
+            return false;
+        }
+        player.announced_name = Some(name.to_owned());
+        true
     }
 }
 
@@ -2030,13 +2066,18 @@ impl GameDetailsAnalyzer {
 
     fn handle_usermessage(&mut self, message: &UserMessage) {
         match message {
-            // The game's own line, "* {old} changed name to {new}", from the old name and the new
+            // The game's own line, "* {old} changed name to {new}", from the old name and the new,
+            // which SourceTV demos have just before the player info shows the change, and POV
+            // demos a few ticks after
             UserMessage::SayText2(message) if message.kind == ChatMessageKind::NameChange => {
-                self.add_highlight(Highlight::NameChange {
-                    player: self.players.snapshot_by_entity_id(message.client),
-                    old: message.from.as_ref().map_or_default(ToString::to_string),
-                    new: message.plain_text(),
-                });
+                let new = message.plain_text();
+                if self.players.announce_name(message.client, &new) {
+                    self.add_highlight(Highlight::NameChange {
+                        player: self.players.snapshot_by_entity_id(message.client),
+                        old: message.from.as_ref().map_or_default(ToString::to_string),
+                        new,
+                    });
+                }
             }
             UserMessage::SayText2(message) => {
                 self.add_highlight(Highlight::ChatMessage {
@@ -2641,7 +2682,13 @@ impl GameDetailsAnalyzer {
             return;
         };
         if let Ok(Some(user_info)) = UserInfo::parse_from_string_table(index, text, data) {
-            self.players.insert_or_update_player(user_info);
+            self.update_player(user_info);
+        }
+    }
+
+    fn update_player(&mut self, user_info: UserInfo) {
+        if let Some(renamed) = self.players.insert_or_update_player(user_info) {
+            self.add_highlight(renamed);
         }
     }
 
@@ -3674,6 +3721,86 @@ fn test_name_change() {
             Highlight::ChatMessage { text, .. },
         ] if player.user_id == UserId::from(2u16) && old == "old" && new == "new" && text == "gg"
     ));
+}
+
+/// Each change of name the player info shows is one highlight, whether the chat announces it
+/// before or after, or not at all, as for a server's plugin's rename and a reconnect
+#[test]
+fn test_name_changes_from_the_player_info() {
+    use tf_demo_parser::demo::{data::userinfo::PlayerInfo, message::usermessage::SayText2Message};
+
+    let mut analyzer = GameDetailsAnalyzer::default();
+    let say = |old: &str, new: &str| {
+        UserMessage::SayText2(Box::new(SayText2Message {
+            client: EntityId::from(5u32),
+            raw: 1,
+            kind: ChatMessageKind::NameChange,
+            from: Some(old.into()),
+            text: new.into(),
+        }))
+    };
+    // The same player throughout, by their SteamID
+    let info = |name: &str, user_id: u16| UserInfo {
+        entity_id: EntityId::from(5u32),
+        player_info: PlayerInfo {
+            name: name.into(),
+            user_id: UserId::from(user_id),
+            steam_id: "[U:1:22202]".into(),
+            ..Default::default()
+        },
+    };
+
+    analyzer.update_player(info("a", 2));
+    // As SourceTV demos have it: the line, then the player info
+    analyzer.handle_usermessage(&say("a", "b"));
+    analyzer.update_player(info("b", 2));
+    // As POV demos have it
+    analyzer.update_player(info("c", 2));
+    analyzer.handle_usermessage(&say("b", "c"));
+    // A plugin's, without a line
+    analyzer.update_player(info("d", 2));
+    // A reconnect
+    analyzer.update_player(info("e", 3));
+    // Back to a name announced before
+    analyzer.handle_usermessage(&say("e", "b"));
+    analyzer.update_player(info("b", 3));
+    // Neither changes it
+    analyzer.update_player(info("b", 3));
+
+    let changes: Vec<_> = analyzer
+        .highlights
+        .iter()
+        .map(|highlight| match &highlight.event {
+            Highlight::NameChange { player, old, new } => {
+                (u16::from(player.user_id), old.as_str(), new.as_str())
+            }
+            event => panic!("{event:?}"),
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (2, "a", "b"),
+            (2, "b", "c"),
+            (2, "c", "d"),
+            (2, "d", "e"),
+            (3, "e", "b")
+        ]
+    );
+    let (players, aliases) = std::mem::take(&mut analyzer.players).finish(
+        false,
+        DemoTick::from(0),
+        StatSources::default(),
+        None,
+    );
+    let [player] = &players[..] else {
+        panic!("{players:?}");
+    };
+    assert_eq!(player.names, ["a", "b", "c", "d", "e"]);
+    assert_eq!(
+        aliases,
+        HashMap::from([(UserId::from(2u16), UserId::from(3u16))])
+    );
 }
 
 /// The update emptying a dead medic's medigun can arrive a few ticks before the death event

@@ -41,7 +41,7 @@ use crate::{
     play,
     progress::AnalysisPause,
     rcon_monitor::{self, RconStatus},
-    request::{Reply, Request},
+    request::{ClipRequest, Reply, Request},
     settings::{self, Settings, SettingsChange, SettingsFile},
     tags::{self, TagChange},
 };
@@ -326,24 +326,35 @@ impl Services {
         }
     }
 
+    fn record_clip(&self, request: ClipRequest) -> JoinHandle<Reply> {
+        let password = self.settings.borrow().rcon_password.as_str().to_owned();
+        self.spawn(self.clips.record(request, password))
+    }
+
+    fn cancel_clip(&self) -> JoinHandle<Reply> {
+        self.clips.cancel();
+        self.spawn(std::future::ready(Reply::ClipCanceled))
+    }
+
     /// Plays the demo at `path` in TF2 over RCON, and records the play if TF2's answer says it
-    /// started. Not while a clip records.
+    /// started. Not while a clip records, in this window or another.
     fn play_demo(&self, path: String) -> JoinHandle<Reply> {
-        // It would take TF2 off the clip
-        if self.clips.is_running() {
-            return self.spawn(std::future::ready(Reply::PlayDemo {
-                path,
-                played: Err("A clip is being recorded".into()),
-                recorded: None,
-            }));
-        }
         let answer = play::playdemo_command(&path)
             .map(|command| self.send_rcon_command(command))
             .map_err(|error| error.to_string());
+        let recording = self.clips.recording_anywhere();
         let backend = Arc::clone(&self.backend);
         let in_flight = self.plays_in_flight.start();
         self.spawn(async move {
             let _in_flight = in_flight;
+            // It would take TF2 off the clip. Sent only once awaited.
+            if let Some(error) = recording.await {
+                return Reply::PlayDemo {
+                    path,
+                    played: Err(error.into()),
+                    recorded: None,
+                };
+            }
             let played = match answer {
                 Ok(answer) => match answer.await {
                     Ok(answer) if play::started(&answer) => Ok(()),
@@ -451,7 +462,8 @@ impl Services {
                 })
             }
             Request::PlayDemo { path } => self.play_demo(path),
-            request @ (Request::RecordClip { .. } | Request::CancelClip) => self.run_clip(request),
+            Request::RecordClip(request) => self.record_clip(request),
+            Request::CancelClip => self.cancel_clip(),
             // Writes of the play history, which quitting waits for
             request @ (Request::RecordPlay { .. } | Request::MarkPlayed { .. }) => {
                 let in_flight = self.plays_in_flight.start();
@@ -473,44 +485,56 @@ impl Services {
                     Reply::KnownTags(known)
                 })
             }
+            request @ (Request::Rename { .. }
+            | Request::Delete { .. }
+            | Request::DeleteEach { .. }) => self.rename_or_delete(request),
             request => self.spawn(run(Arc::clone(&self.backend), request)),
         }
     }
-}
 
-impl Services {
-    /// Records a clip, or cancels the recording
-    fn run_clip(&self, request: Request) -> JoinHandle<Reply> {
+    /// Renames or deletes demos, but not the one a clip records from, whichever page asks: TF2
+    /// plays it through a link to its path. Of a batch, the others are deleted.
+    fn rename_or_delete(&self, request: Request) -> JoinHandle<Reply> {
+        let refused = || Err(crate::clip::RECORDING_FROM.to_owned());
         match request {
-            Request::RecordClip {
-                path,
-                start,
-                end,
-                interval_per_tick,
-                last_tick,
-                follow,
-                resolution,
-            } => {
-                let password = self.settings.borrow().rcon_password.as_str().to_owned();
-                self.spawn(self.clips.record(
-                    clip::ClipRequest {
-                        path,
-                        start,
-                        end,
-                        interval_per_tick,
-                        last_tick,
-                        follow,
-                        resolution,
-                    },
-                    password,
-                ))
+            Request::Rename { path, new_path } if self.records_from(&path) => {
+                self.spawn(std::future::ready(Reply::Renamed {
+                    path,
+                    new_path,
+                    result: refused(),
+                }))
             }
-            Request::CancelClip => {
-                self.clips.cancel();
-                self.spawn(std::future::ready(Reply::ClipCanceled))
+            Request::Delete { path, .. } if self.records_from(&path) => {
+                self.spawn(std::future::ready(Reply::Deleted {
+                    path,
+                    result: refused(),
+                }))
             }
-            request => self.spawn(std::future::ready(request.failed("not a clip request"))),
+            Request::DeleteEach { paths, trash }
+                if paths.iter().any(|path| self.records_from(path)) =>
+            {
+                let (refused, paths): (Vec<_>, Vec<_>) =
+                    paths.into_iter().partition(|path| self.records_from(path));
+                let backend = Arc::clone(&self.backend);
+                self.spawn(async move {
+                    let mut reply = run(backend, Request::DeleteEach { paths, trash }).await;
+                    if let Reply::Batch(failures) = &mut reply {
+                        failures.extend(
+                            refused.iter().map(|path| {
+                                Failure::of(path, crate::clip::RECORDING_FROM.to_owned())
+                            }),
+                        );
+                    }
+                    reply
+                })
+            }
+            request => self.spawn(run(Arc::clone(&self.backend), request)),
         }
+    }
+
+    /// Whether a clip records from the demo at `path`, which TF2 plays through a link to it
+    fn records_from(&self, path: &str) -> bool {
+        self.clips.status().borrow().is_recording(path)
     }
 }
 
@@ -619,7 +643,7 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
         | Request::Rcon { .. }
         | Request::PlayDemo { .. }
         | Request::Settings(_)
-        | Request::RecordClip { .. }
+        | Request::RecordClip(_)
         | Request::CancelClip) => request.failed("not a backend request"),
     }
 }
@@ -842,6 +866,102 @@ mod tests {
         });
 
         assert!(waited);
+    }
+
+    /// Another window records a clip, holding the clips' lock: a play, which would take TF2 off
+    /// it, is refused
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_no_play_while_another_window_records() {
+        let (services, dir) = services();
+        let elsewhere = fragbook_core::clip::Lock::take(&dir.path().join("clips")).unwrap();
+        let path = dir.path().join("a.dem").to_str().unwrap().to_owned();
+        let reply = block_on(services.run(Request::PlayDemo { path })).unwrap();
+        assert!(
+            matches!(
+                &reply,
+                Reply::PlayDemo { played: Err(error), recorded: None, .. }
+                    if error == crate::clip::RECORDING_ELSEWHERE
+            ),
+            "{reply:?}"
+        );
+        drop(elsewhere);
+    }
+
+    /// The demo a clip records from is neither renamed nor deleted meanwhile, whichever page
+    /// asks, as TF2 plays it through a link to its path: of a batch, the others are deleted
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_the_demo_a_clip_records_from_stays() {
+        use std::path::Path;
+
+        use crate::{
+            batch::Failure,
+            clip::{ClipState, ClipStatus, RECORDING_FROM},
+        };
+
+        let (services, dir) = services();
+        let demo = |name: &str| {
+            let path = dir.path().join(name).to_str().unwrap().to_owned();
+            std::fs::write(&path, b"").unwrap();
+            path
+        };
+        let (recorded, other) = (demo("a.dem"), demo("b.dem"));
+        let publish = |state| {
+            services.clips.publish(ClipStatus {
+                generation: 1,
+                demo: recorded.clone(),
+                state,
+                ..ClipStatus::default()
+            });
+        };
+        publish(ClipState::Recording {
+            frames: 0,
+            expected: 60,
+        });
+        let run = |request| block_on(services.run(request)).unwrap();
+        let refused = Err(RECORDING_FROM.to_owned());
+
+        let new_path = dir.path().join("c.dem").to_str().unwrap().to_owned();
+        let reply = run(Request::Rename {
+            path: recorded.clone(),
+            new_path,
+        });
+        assert!(
+            matches!(&reply, Reply::Renamed { result, .. } if *result == refused),
+            "{reply:?}"
+        );
+        let delete = || Request::Delete {
+            path: recorded.clone(),
+            trash: false,
+        };
+        let reply = run(delete());
+        assert!(
+            matches!(&reply, Reply::Deleted { result, .. } if *result == refused),
+            "{reply:?}"
+        );
+        let reply = run(Request::DeleteEach {
+            paths: vec![recorded.clone(), other.clone()],
+            trash: false,
+        });
+        let Reply::Batch(failures) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(
+            failures,
+            [Failure::of(&recorded, RECORDING_FROM.to_owned())]
+        );
+        assert!(Path::new(&recorded).exists());
+        assert!(!Path::new(&other).exists());
+
+        // Once the recording has ended
+        publish(ClipState::Canceled);
+        let reply = run(delete());
+        assert!(
+            matches!(&reply, Reply::Deleted { result: Ok(()), .. }),
+            "{reply:?}"
+        );
+        assert!(!Path::new(&recorded).exists());
     }
 
     #[test]

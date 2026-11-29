@@ -412,7 +412,7 @@ impl Encoder {
 impl FrameSink for Encoder {
     fn begin(&mut self, header: &Header) -> Result<Killer, Error> {
         let video = self.temporary("mkv");
-        let args = encode_args(header, super::vdm::FPS, self.max_height, &video);
+        let args = encode_args(header, super::FPS, self.max_height, &video);
         self.spawn(&args, true)?;
         let running = Arc::clone(&self.running);
         let killed = Arc::clone(&self.killed);

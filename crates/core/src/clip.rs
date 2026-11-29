@@ -1,4 +1,5 @@
-//! Recording part of a demo to an MP4, with TF2's `startmovie` (Linux only)
+//! Recording part of a demo to an MP4, with TF2's `startmovie` (Linux only, but for the rules a
+//! clip's ticks and name follow, which every platform's dialog checks)
 //!
 //! TF2 can't encode video itself on Linux, so it plays the demo with a `.vdm` that skips to the
 //! clip and runs `startmovie … tga wav` there with `host_framerate` fixed. That writes an
@@ -12,19 +13,30 @@
 //! back. If Fragbook dies, the guard (`guard`) does that, and the next start's [`clean_up`] is
 //! the backstop.
 
+#[cfg(target_os = "linux")]
 pub mod audio;
+#[cfg(target_os = "linux")]
 mod cvar;
+#[cfg(target_os = "linux")]
 mod ffmpeg;
+#[cfg(target_os = "linux")]
 mod guard;
+#[cfg(target_os = "linux")]
 mod proc;
+#[cfg(target_os = "linux")]
 mod recorder;
+#[cfg(target_os = "linux")]
 mod session;
+#[cfg(target_os = "linux")]
 mod tga;
+#[cfg(target_os = "linux")]
 mod vdm;
+#[cfg(target_os = "linux")]
 mod watcher;
+#[cfg(target_os = "linux")]
 mod wav;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::{
@@ -33,22 +45,84 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
 pub use cvar::{Note, READ_COMMAND, RESTART_SOUND, Settings};
+#[cfg(target_os = "linux")]
 pub use recorder::{OnStatus, Recording, Started, StopHook};
+#[cfg(target_os = "linux")]
 pub use session::{LINK_NAME, Lock, root};
-pub use vdm::{FPS, Restore, can_follow, end_commands};
+#[cfg(target_os = "linux")]
+pub use vdm::{Restore, end_commands};
 
 use crate::demo::analyzer::tick_seconds;
+
+/// The frame rate the clips are recorded at
+pub const FPS: u32 = 60;
 
 /// The most frames a clip can have: frames are named `frame%04d.tga`, and longer names are untried
 pub const MAX_FRAMES: u32 = 9_999;
 
+/// How far before the clip the demo skips to, so that the game has caught up by the start
+const LEAD: Duration = Duration::from_secs(2);
+
+/// Whether TF2's camera can be pointed at the player named `name`: `spec_player` takes only a
+/// name (or its start; not a user ID, nor an entity index, in a demo), in quotes, which a `"`
+/// would end and a line break split. Nor a `;`, which may end the command even in quotes, and
+/// would run the rest of the name as one.
+#[must_use]
+pub fn can_follow(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 128 && !name.contains(['"', ';', '\n', '\r'])
+}
+
+/// How long a clip of ticks `start` to `end` is, in seconds
+#[must_use]
+pub fn clip_seconds(start: u32, end: u32, interval_per_tick: f32) -> f64 {
+    f64::from(end.saturating_sub(start)) * tick_seconds(interval_per_tick)
+}
+
+/// The frames a clip of ticks `start` to `end` has
+#[must_use]
+pub fn expected_frames(start: u32, end: u32, interval_per_tick: f32) -> u32 {
+    to_u32(clip_seconds(start, end, interval_per_tick) * f64::from(FPS))
+}
+
+/// The ticks in `seconds`, rounded
+#[must_use]
+pub fn seconds_to_ticks(seconds: f64, interval_per_tick: f32) -> u32 {
+    let tick = tick_seconds(interval_per_tick);
+    if tick <= 0.0 {
+        return 0;
+    }
+    to_u32(seconds / tick)
+}
+
+/// The earliest tick a clip can start at: one that leaves room for the skip to [`LEAD`] before it,
+/// so that the movie starts once the skip is over. One from the demo's start began while TF2 still
+/// loaded the map, and came out short (ticks 1 to 668: "it wrote fewer frames").
+#[must_use]
+pub fn earliest_start(interval_per_tick: f32) -> u32 {
+    lead_ticks(interval_per_tick).saturating_mul(2)
+}
+
+/// The ticks in [`LEAD`]
+fn lead_ticks(interval_per_tick: f32) -> u32 {
+    seconds_to_ticks(LEAD.as_secs_f64(), interval_per_tick)
+}
+
+/// `value` rounded, and clamped to `u32`'s range
+fn to_u32(value: f64) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to u32's range"
+    )]
+    let value = value.round().clamp(0.0, f64::from(u32::MAX)) as u32;
+    value
+}
+
 /// How far a clip's frame count may be from what its ticks make: 533 ticks gave 480 frames once,
 /// and 481 three times
 pub const TOLERANCE: u32 = 2;
-
-/// How far before the clip the demo skips to, so that the game has caught up by the start
-const LEAD: Duration = Duration::from_secs(2);
 
 /// Where TF2 is
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +159,7 @@ impl Default for Timeouts {
 }
 
 /// A clip to record
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The demo, which TF2 plays through a link
@@ -188,46 +263,6 @@ pub enum Error {
     Io(#[from] io::Error),
 }
 
-/// The frames a clip of ticks `start` to `end` has
-#[must_use]
-pub fn expected_frames(start: u32, end: u32, interval_per_tick: f32) -> u32 {
-    let seconds = f64::from(end.saturating_sub(start)) * tick_seconds(interval_per_tick);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to u32's range"
-    )]
-    let frames = (seconds * f64::from(FPS))
-        .round()
-        .clamp(0.0, f64::from(u32::MAX)) as u32;
-    frames
-}
-
-/// The earliest tick a clip can start at: one that leaves room for the skip to [`LEAD`] before it,
-/// so that the movie starts once the skip is over. One from the demo's start began while TF2 still
-/// loaded the map, and came out short (ticks 1 to 668: "it wrote fewer frames").
-#[must_use]
-pub fn earliest_start(interval_per_tick: f32) -> u32 {
-    lead_ticks(interval_per_tick).saturating_mul(2)
-}
-
-/// The ticks in [`LEAD`]
-fn lead_ticks(interval_per_tick: f32) -> u32 {
-    let tick = tick_seconds(interval_per_tick);
-    if tick <= 0.0 {
-        return 0;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to u32's range"
-    )]
-    let ticks = (LEAD.as_secs_f64() / tick)
-        .round()
-        .clamp(0.0, f64::from(u32::MAX)) as u32;
-    ticks
-}
-
 /// The index of the frame named `name`: `frame0123.tga` is 123
 #[must_use]
 pub fn frame_index(name: &str) -> Option<u32> {
@@ -256,6 +291,7 @@ fn videos_dir(named: Option<PathBuf>, home: Option<&Path>) -> Option<PathBuf> {
 
 /// At startup: lets go of what a recording that didn't end left in `root` ([`root`]) and
 /// `output_dir`, if none runs now
+#[cfg(target_os = "linux")]
 pub fn clean_up(root: &Path, output_dir: &Path) {
     session::clean_up(root, output_dir);
 }

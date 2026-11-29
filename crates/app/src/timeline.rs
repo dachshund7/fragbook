@@ -16,7 +16,9 @@
 use std::collections::HashMap;
 
 use fragbook_core::{
-    demo::analyzer::{GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, UserId},
+    demo::analyzer::{
+        GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, PlayerSummary, UserId,
+    },
     library::kill_names,
     search::{Class, fold, kill_name},
 };
@@ -248,12 +250,18 @@ impl TimelineFilter {
 
 /// Whether `snapshot` is of the player with the user ID `user_id`, possibly under the ID they had
 /// before they reconnected
-fn is_same_player(
+pub(crate) fn is_same_player(
     user_id: UserId,
     snapshot: &HighlightPlayerSnapshot,
     aliases: &HashMap<UserId, UserId>,
 ) -> bool {
     snapshot.user_id == user_id || aliases.get(&snapshot.user_id) == Some(&user_id)
+}
+
+/// The user ID the parse's players have for the player who had `user_id`: another for one who
+/// reconnected since, as their highlights before keep the ID they had then
+pub(crate) fn player_of(user_id: UserId, aliases: &HashMap<UserId, UserId>) -> UserId {
+    aliases.get(&user_id).copied().unwrap_or(user_id)
 }
 
 /// What the timeline's search looks in for a highlight (see the module's docs)
@@ -327,9 +335,15 @@ fn words(text: &str) -> Vec<Word> {
 /// case
 #[must_use]
 pub fn player_choices(summary: &GameSummary) -> Vec<(String, UserId)> {
-    let mut choices: Vec<(String, UserId)> = summary
-        .players
-        .iter()
+    choices(&summary.players)
+}
+
+/// `players`' names with their user IDs, sorted by name ignoring case
+pub(crate) fn choices<'a>(
+    players: impl IntoIterator<Item = &'a PlayerSummary>,
+) -> Vec<(String, UserId)> {
+    let mut choices: Vec<(String, UserId)> = players
+        .into_iter()
         .map(|player| (player.name.clone(), player.user_id))
         .collect();
     choices.sort_by_cached_key(|(name, user_id)| (name.to_lowercase(), name.clone(), *user_id));

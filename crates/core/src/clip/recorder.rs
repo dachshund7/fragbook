@@ -141,7 +141,7 @@ impl Recording {
             return Err(Error::NoRoom);
         }
         if let Some(name) = &config.follow
-            && !vdm::can_follow(name)
+            && !super::can_follow(name)
         {
             return Err(Error::CantFollow(name.clone()));
         }

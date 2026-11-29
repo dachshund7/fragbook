@@ -3,6 +3,8 @@
 
 use std::fmt::Write as _;
 
+use super::FPS;
+
 /// What the clip's start and end change, and what to put back
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Restore {
@@ -23,25 +25,13 @@ pub struct Restore {
 /// in quotes when it has spaces, goes in a file the `.vdm` runs
 pub const CAMERA_CONFIG: &str = "fragbook-camera";
 
-/// Whether TF2's camera can be pointed at the player named `name`: `spec_player` takes only a
-/// name (or its start; not a user ID, nor an entity index, in a demo), in quotes, which a `"`
-/// would end and a line break split. Nor a `;`, which may end the command even in quotes, and
-/// would run the rest of the name as one.
-#[must_use]
-pub fn can_follow(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 128 && !name.contains(['"', ';', '\n', '\r'])
-}
-
-/// What [`CAMERA_CONFIG`] holds to follow the player named `name`, which [`can_follow`] took: in
+/// What [`CAMERA_CONFIG`] holds to follow the player named `name`, which [`can_follow`](super::can_follow) took: in
 /// first person, as a POV demo shows its player, with SourceTV's director off, which would take
 /// the camera elsewhere
 #[must_use]
 pub fn camera_config(name: &str) -> String {
     format!("spec_autodirector 0\nspec_mode 4\nspec_player \"{name}\"\n")
 }
-
-/// The frame rate the clips are recorded at
-pub const FPS: u32 = 60;
 
 /// The commands that end a recording and put the settings back, which the `.vdm` runs at the
 /// clip's end, and the release sends over RCON. `disconnect` closes the demo, which a release
@@ -202,17 +192,6 @@ mod tests {
             text.contains("snd_mute_losefocus 1; spec_autodirector 1; cl_spec_carrieditems 1\"")
         );
         assert_eq!(text.matches("factory").count(), 4);
-    }
-
-    #[test]
-    fn test_can_follow() {
-        assert!(can_follow("Sherlock"));
-        assert!(can_follow("ΛLCHΣMIST"));
-        assert!(can_follow("El Uno Vegetal"));
-        assert!(!can_follow("x; quit"));
-        assert!(!can_follow("say \"hi\""));
-        assert!(!can_follow("a\nb"));
-        assert!(!can_follow(" "));
     }
 
     #[test]

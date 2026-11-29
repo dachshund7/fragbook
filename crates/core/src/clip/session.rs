@@ -55,9 +55,18 @@ fn ensure_root(root: &Path) -> Result<(), Error> {
 
 /// The lock of a recording: only one runs at a time for each user, and the startup cleanup touches
 /// sessions only while it can take it
-pub struct Lock(#[expect(dead_code, reason = "held for its lock")] File);
+pub struct Lock(File);
 
 impl Lock {
+    /// Another handle on the lock, which holds it as long as either is kept: as for a start that
+    /// hands its lock to a recording, which lets go of it if it fails, and cleans up after
+    ///
+    /// # Errors
+    /// If the file can't be opened again
+    pub fn try_clone(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
     /// Takes the lock of `root`, making the folder if it isn't there
     ///
     /// # Errors
@@ -293,31 +302,39 @@ pub fn output_name(stem: &str, start: u32, n: u32) -> String {
 /// # Errors
 /// If it can't be named
 pub fn place(temporary: &Path, dir: &Path, stem: &str, start: u32) -> io::Result<PathBuf> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-
     for n in 1..10_000 {
         let path = dir.join(output_name(stem, start, n));
-        match renameat_with(CWD, temporary, CWD, &path, RenameFlags::NOREPLACE) {
-            Ok(()) => return Ok(path),
-            Err(rustix::io::Errno::EXIST) => {}
-            // A file system without it
-            Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {
-                match fs::hard_link(temporary, &path) {
-                    Ok(()) => {
-                        fs::remove_file(temporary)?;
-                        return Ok(path);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error.into()),
+        if rename_new(temporary, &path)? {
+            return Ok(path);
         }
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "every name is taken",
     ))
+}
+
+/// Renames `from` to `to` unless a file is there, which it never replaces: `false` then
+///
+/// # Errors
+/// If it can't be renamed
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<bool> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::EXIST) => Ok(false),
+        // A file system without it
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => match fs::hard_link(from, to) {
+            Ok(()) => {
+                fs::remove_file(from)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]
@@ -338,6 +355,36 @@ mod tests {
         // Another test's child process may hold it a moment: forked, it has the lock's file until
         // it runs its program
         assert!(crate::tests::eventually(|| Lock::take(&root).is_ok()));
+    }
+
+    /// A copy of the lock holds it until both are let go
+    #[test]
+    fn test_lock_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("clips");
+        let lock = Lock::take(&root).unwrap();
+        let copy = lock.try_clone().unwrap();
+        drop(lock);
+        assert!(matches!(Lock::take(&root), Err(Error::Busy)));
+        drop(copy);
+        assert!(crate::tests::eventually(|| Lock::take(&root).is_ok()));
+    }
+
+    /// A rename to a name that's taken leaves both files as they were
+    #[test]
+    fn test_rename_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::write(&from, "from").unwrap();
+        fs::write(&to, "to").unwrap();
+        assert!(!rename_new(&from, &to).unwrap());
+        assert_eq!(fs::read_to_string(&from).unwrap(), "from");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "to");
+
+        let free = dir.path().join("free");
+        assert!(rename_new(&from, &free).unwrap());
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&free).unwrap(), "from");
     }
 
     /// A folder others could use isn't taken

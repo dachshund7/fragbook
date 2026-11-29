@@ -23,6 +23,9 @@ use crate::format;
 /// How the line TF2 prints for a demo it starts begins
 const STARTED: &str = "Playing demo from ";
 
+/// Why TF2 can't be sent commands over RCON while it isn't connected
+pub const RCON_REQUIRED: &str = "RCON connection required";
+
 /// A way of playing a demo
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlayOption {
@@ -61,20 +64,15 @@ impl PlayOption {
         }
     }
 
-    /// Why the option can't run, for a tooltip, if it can't, given whether RCON is connected and
-    /// a clip records
+    /// Why the option can't run, for a tooltip, if it can't, given why RCON can't be used
+    /// ([`Context::rcon_unavailable`])
+    ///
+    /// [`Context::rcon_unavailable`]: crate::screens::Context::rcon_unavailable
     #[must_use]
-    pub const fn unavailable_reason(
-        self,
-        connected: bool,
-        recording: bool,
-    ) -> Option<&'static str> {
-        if self.is_available(connected && !recording) {
-            None
-        } else if connected {
-            Some("A clip is being recorded")
-        } else {
-            Some("RCON connection required")
+    pub const fn unavailable_reason(self, rcon: Option<&'static str>) -> Option<&'static str> {
+        match self {
+            Self::Rcon => rcon,
+            Self::CopyCommand => None,
         }
     }
 

@@ -111,19 +111,22 @@ pub enum Request {
     /// it started.
     ///
     /// [`Services::clip_status`]: crate::services::Services::clip_status
-    RecordClip {
-        path: String,
-        start: u32,
-        end: u32,
-        interval_per_tick: TickInterval,
-        /// Where the demo stops playing, from its parse
-        last_tick: u32,
-        /// The player a SourceTV demo's clip follows, by their name at its start
-        follow: Option<String>,
-        resolution: ClipResolution,
-    },
+    RecordClip(ClipRequest),
     /// Cancels the recording that runs
     CancelClip,
+}
+
+/// A clip to record: ticks `start` to `end` of the demo at `path`, which the dialog kept to where
+/// the demo plays to
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipRequest {
+    pub path: String,
+    pub start: u32,
+    pub end: u32,
+    pub interval_per_tick: TickInterval,
+    /// The player a SourceTV demo's clip follows, by their name at its start
+    pub follow: Option<String>,
+    pub resolution: ClipResolution,
 }
 
 /// A demo's `interval_per_tick`, compared by its bits, so that requests can be compared
@@ -450,7 +453,7 @@ impl Request {
                 result: Err(error),
             },
             Self::Settings(_) => Reply::Settings(Err(error)),
-            Self::RecordClip { .. } => Reply::ClipStarted(Err(error)),
+            Self::RecordClip(_) => Reply::ClipStarted(Err(error)),
             Self::CancelClip => Reply::ClipCanceled,
         }
     }

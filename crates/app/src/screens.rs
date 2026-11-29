@@ -31,6 +31,7 @@ use fragbook_core::{Progress, library::Listing};
 
 use crate::{
     clip::{self, ClipState, ClipStatus},
+    play,
     progress::AnalysisPause,
     rcon_monitor::RconStatus,
     request::{Reply, Request},
@@ -38,11 +39,23 @@ use crate::{
 };
 
 impl Context {
-    /// Whether TF2 can be sent commands of the user's over RCON: it's connected, and no clip
-    /// records, which they'd take TF2 off
+    /// Why TF2 can't be sent commands of the user's over RCON, if it can't: it isn't connected,
+    /// or a clip records, which they'd take TF2 off
+    #[must_use]
+    pub fn rcon_unavailable(&self) -> Option<&'static str> {
+        if !self.rcon.is_connected() {
+            Some(play::RCON_REQUIRED)
+        } else if self.clip.state.is_running() {
+            Some(clip::RECORDING)
+        } else {
+            None
+        }
+    }
+
+    /// Whether TF2 can be sent commands of the user's over RCON
     #[must_use]
     pub fn rcon_free(&self) -> bool {
-        self.rcon.is_connected() && !self.clip.state.is_running()
+        self.rcon_unavailable().is_none()
     }
 }
 
@@ -822,7 +835,6 @@ pub(crate) mod tests {
         let now = Instant::now();
         let start = Context {
             scanned: false,
-            clip: crate::clip::ClipStatus::default(),
             ..context()
         };
         let scanned = Msg::Reply(Target::App, Reply::Scanned(Ok(())));

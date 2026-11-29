@@ -5,13 +5,25 @@
 //! A recording's status goes through a watch from the services, not a reply, so that a page
 //! closed meanwhile doesn't lose how it ended: the app tells of the end itself.
 
-use fragbook_core::demo::analyzer::{GameSummary, Highlight, UserId, tick_seconds};
+pub use fragbook_core::clip::{
+    FPS, MAX_FRAMES, can_follow, earliest_start, expected_frames as frames,
+};
+use fragbook_core::{
+    clip::{clip_seconds, seconds_to_ticks},
+    demo::analyzer::{GameSummary, Highlight, UserId},
+};
 
-/// The frame rate clips are recorded at
-pub const FPS: u32 = 60;
+use crate::timeline;
 
-/// The most frames a clip can have
-pub const MAX_FRAMES: u32 = 9_999;
+/// Why TF2 isn't sent the user's commands while a clip records: they'd take it off the clip
+pub const RECORDING: &str = "A clip is being recorded";
+
+/// Why TF2 isn't sent the user's commands while another of Fragbook's windows records
+pub const RECORDING_ELSEWHERE: &str = "A clip is being recorded in another Fragbook window";
+
+/// Why the demo a clip records from isn't renamed or deleted meanwhile: TF2 plays it through a
+/// link to its path
+pub const RECORDING_FROM: &str = "A clip is being recorded from this demo";
 
 /// How far before the demo's last tick a clip ends: TF2 may stop a demo before it runs the
 /// `.vdm`'s actions of its last ticks, as it handles the demo's end as soon as it's next (to be
@@ -32,15 +44,6 @@ pub enum Around {
     /// A bookmark, a killstreak or another highlight: 10 s before, as TF2 bookmarks after the
     /// play, and 2 s after
     Moment,
-}
-
-/// The earliest tick a clip can start at, 4 s into the demo: the `.vdm` skips to 2 s before the
-/// clip, and the movie starts once that's over. One from the demo's start began while TF2 still
-/// loaded the map, and came out short. As `fragbook_core::clip::earliest_start`, which is Linux's
-/// only.
-#[must_use]
-pub fn earliest_start(interval_per_tick: f32) -> u32 {
-    seconds_to_ticks(2.0, interval_per_tick).saturating_mul(2)
 }
 
 /// The ticks of a clip around `tick`, kept to the demo as it plays, which ends at `last_tick`, and
@@ -82,47 +85,11 @@ pub fn opening_range(last_tick: u32, interval_per_tick: f32) -> (u32, u32) {
     (start.min(end), end)
 }
 
-fn seconds_to_ticks(seconds: f64, interval_per_tick: f32) -> u32 {
-    let tick = tick_seconds(interval_per_tick);
-    if tick <= 0.0 {
-        return 0;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to u32's range"
-    )]
-    let ticks = (seconds / tick).round().clamp(0.0, f64::from(u32::MAX)) as u32;
-    ticks
-}
-
-/// The frames a clip of ticks `start` to `end` has
-#[must_use]
-pub fn frames(start: u32, end: u32, interval_per_tick: f32) -> u32 {
-    let seconds = f64::from(end.saturating_sub(start)) * tick_seconds(interval_per_tick);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to u32's range"
-    )]
-    let frames = (seconds * f64::from(FPS))
-        .round()
-        .clamp(0.0, f64::from(u32::MAX)) as u32;
-    frames
-}
-
 /// What's wrong with a clip's fields, for a demo that plays to `last_tick`
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FieldErrors {
     pub start: Option<&'static str>,
     pub end: Option<&'static str>,
-}
-
-impl FieldErrors {
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.start.is_none() && self.end.is_none()
-    }
 }
 
 fn parse_tick(text: &str) -> Result<u32, &'static str> {
@@ -183,18 +150,12 @@ pub fn validate(
     }
 }
 
-/// Whether TF2 can be told to follow the player named `name`: it takes a name in quotes, which a
-/// `"` would end and a line break split, and a `;` may end the command even there. As
-/// `fragbook_core::clip::can_follow`, which is Linux's only.
-#[must_use]
-pub fn can_follow(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 128 && !name.contains(['"', ';', '\n', '\r'])
-}
-
-/// The name the player `user_id` had at `tick`: their first, as each name change up to then
-/// left it
+/// The name the player `user_id` had at `tick`: their first, as each name change and connection
+/// up to then left it, as a reconnect may bring another name without a change. A player who
+/// reconnected had another user ID before, in the highlights of then too.
 #[must_use]
 pub fn name_at(summary: &GameSummary, user_id: UserId, tick: u32) -> Option<String> {
+    let user_id = timeline::player_of(user_id, &summary.aliases);
     let player = summary
         .players
         .iter()
@@ -204,8 +165,13 @@ pub fn name_at(summary: &GameSummary, user_id: UserId, tick: u32) -> Option<Stri
         if u32::from(highlight.tick) > tick {
             break;
         }
-        if let Highlight::NameChange { player, new, .. } = &highlight.event
-            && player.user_id == user_id
+        let named = match &highlight.event {
+            Highlight::NameChange { player, new, .. } => Some((player, new)),
+            Highlight::PlayerConnected { player } => Some((player, &player.name)),
+            _ => None,
+        };
+        if let Some((player, new)) = named
+            && timeline::is_same_player(user_id, player, &summary.aliases)
         {
             name.clone_from(new);
         }
@@ -213,17 +179,21 @@ pub fn name_at(summary: &GameSummary, user_id: UserId, tick: u32) -> Option<Stri
     Some(name)
 }
 
-/// The players a SourceTV clip can follow, sorted by name: those who were on a team
+/// What a SourceTV clip can follow, as its dialog offers them: SourceTV's camera (none), then the
+/// players who were on a team, sorted by name
 #[must_use]
-pub fn followable(summary: &GameSummary) -> Vec<(UserId, String)> {
-    let mut players: Vec<_> = summary
+pub fn follow_choices(summary: &GameSummary) -> Vec<(String, Option<UserId>)> {
+    let players = summary
         .players
         .iter()
-        .filter(|player| player.time_on_team.iter().any(|&ticks| ticks > 0))
-        .map(|player| (player.user_id, player.name.clone()))
-        .collect();
-    players.sort_by_cached_key(|(_, name)| name.to_lowercase());
-    players
+        .filter(|player| player.time_on_team.iter().any(|&ticks| ticks > 0));
+    std::iter::once(("SourceTV's camera".to_owned(), None))
+        .chain(
+            timeline::choices(players)
+                .into_iter()
+                .map(|(name, user_id)| (name, Some(user_id))),
+        )
+        .collect()
 }
 
 /// How large a clip's video is: TF2 records at its window's size, and the encoder can scale the
@@ -283,7 +253,7 @@ impl ClipResolution {
 /// The length of a clip, as the dialog shows it: `8.0 s`
 #[must_use]
 pub fn length_text(start: u32, end: u32, interval_per_tick: f32) -> String {
-    let seconds = f64::from(end.saturating_sub(start)) * tick_seconds(interval_per_tick);
+    let seconds = clip_seconds(start, end, interval_per_tick);
     format!("{seconds:.1} s")
 }
 
@@ -433,13 +403,6 @@ mod tests {
     #[test]
     fn test_opening_range() {
         assert_eq!(opening_range(9107, 0.015), (266, 933));
-        assert_eq!(earliest_start(0.015), 266);
-    }
-
-    #[test]
-    fn test_frames() {
-        assert_eq!(frames(312, 845, 0.015), 480);
-        assert_eq!(frames(845, 312, 0.015), 0);
     }
 
     #[test]

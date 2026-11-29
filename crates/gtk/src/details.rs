@@ -6,7 +6,7 @@ use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
     bookmarks,
-    clip::ClipResolution,
+    clip::{self, ClipResolution},
     format,
     play::{self, PlayOption, PlayState},
     screens::{
@@ -383,34 +383,12 @@ impl DetailsView {
         let loaded = matches!(details.demo(), Some(Ok(_)));
         imp.tags_button.set_sensitive(loaded);
         // The Rename button and the Delete menu item follow their actions
-        for name in ["rename", "delete"] {
-            if let Some(action) = self
-                .actions
-                .lookup_action(name)
-                .and_downcast::<gio::SimpleAction>()
-            {
-                action.set_enabled(
-                    details.can_rename_or_delete() && !context.clip.is_recording(details.path()),
-                );
-            }
-        }
-        if let Some(action) = self
-            .actions
-            .lookup_action("cancel-clip")
-            .and_downcast::<gio::SimpleAction>()
-        {
-            action.set_enabled(context.clip.state.can_cancel());
-        }
-        let can_record = details.can_record_clip(context);
-        for name in ["record-clip", "record-clip-event", "record-clip-highlight"] {
-            if let Some(action) = self
-                .actions
-                .lookup_action(name)
-                .and_downcast::<gio::SimpleAction>()
-            {
-                action.set_enabled(can_record);
-            }
-        }
+        self.set_actions_enabled(&["rename", "delete"], details.can_rename_or_delete(context));
+        self.set_actions_enabled(&["cancel-clip"], details.can_cancel_clip(context));
+        self.set_actions_enabled(
+            &["record-clip", "record-clip-event", "record-clip-highlight"],
+            details.can_record_clip(context),
+        );
         self.render_clip(details, context);
 
         self.rendering.during(|| {
@@ -450,7 +428,23 @@ impl DetailsView {
             imp.clip_label.set_label(&text);
         }
         imp.clip_hint.set_visible(status.hint().is_some());
-        imp.clip_hint.set_tooltip_text(status.hint());
+        // Setting a tooltip queries the pointer, a round trip to the X server, and every message
+        // renders
+        if imp.clip_hint.tooltip_text().as_deref() != status.hint() {
+            imp.clip_hint.set_tooltip_text(status.hint());
+        }
+    }
+
+    fn set_actions_enabled(&self, names: &[&str], enabled: bool) {
+        for name in names {
+            if let Some(action) = self
+                .actions
+                .lookup_action(name)
+                .and_downcast::<gio::SimpleAction>()
+            {
+                action.set_enabled(enabled);
+            }
+        }
     }
 
     fn render_demo(&self, demo: &Demo) {
@@ -591,8 +585,8 @@ impl DetailsView {
     fn render_play(&self, details: &Details, context: &Context) {
         let imp = self.page.imp();
         let preferred = context.settings.preferred_play_option;
-        let connected = context.rcon_free();
-        let recording = context.clip.state.is_running();
+        let rcon = context.rcon_unavailable();
+        let connected = rcon.is_none();
         let button = details.play_button();
         self.preferred.set(preferred);
 
@@ -610,7 +604,7 @@ impl DetailsView {
         imp.play
             .set_sensitive(button.is_enabled(preferred, connected));
         imp.play
-            .set_tooltip_text(preferred.unavailable_reason(context.rcon.is_connected(), recording));
+            .set_tooltip_text(preferred.unavailable_reason(rcon));
         // Gray while the option can't run, as DemoMan's, rather than a faded blue; the menu
         // beside it stays blue, as its option can
         if preferred.is_available(connected) {
@@ -749,15 +743,15 @@ impl DetailsView {
                 }
             }
             Some(DetailsDialog::Clip(dialog)) => {
-                if self.dialog.is_none()
-                    && let Some(Ok(summary)) = details.summary()
-                {
-                    self.dialog = Some(DialogView::Clip(self.clip_view(dialog, summary, &parent)));
-                }
-                if let (Some(DialogView::Clip(view)), Some(Ok(summary))) =
-                    (&self.dialog, details.summary())
-                {
-                    render_clip_dialog(view, dialog, summary);
+                if let Some(Ok(summary)) = details.summary() {
+                    if self.dialog.is_none() {
+                        self.dialog =
+                            Some(DialogView::Clip(self.clip_view(dialog, summary, &parent)));
+                    }
+                    if let Some(DialogView::Clip(view)) = &self.dialog {
+                        let unavailable = details.clip_unavailable(context);
+                        render_clip_dialog(view, dialog, summary, unavailable);
+                    }
                 }
             }
             Some(DetailsDialog::DeleteBookmark {
@@ -790,16 +784,7 @@ impl DetailsView {
             Appearance::Suggested,
             &self.send_dialog,
         );
-        let tick = adw::EntryRow::builder()
-            .title("Tick")
-            .text(dialog.tick())
-            .input_purpose(gtk::InputPurpose::Digits)
-            .activates_default(true)
-            .build();
-        tick.connect_changed({
-            let send = Rc::clone(&self.send);
-            move |entry| send(Msg::BookmarkTick(entry.text().into()))
-        });
+        let tick = tick_row("Tick", dialog.tick(), Msg::BookmarkTick, &self.send);
         let text = adw::EntryRow::builder()
             .title("Bookmark text")
             .text(dialog.text())
@@ -842,25 +827,17 @@ impl DetailsView {
     ) -> ClipView {
         let alert = dialogs::alert(
             "Record Clip",
-            "TF2 plays the demo and records the clip at 60 frames a second, to your Videos \
-             folder. It runs slower than the demo while it records.",
+            &format!(
+                "TF2 plays the demo and records the clip at {} frames a second, to your Videos \
+                 folder. It runs slower than the demo while it records.",
+                clip::FPS
+            ),
             "_Record",
             Appearance::Suggested,
             &self.send_dialog,
         );
-        let entry = |title: &str, text: &str, msg: fn(String) -> Msg| {
-            let row = adw::EntryRow::builder()
-                .title(title)
-                .text(text)
-                .input_purpose(gtk::InputPurpose::Digits)
-                .activates_default(true)
-                .build();
-            let send = Rc::clone(&self.send);
-            row.connect_changed(move |entry| send(msg(entry.text().into())));
-            row
-        };
-        let start = entry("Start tick", dialog.start(), Msg::ClipStart);
-        let end = entry("End tick", dialog.end(), Msg::ClipEnd);
+        let start = tick_row("Start tick", dialog.start(), Msg::ClipStart, &self.send);
+        let end = tick_row("End tick", dialog.end(), Msg::ClipEnd, &self.send);
 
         let (start_error, end_error, error) = (
             dialogs::error_label(),
@@ -879,34 +856,35 @@ impl DetailsView {
             alert.extra().append(row_error);
         }
 
-        let resolution = resolution_row(dialog.resolution(), Rc::clone(&self.send));
+        let resolution = {
+            let send = Rc::clone(&self.send);
+            dialogs::choice_row(
+                "Resolution",
+                &ClipResolution::ALL.map(ClipResolution::label),
+                ClipResolution::ALL
+                    .iter()
+                    .position(|&resolution| resolution == dialog.resolution()),
+                move |index| {
+                    if let Some(&picked) = ClipResolution::ALL.get(index) {
+                        send(Msg::ClipResolution(picked));
+                    }
+                },
+            )
+        };
         let options = dialogs::boxed_list(&resolution);
         alert.extra().append(&options);
         // A SourceTV demo's camera goes wherever SourceTV's did, so its clip can follow a player
         let follow_error = dialogs::error_label();
         if summary.is_stv {
-            let players = fragbook_app::clip::followable(summary);
-            let mut names = vec!["SourceTV's camera".to_owned()];
-            names.extend(players.iter().map(|(_, name)| name.clone()));
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            let row = adw::ComboRow::builder()
-                .title("Follow")
-                .model(&gtk::StringList::new(&names))
-                .use_subtitle(false)
-                .build();
-            let shown = dialog
-                .follow()
-                .and_then(|follow| players.iter().position(|(id, _)| *id == follow))
-                .map_or(0, |index| index + 1);
-            row.set_selected(u32::try_from(shown).unwrap_or(0));
-            row.connect_selected_notify({
-                let send = Rc::clone(&self.send);
-                move |row| {
-                    let follow = usize::try_from(row.selected())
-                        .ok()
-                        .and_then(|index| index.checked_sub(1))
-                        .and_then(|index| players.get(index))
-                        .map(|(id, _)| *id);
+            let choices = clip::follow_choices(summary);
+            let names: Vec<&str> = choices.iter().map(|(name, _)| name.as_str()).collect();
+            let shown = choices
+                .iter()
+                .position(|&(_, follow)| follow == dialog.follow());
+            let follows: Vec<_> = choices.iter().map(|&(_, follow)| follow).collect();
+            let send = Rc::clone(&self.send);
+            let row = dialogs::choice_row("Follow", &names, shown, move |index| {
+                if let Some(&follow) = follows.get(index) {
                     send(Msg::ClipFollow(follow));
                 }
             });
@@ -929,47 +907,50 @@ impl DetailsView {
     }
 }
 
-/// The clip dialog's choice of size, `shown` at first: TF2 records at its window's size, and the
-/// encoder can scale the frames down
-fn resolution_row(shown: ClipResolution, send: Rc<dyn Fn(Msg)>) -> adw::ComboRow {
-    let labels = ClipResolution::ALL.map(ClipResolution::label);
-    let row = adw::ComboRow::builder()
-        .title("Resolution")
-        .model(&gtk::StringList::new(&labels))
-        .use_subtitle(false)
+/// A row for a tick, `text` at first, whose edits are sent as `msg`
+fn tick_row(
+    title: &str,
+    text: &str,
+    msg: fn(String) -> Msg,
+    send: &Rc<dyn Fn(Msg)>,
+) -> adw::EntryRow {
+    let row = adw::EntryRow::builder()
+        .title(title)
+        .text(text)
+        .input_purpose(gtk::InputPurpose::Digits)
+        .activates_default(true)
         .build();
-    let index = ClipResolution::ALL
-        .iter()
-        .position(|&resolution| resolution == shown)
-        .unwrap_or(0);
-    row.set_selected(u32::try_from(index).unwrap_or(0));
-    row.connect_selected_notify(move |row| {
-        if let Some(&picked) = usize::try_from(row.selected())
-            .ok()
-            .and_then(|index| ClipResolution::ALL.get(index))
-        {
-            send(Msg::ClipResolution(picked));
-        }
-    });
+    let send = Rc::clone(send);
+    row.connect_changed(move |entry| send(msg(entry.text().into())));
     row
 }
 
-fn render_clip_dialog(view: &ClipView, dialog: &ClipDialog, summary: &GameSummary) {
+/// Renders the clip dialog, which can't record while it's `unavailable`, as when RCON went away
+fn render_clip_dialog(
+    view: &ClipView,
+    dialog: &ClipDialog,
+    summary: &GameSummary,
+    unavailable: Option<&str>,
+) {
     if view.start.text() != dialog.start() {
         view.start.set_text(dialog.start());
     }
     if view.end.text() != dialog.end() {
         view.end.set_text(dialog.end());
     }
-    let errors = dialog.field_errors(summary);
+    let check = dialog.check(summary);
+    let errors = check.field_errors();
     dialogs::show_error(&view.start_error, errors.start);
     dialogs::show_error(&view.end_error, errors.end);
-    dialogs::show_error(&view.follow_error, dialog.follow_error(summary));
-    dialogs::show_error(&view.error, dialog.error());
-    let length = dialog.length(summary).unwrap_or_default();
+    dialogs::show_error(&view.follow_error, check.follow_error());
+    // Why the last start failed first: the recording it let go runs a moment more
+    dialogs::show_error(&view.error, dialog.error().or(unavailable));
+    let length = check.length().unwrap_or_default();
     view.length.set_label(&length);
     view.length.set_visible(!length.is_empty());
-    view.alert.set_confirm_enabled(dialog.can_record(summary));
+    view.alert
+        .set_confirm_enabled(check.can_record() && unavailable.is_none());
+    view.alert.set_canceling(dialog.canceling());
 }
 
 fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32, writing: bool) {

@@ -13,6 +13,17 @@ fn test_expected_frames() {
 }
 
 #[test]
+fn test_can_follow() {
+    assert!(can_follow("Sherlock"));
+    assert!(can_follow("ΛLCHΣMIST"));
+    assert!(can_follow("El Uno Vegetal"));
+    assert!(!can_follow("x; quit"));
+    assert!(!can_follow("say \"hi\""));
+    assert!(!can_follow("a\nb"));
+    assert!(!can_follow(" "));
+}
+
+#[test]
 fn test_videos_dir() {
     let home = PathBuf::from("/home/a");
     let home = Some(home.as_path());

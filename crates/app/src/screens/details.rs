@@ -42,7 +42,7 @@ use crate::{
     clip::{self, Around, ClipResolution, FieldErrors},
     play::{self, PlayButton, PlayOption},
     players::{self, ScoreboardTab},
-    request::{Reply, Request, TickInterval},
+    request::{ClipRequest, Reply, Request, TickInterval},
     settings::SettingsChange,
     tags::{TagChange, TagPicker},
     timeline::{self, Category, SearchText, TimelineFilter},
@@ -223,6 +223,8 @@ pub struct ClipDialog {
     /// Why the recording didn't start
     error: Option<String>,
     starting: bool,
+    /// Canceled as it started: it closes as the start's reply comes, however it ended
+    canceling: bool,
 }
 
 impl ClipDialog {
@@ -248,20 +250,6 @@ impl ClipDialog {
         self.resolution
     }
 
-    /// The name TF2 is to follow, at the clip's start
-    fn follow_name(&self, summary: &GameSummary, start: u32) -> Option<String> {
-        clip::name_at(summary, self.follow?, start)
-    }
-
-    /// Why the clip can't follow the player picked, if it can't
-    #[must_use]
-    pub fn follow_error(&self, summary: &GameSummary) -> Option<&'static str> {
-        let start = self.ticks(summary).map_or(0, |(start, _)| start);
-        let name = self.follow_name(summary, start)?;
-        (!clip::can_follow(&name))
-            .then_some("TF2 can't be told to follow a name with a quote or a semicolon")
-    }
-
     /// Why the recording didn't start, if it didn't
     #[must_use]
     pub fn error(&self) -> Option<&str> {
@@ -274,35 +262,70 @@ impl ClipDialog {
         self.starting
     }
 
-    /// The ticks, or what's wrong with the fields, for the demo's parse
-    fn ticks(&self, summary: &GameSummary) -> Result<(u32, u32), FieldErrors> {
-        clip::validate(
+    /// Whether its start was canceled, which it waits for
+    #[must_use]
+    pub const fn canceling(&self) -> bool {
+        self.canceling
+    }
+
+    /// What the fields come to, for the demo's parse
+    #[must_use]
+    pub fn check(&self, summary: &GameSummary) -> ClipCheck {
+        let ticks = clip::validate(
             &self.start,
             &self.end,
             u32::from(summary.last_tick),
             summary.interval_per_tick,
-        )
+        );
+        let start = ticks.map_or(0, |(start, _)| start);
+        ClipCheck {
+            ticks,
+            follow: self
+                .follow
+                .and_then(|follow| clip::name_at(summary, follow, start)),
+            interval_per_tick: summary.interval_per_tick,
+            starting: self.starting,
+        }
+    }
+}
+
+/// What the clip dialog's fields come to, for the demo's parse: made once for each render, as it
+/// goes through the highlights for the name to follow
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipCheck {
+    /// The ticks, or what's wrong with the fields
+    ticks: Result<(u32, u32), FieldErrors>,
+    /// The name TF2 is to follow, at the clip's start
+    follow: Option<String>,
+    interval_per_tick: f32,
+    starting: bool,
+}
+
+impl ClipCheck {
+    /// What's wrong with the fields
+    #[must_use]
+    pub fn field_errors(&self) -> FieldErrors {
+        self.ticks.err().unwrap_or_default()
     }
 
-    /// What's wrong with the fields, for the demo's parse
+    /// Why the clip can't follow the player picked, if it can't
     #[must_use]
-    pub fn field_errors(&self, summary: &GameSummary) -> FieldErrors {
-        self.ticks(summary).err().unwrap_or(FieldErrors {
-            start: None,
-            end: None,
-        })
+    pub fn follow_error(&self) -> Option<&'static str> {
+        let name = self.follow.as_deref()?;
+        (!clip::can_follow(name))
+            .then_some("TF2 can't be told to follow a name with a quote or a semicolon")
     }
 
     /// How long the clip is, once its fields are right
     #[must_use]
-    pub fn length(&self, summary: &GameSummary) -> Option<String> {
-        let (start, end) = self.ticks(summary).ok()?;
-        Some(clip::length_text(start, end, summary.interval_per_tick))
+    pub fn length(&self) -> Option<String> {
+        let (start, end) = self.ticks.ok()?;
+        Some(clip::length_text(start, end, self.interval_per_tick))
     }
 
     #[must_use]
-    pub fn can_record(&self, summary: &GameSummary) -> bool {
-        !self.starting && self.ticks(summary).is_ok() && self.follow_error(summary).is_none()
+    pub fn can_record(&self) -> bool {
+        !self.starting && self.ticks.is_ok() && self.follow_error().is_none()
     }
 }
 
@@ -557,10 +580,17 @@ impl Details {
     }
 
     /// Whether Rename and Delete are offered: once the demo is read, but not while a change is
-    /// saved, whose reply goes by the demo's path, which a rename changes
+    /// saved, whose reply goes by the demo's path, which a rename changes, nor while a clip
+    /// records from it, as TF2 plays it through a link to its path
     #[must_use]
-    pub fn can_rename_or_delete(&self) -> bool {
-        self.loaded_demo().is_some() && !self.is_writing()
+    pub fn can_rename_or_delete(&self, context: &Context) -> bool {
+        self.loaded_demo().is_some() && !self.is_writing() && !context.clip.is_recording(&self.path)
+    }
+
+    /// Whether the recording of a clip of the demo can be canceled
+    #[must_use]
+    pub fn can_cancel_clip(&self, context: &Context) -> bool {
+        context.clip.is_recording(&self.path) && context.clip.state.can_cancel()
     }
 
     #[must_use]
@@ -649,10 +679,8 @@ impl Details {
                     played,
                 })];
             }
-            // Not the demo a clip records from, which TF2 plays through a link to its path
-            Msg::Rename | Msg::Delete if context.clip.is_recording(&self.path) => {}
-            Msg::Rename => self.open_demo_dialog(Dialog::rename),
-            Msg::Delete => self.open_demo_dialog(Dialog::delete),
+            Msg::Rename => self.open_demo_dialog(Dialog::rename, context),
+            Msg::Delete => self.open_demo_dialog(Dialog::delete, context),
             Msg::SteamProfile(user_id) => {
                 return self
                     .find_player(user_id)
@@ -700,13 +728,13 @@ impl Details {
         match msg {
             Msg::RecordClip(from) => self.open_clip_dialog(from, context),
             Msg::ClipStart(start) => {
-                if let Some(DetailsDialog::Clip(dialog)) = &mut self.dialog {
+                if let Some(dialog) = self.clip_dialog_mut() {
                     dialog.start = start;
                     dialog.error = None;
                 }
             }
             Msg::ClipEnd(end) => {
-                if let Some(DetailsDialog::Clip(dialog)) = &mut self.dialog {
+                if let Some(dialog) = self.clip_dialog_mut() {
                     dialog.end = end;
                     dialog.error = None;
                 }
@@ -715,7 +743,7 @@ impl Details {
             // the settings', which a pick made before the last one's change came back would
             // find unchanged.
             Msg::ClipResolution(resolution) => {
-                if let Some(DetailsDialog::Clip(dialog)) = &mut self.dialog
+                if let Some(dialog) = self.clip_dialog_mut()
                     && resolution != dialog.resolution
                 {
                     dialog.resolution = resolution;
@@ -727,16 +755,14 @@ impl Details {
             }
             Msg::ClipFollow(follow) => {
                 let stv = self.loaded_summary().is_some_and(|summary| summary.is_stv);
-                if let Some(DetailsDialog::Clip(dialog)) = &mut self.dialog
+                if let Some(dialog) = self.clip_dialog_mut()
                     && stv
                 {
                     dialog.follow = follow;
                     dialog.error = None;
                 }
             }
-            Msg::CancelClip
-                if context.clip.is_recording(&self.path) && context.clip.state.can_cancel() =>
-            {
+            Msg::CancelClip if self.can_cancel_clip(context) => {
                 return vec![Command::Request(Request::CancelClip)];
             }
             _ => {}
@@ -893,11 +919,9 @@ impl Details {
     /// Whether the recording the clip dialog asked for started: the dialog closes, or says why
     /// not
     fn clip_started(&mut self, result: Result<(), String>) -> Vec<Command> {
-        let dialog = match &mut self.dialog {
-            Some(DetailsDialog::Clip(dialog)) => Some(dialog),
-            _ => None,
-        };
-        match (dialog, result) {
+        match (self.clip_dialog_mut(), result) {
+            // Canceled as it started: whatever stopped it, the cancel did if nothing else
+            (Some(dialog), _) if dialog.canceling => self.dialog = None,
             (Some(_), Ok(())) => self.dialog = None,
             (Some(dialog), Err(error)) => {
                 dialog.starting = false;
@@ -1121,10 +1145,25 @@ impl Details {
     /// where the demo ends) and no other recording running
     #[must_use]
     pub fn can_record_clip(&self, context: &Context) -> bool {
-        cfg!(target_os = "linux")
-            && context.rcon.is_connected()
-            && !context.clip.state.is_running()
-            && self.loaded_summary().is_some()
+        cfg!(target_os = "linux") && context.rcon_free() && self.loaded_summary().is_some()
+    }
+
+    /// Why the open clip dialog can't record now, which it says, if it can't: RCON went away
+    /// since it opened, or a recording runs, as one let go after its start failed does a moment.
+    /// Not while it starts its own.
+    #[must_use]
+    pub fn clip_unavailable(&self, context: &Context) -> Option<&'static str> {
+        match &self.dialog {
+            Some(DetailsDialog::Clip(dialog)) if !dialog.starting => context.rcon_unavailable(),
+            _ => None,
+        }
+    }
+
+    fn clip_dialog_mut(&mut self) -> Option<&mut ClipDialog> {
+        match &mut self.dialog {
+            Some(DetailsDialog::Clip(dialog)) => Some(dialog),
+            _ => None,
+        }
     }
 
     fn open_clip_dialog(&mut self, from: Option<ClipFrom>, context: &Context) {
@@ -1136,13 +1175,14 @@ impl Details {
         };
         let last_tick = u32::from(summary.last_tick);
         // A SourceTV demo's camera goes wherever SourceTV's did, so a clip follows the player
-        // it's about: the highlight's first (a kill's killer), else the one picked
+        // it's about: the highlight's first (a kill's killer), by the ID the Follow choices
+        // have, which is another for one who reconnected since, else the one picked
         let follow = if summary.is_stv {
             let from_highlight = match from {
                 Some(ClipFrom::Highlight(index)) => summary.highlights.get(index).and_then(|h| {
                     timeline::involved_players(&h.event)
                         .first()
-                        .map(|player| player.user_id)
+                        .map(|player| timeline::player_of(player.user_id, &summary.aliases))
                 }),
                 _ => None,
             };
@@ -1180,12 +1220,13 @@ impl Details {
             resolution: context.settings.clip_resolution,
             error: None,
             starting: false,
+            canceling: false,
         }));
     }
 
-    fn open_demo_dialog(&mut self, dialog: impl FnOnce(&Demo) -> Dialog) {
+    fn open_demo_dialog(&mut self, dialog: impl FnOnce(&Demo) -> Dialog, context: &Context) {
         if self.dialog.is_none()
-            && self.can_rename_or_delete()
+            && self.can_rename_or_delete(context)
             && let Some(demo) = self.loaded_demo()
         {
             self.dialog = Some(DetailsDialog::Demo(dialog(demo)));
@@ -1211,23 +1252,28 @@ impl Details {
                     self.dialog = None;
                     Vec::new()
                 }
-                dialogs::Msg::Confirm if can_record && !dialog.starting => {
+                // Stops the start, which may otherwise take the user off a server first
+                dialogs::Msg::Close if !dialog.canceling => {
+                    dialog.canceling = true;
+                    vec![Command::Request(Request::CancelClip)]
+                }
+                dialogs::Msg::Confirm if can_record => {
                     let Some(summary) = summary else {
                         return Vec::new();
                     };
-                    let Ok((start, end)) = dialog.ticks(&summary) else {
+                    let check = dialog.check(&summary);
+                    let (true, Ok((start, end))) = (check.can_record(), check.ticks) else {
                         return Vec::new();
                     };
                     dialog.starting = true;
-                    vec![Command::Request(Request::RecordClip {
+                    vec![Command::Request(Request::RecordClip(ClipRequest {
                         path: self.path.clone(),
                         start,
                         end,
                         interval_per_tick: TickInterval(summary.interval_per_tick),
-                        last_tick: u32::from(summary.last_tick),
-                        follow: dialog.follow_name(&summary, start),
+                        follow: check.follow,
                         resolution: dialog.resolution,
-                    })]
+                    }))]
                 }
                 _ => Vec::new(),
             },
@@ -1543,7 +1589,7 @@ mod tests {
         let now = Instant::now();
         details.update(Msg::ToggleTag("scrim".into()), &context(), now);
 
-        assert!(!details.can_rename_or_delete());
+        assert!(!details.can_rename_or_delete(&context()));
         for msg in [Msg::Rename, Msg::Delete] {
             details.update(msg, &context(), now);
             assert!(details.dialog().is_none());
@@ -1567,7 +1613,7 @@ mod tests {
             },
             now,
         );
-        assert!(details.can_rename_or_delete());
+        assert!(details.can_rename_or_delete(&context()));
         details.update(Msg::Rename, &context(), now);
         assert!(details.dialog().is_some());
     }
@@ -2247,17 +2293,27 @@ mod tests {
         }
     }
 
+    // Recording needs Linux for now: elsewhere the page offers none (`can_record_clip`)
+    #[cfg(target_os = "linux")]
     mod clips {
         use std::{sync::Arc, time::Instant};
 
-        use fragbook_core::demo::analyzer::{GameSummary, HighlightEvent};
+        use fragbook_core::demo::{
+            DemoEvent,
+            analyzer::{GameSummary, HighlightEvent},
+        };
 
         use super::{Details, DetailsDialog, Msg, PATH, bookmark, loaded, parse_generation};
         use crate::{
             clip::{ClipResolution, ClipState, ClipStatus},
             rcon_monitor::RconStatus,
-            request::{Reply, Request, TickInterval},
-            screens::{Command, Context, UiEffect, details::ClipFrom, dialogs, tests::context},
+            request::{ClipRequest, Reply, Request, TickInterval},
+            screens::{
+                Command, Context, UiEffect,
+                details::{ClipDialog, ClipFrom},
+                dialogs,
+                tests::context,
+            },
             settings::SettingsChange,
             timeline::tests::{chat, kill},
         };
@@ -2265,23 +2321,30 @@ mod tests {
         /// The page with its demo and its parse: a kill at tick 2000 and a chat at 3000, in a
         /// demo that plays to 9107
         fn parsed() -> Details {
-            let mut details = loaded(vec![bookmark(4000, "General")]);
+            with_summary(
+                vec![bookmark(4000, "General")],
+                GameSummary {
+                    interval_per_tick: 0.015,
+                    last_tick: 9107_u32.into(),
+                    highlights: vec![
+                        HighlightEvent {
+                            tick: 2000_u32.into(),
+                            event: kill(1, 2),
+                        },
+                        HighlightEvent {
+                            tick: 3000_u32.into(),
+                            event: chat(1, "Alice", "gg"),
+                        },
+                    ],
+                    ..GameSummary::default()
+                },
+            )
+        }
+
+        /// The page with its demo, of `events`, and its parse
+        fn with_summary(events: Vec<DemoEvent>, summary: GameSummary) -> Details {
+            let mut details = loaded(events);
             let generation = parse_generation(&details.load_all());
-            let summary = GameSummary {
-                interval_per_tick: 0.015,
-                last_tick: 9107_u32.into(),
-                highlights: vec![
-                    HighlightEvent {
-                        tick: 2000_u32.into(),
-                        event: kill(1, 2),
-                    },
-                    HighlightEvent {
-                        tick: 3000_u32.into(),
-                        event: chat(1, "Alice", "gg"),
-                    },
-                ],
-                ..GameSummary::default()
-            };
             details.reply(
                 Reply::Details {
                     generation,
@@ -2292,17 +2355,21 @@ mod tests {
             details
         }
 
+        fn clip_dialog(details: &Details) -> &ClipDialog {
+            match details.dialog() {
+                Some(DetailsDialog::Clip(dialog)) => dialog,
+                other => panic!("no clip dialog: {other:?}"),
+            }
+        }
+
+        fn summary(details: &Details) -> Arc<GameSummary> {
+            Arc::clone(details.summary().unwrap().as_ref().unwrap())
+        }
+
         fn connected() -> Context {
             let mut context = context();
             context.rcon = RconStatus::Connected;
             context
-        }
-
-        fn ticks(details: &Details) -> (String, String) {
-            match details.dialog() {
-                Some(DetailsDialog::Clip(dialog)) => (dialog.start().into(), dialog.end().into()),
-                other => panic!("no clip dialog: {other:?}"),
-            }
         }
 
         #[test]
@@ -2317,7 +2384,8 @@ mod tests {
             ] {
                 let mut details = parsed();
                 details.update(Msg::RecordClip(from), &context, now);
-                assert_eq!(ticks(&details), (expected.0.into(), expected.1.into()));
+                let dialog = clip_dialog(&details);
+                assert_eq!((dialog.start(), dialog.end()), expected);
             }
         }
 
@@ -2339,6 +2407,28 @@ mod tests {
             assert!(unparsed.dialog().is_none());
         }
 
+        /// RCON going away with the dialog open: the dialog says so, and records nothing
+        #[test]
+        fn test_the_dialog_says_why_it_cant_record() {
+            let now = Instant::now();
+            let mut details = parsed();
+            details.update(Msg::RecordClip(None), &connected(), now);
+            assert_eq!(details.clip_unavailable(&connected()), None);
+            assert_eq!(
+                details.clip_unavailable(&context()),
+                Some(crate::play::RCON_REQUIRED)
+            );
+            assert_eq!(
+                details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now),
+                []
+            );
+            // Not of its own start, which the status shows as a recording
+            details.update(Msg::Dialog(dialogs::Msg::Confirm), &connected(), now);
+            let mut recording = connected();
+            recording.clip.state = ClipState::Starting;
+            assert_eq!(details.clip_unavailable(&recording), None);
+        }
+
         #[test]
         fn test_recording() {
             let now = Instant::now();
@@ -2346,15 +2436,10 @@ mod tests {
             let mut details = parsed();
             details.update(Msg::RecordClip(Some(ClipFrom::Highlight(0))), &context, now);
             details.update(Msg::ClipEnd("9500".into()), &context, now);
-            let Some(DetailsDialog::Clip(dialog)) = details.dialog() else {
-                panic!("no dialog");
-            };
-            let summary = Arc::clone(details.summary().unwrap().as_ref().unwrap());
-            assert_eq!(
-                dialog.field_errors(&summary).end,
-                Some("The demo ends before this")
-            );
-            assert!(!dialog.can_record(&summary));
+            let dialog = clip_dialog(&details);
+            let check = dialog.check(&summary(&details));
+            assert_eq!(check.field_errors().end, Some("The demo ends before this"));
+            assert!(!check.can_record());
             assert_eq!(
                 details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now),
                 []
@@ -2364,29 +2449,24 @@ mod tests {
             let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now);
             assert_eq!(
                 commands,
-                [Command::Request(Request::RecordClip {
+                [Command::Request(Request::RecordClip(ClipRequest {
                     path: PATH.into(),
                     start: 1667,
                     end: 2400,
                     interval_per_tick: TickInterval(0.015),
-                    last_tick: 9107,
                     follow: None,
                     resolution: ClipResolution::Window,
-                })]
+                }))]
             );
-            // Not twice, nor closed while it starts
+            // Not twice
             assert_eq!(
                 details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now),
                 []
             );
-            details.update(Msg::Dialog(dialogs::Msg::Close), &context, now);
-            assert!(details.dialog().is_some());
 
             // Refused: the dialog says why
             details.reply(Reply::ClipStarted(Err("TF2 wasn't found".into())), now);
-            let Some(DetailsDialog::Clip(dialog)) = details.dialog() else {
-                panic!("closed");
-            };
+            let dialog = clip_dialog(&details);
             assert_eq!(dialog.error(), Some("TF2 wasn't found"));
             assert!(!dialog.starting());
 
@@ -2409,6 +2489,38 @@ mod tests {
             );
         }
 
+        /// Cancel or Escape while the clip starts stops the start, which may otherwise take the
+        /// user off a server, and the dialog closes as its reply comes, whatever stopped it
+        #[test]
+        fn test_a_start_canceled() {
+            let now = Instant::now();
+            let context = connected();
+            for reply in [
+                Err("The clip was canceled".to_owned()),
+                Err("TF2 wasn't found".to_owned()),
+                // Started before the cancel came, which then lets the recording go
+                Ok(()),
+            ] {
+                let mut details = parsed();
+                details.update(Msg::RecordClip(None), &context, now);
+                details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now);
+                assert!(!clip_dialog(&details).canceling());
+                assert_eq!(
+                    details.update(Msg::Dialog(dialogs::Msg::Close), &context, now),
+                    [Command::Request(Request::CancelClip)]
+                );
+                let dialog = clip_dialog(&details);
+                assert!(dialog.starting() && dialog.canceling());
+                // Once
+                assert_eq!(
+                    details.update(Msg::Dialog(dialogs::Msg::Close), &context, now),
+                    []
+                );
+                assert_eq!(details.reply(Reply::ClipStarted(reply), now), []);
+                assert!(details.dialog().is_none());
+            }
+        }
+
         /// The dialog opens at the size last picked, and remembers each one picked, which the
         /// recording gets
         #[test]
@@ -2418,10 +2530,7 @@ mod tests {
             context.settings.clip_resolution = ClipResolution::P1080;
             let mut details = parsed();
             details.update(Msg::RecordClip(None), &context, now);
-            let resolution = |details: &Details| match details.dialog() {
-                Some(DetailsDialog::Clip(dialog)) => dialog.resolution(),
-                other => panic!("no clip dialog: {other:?}"),
-            };
+            let resolution = |details: &Details| clip_dialog(details).resolution();
             assert_eq!(resolution(&details), ClipResolution::P1080);
 
             let remember = |resolution| {
@@ -2446,11 +2555,10 @@ mod tests {
 
             details.update(Msg::ClipResolution(ClipResolution::Window), &context, now);
             let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now);
-            let [Command::Request(Request::RecordClip { resolution, .. })] = commands.as_slice()
-            else {
+            let [Command::Request(Request::RecordClip(request))] = commands.as_slice() else {
                 panic!("{commands:?}");
             };
-            assert_eq!(*resolution, ClipResolution::Window);
+            assert_eq!(request.resolution, ClipResolution::Window);
         }
 
         /// While a clip of the demo records, playing would take TF2 off it, and a rename or
@@ -2475,11 +2583,17 @@ mod tests {
                 details.update(Msg::Play(PlayOption::Rcon), &recording, now),
                 []
             );
+            let rcon = recording.rcon_unavailable();
             assert_eq!(
-                PlayOption::Rcon.unavailable_reason(true, true),
+                PlayOption::Rcon.unavailable_reason(rcon),
                 Some("A clip is being recorded")
             );
-            assert_eq!(PlayOption::CopyCommand.unavailable_reason(true, true), None);
+            assert_eq!(PlayOption::CopyCommand.unavailable_reason(rcon), None);
+            assert_eq!(
+                PlayOption::Rcon.unavailable_reason(context().rcon_unavailable()),
+                Some("RCON connection required")
+            );
+            assert!(!details.can_rename_or_delete(&recording));
             details.update(Msg::Rename, &recording, now);
             details.update(Msg::Delete, &recording, now);
             assert!(details.dialog().is_none());
@@ -2492,12 +2606,18 @@ mod tests {
         /// A SourceTV demo: the kill at 2000 is player 1's, who's named "Old Name" until a
         /// name change at 1000
         fn stv() -> Details {
+            with_summary(Vec::new(), stv_summary(1))
+        }
+
+        /// [`stv`]'s parse, where player 1's highlights have the user ID `before`: another for a
+        /// player who reconnected after them, at 3000, as "Uno Again"
+        fn stv_summary(before: u16) -> GameSummary {
+            use std::collections::HashMap;
+
             use fragbook_core::demo::analyzer::{Highlight, PlayerSummary};
 
             use crate::timeline::tests::snapshot;
 
-            let mut details = loaded(Vec::new());
-            let generation = parse_generation(&details.load_all());
             let player = |user_id: u16, names: &[&str]| PlayerSummary {
                 user_id: user_id.into(),
                 name: (*names.last().unwrap()).into(),
@@ -2505,7 +2625,7 @@ mod tests {
                 time_on_team: [100, 0],
                 ..PlayerSummary::default()
             };
-            let summary = GameSummary {
+            GameSummary {
                 is_stv: true,
                 interval_per_tick: 0.015,
                 last_tick: 9107_u32.into(),
@@ -2524,7 +2644,7 @@ mod tests {
                         tick: 1000_u32.into(),
                         event: Highlight::NameChange {
                             player: snapshot(
-                                1,
+                                before,
                                 "Old Name",
                                 fragbook_core::demo::analyzer::Team::Red,
                             ),
@@ -2534,19 +2654,54 @@ mod tests {
                     },
                     HighlightEvent {
                         tick: 2000_u32.into(),
-                        event: kill(1, 2),
+                        event: kill(before, 2),
                     },
-                ],
-                ..GameSummary::default()
-            };
-            details.reply(
-                Reply::Details {
-                    generation,
-                    result: Ok(Arc::new(summary)),
+                ]
+                .into_iter()
+                .chain((before != 1).then(|| HighlightEvent {
+                    tick: 3000_u32.into(),
+                    event: Highlight::PlayerConnected {
+                        player: snapshot(
+                            1,
+                            "Uno Again",
+                            fragbook_core::demo::analyzer::Team::Other,
+                        ),
+                    },
+                }))
+                .collect(),
+                aliases: if before == 1 {
+                    HashMap::new()
+                } else {
+                    HashMap::from([(before.into(), 1_u16.into())])
                 },
-                Instant::now(),
-            );
-            details
+                ..GameSummary::default()
+            }
+        }
+
+        /// A player who reconnected has another user ID in the highlights from before: the
+        /// clip follows them all the same, by the name they had then
+        #[test]
+        fn test_a_sourcetv_clip_follows_a_reconnected_player() {
+            let now = Instant::now();
+            let context = connected();
+            let mut details = with_summary(Vec::new(), stv_summary(9));
+            details.update(Msg::RecordClip(Some(ClipFrom::Highlight(1))), &context, now);
+            // As the Follow choices have them
+            assert_eq!(clip_dialog(&details).follow(), Some(1_u16.into()));
+            let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now);
+            let [Command::Request(Request::RecordClip(request))] = commands.as_slice() else {
+                panic!("{commands:?}");
+            };
+            assert_eq!(request.follow.as_deref(), Some("El Uno Vegetal"));
+
+            let summary = summary(&details);
+            for user_id in [1_u16, 9] {
+                let name_at = |tick| crate::clip::name_at(&summary, user_id.into(), tick);
+                assert_eq!(name_at(999).as_deref(), Some("Old Name"));
+                assert_eq!(name_at(1000).as_deref(), Some("El Uno Vegetal"));
+                // Back under another name, which no name change says
+                assert_eq!(name_at(3000).as_deref(), Some("Uno Again"));
+            }
         }
 
         /// A SourceTV clip follows the player it's about, by their name at its start
@@ -2556,39 +2711,43 @@ mod tests {
             let context = connected();
             let mut details = stv();
             details.update(Msg::RecordClip(Some(ClipFrom::Highlight(1))), &context, now);
-            let Some(DetailsDialog::Clip(dialog)) = details.dialog() else {
-                panic!("no dialog");
-            };
+            let dialog = clip_dialog(&details);
             assert_eq!(dialog.follow(), Some(1_u16.into()));
             let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now);
-            let [Command::Request(Request::RecordClip { follow, .. })] = commands.as_slice() else {
+            let [Command::Request(Request::RecordClip(request))] = commands.as_slice() else {
                 panic!("{commands:?}");
             };
-            assert_eq!(follow.as_deref(), Some("El Uno Vegetal"));
+            assert_eq!(request.follow.as_deref(), Some("El Uno Vegetal"));
 
             // One whose name TF2 can't take
             let mut details = stv();
             details.update(Msg::RecordClip(Some(ClipFrom::Highlight(1))), &context, now);
             details.update(Msg::ClipFollow(Some(2_u16.into())), &context, now);
-            let summary = Arc::clone(details.summary().unwrap().as_ref().unwrap());
-            let Some(DetailsDialog::Clip(dialog)) = details.dialog() else {
-                panic!("no dialog");
-            };
-            assert!(dialog.follow_error(&summary).is_some());
-            assert!(!dialog.can_record(&summary));
+            let summary = summary(&details);
+            let check = clip_dialog(&details).check(&summary);
+            assert!(check.follow_error().is_some());
+            assert!(!check.can_record());
+            // Not even if asked
+            assert_eq!(
+                details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now),
+                []
+            );
             // SourceTV's camera instead
             details.update(Msg::ClipFollow(None), &context, now);
             let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now);
-            let [Command::Request(Request::RecordClip { follow, .. })] = commands.as_slice() else {
+            let [Command::Request(Request::RecordClip(request))] = commands.as_slice() else {
                 panic!("{commands:?}");
             };
-            assert_eq!(*follow, None);
+            assert_eq!(request.follow, None);
 
-            let followable: Vec<_> = crate::clip::followable(&summary)
+            let choices: Vec<_> = crate::clip::follow_choices(&summary)
                 .into_iter()
-                .map(|(_, name)| name)
+                .map(|(name, _)| name)
                 .collect();
-            assert_eq!(followable, ["El Uno Vegetal", "say \"hi\""]);
+            assert_eq!(
+                choices,
+                ["SourceTV's camera", "El Uno Vegetal", "say \"hi\""]
+            );
             assert_eq!(
                 crate::clip::name_at(&summary, 1_u16.into(), 999).as_deref(),
                 Some("Old Name")
@@ -2603,9 +2762,7 @@ mod tests {
             let mut details = parsed();
             details.update(Msg::RecordClip(Some(ClipFrom::Highlight(0))), &context, now);
             details.update(Msg::ClipFollow(Some(1_u16.into())), &context, now);
-            let Some(DetailsDialog::Clip(dialog)) = details.dialog() else {
-                panic!("no dialog");
-            };
+            let dialog = clip_dialog(&details);
             assert_eq!(dialog.follow(), None);
         }
 

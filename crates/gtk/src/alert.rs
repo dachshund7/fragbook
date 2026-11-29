@@ -105,6 +105,16 @@ impl Alert {
         self.imp().confirm.set_sensitive(enabled);
     }
 
+    /// Shows that Cancel was taken, while what it stops ends
+    pub fn set_canceling(&self, canceling: bool) {
+        let cancel = &self.imp().cancel;
+        let label = if canceling { "Canceling…" } else { "_Cancel" };
+        if cancel.label().as_deref() != Some(label) {
+            cancel.set_label(label);
+        }
+        cancel.set_sensitive(!canceling);
+    }
+
     /// Leaves only a Close button, as once a batch lists its failures
     pub fn only_close(&self) {
         let imp = self.imp();

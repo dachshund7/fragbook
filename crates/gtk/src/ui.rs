@@ -336,13 +336,7 @@ impl Ui {
                 gio::Cancellable::NONE,
                 log_error("open a link"),
             ),
-            UiEffect::ShowInFolder(path) => {
-                gtk::FileLauncher::new(Some(&gio::File::for_path(path))).open_containing_folder(
-                    Some(window),
-                    gio::Cancellable::NONE,
-                    log_error("show the demo in its folder"),
-                );
-            }
+            UiEffect::ShowInFolder(path) => show_in_folder(window, &path, "the demo"),
             UiEffect::PickFolder => self.pick_folder(),
             UiEffect::SetSearchText { text, caret } => {
                 if let Target::Page(id) = target
@@ -370,12 +364,7 @@ impl Ui {
                     let Some(window) = weak.upgrade() else {
                         return;
                     };
-                    gtk::FileLauncher::new(Some(&gio::File::for_path(&path)))
-                        .open_containing_folder(Some(&window), gio::Cancellable::NONE, |result| {
-                            if let Err(error) = result {
-                                log::error!("Could not show the clip in its folder: {error}");
-                            }
-                        });
+                    show_in_folder(&window, &path, "the clip");
                 });
                 window.toasts().add_toast(toast);
             }
@@ -443,6 +432,19 @@ impl Ui {
 type MakeMsg = fn() -> Msg;
 
 /// The `win.*` actions of the main menu, the library page and the settings
+/// Opens the folder of the file at `path`, `what` it is, showing it there
+fn show_in_folder(window: &Window, path: &str, what: &'static str) {
+    gtk::FileLauncher::new(Some(&gio::File::for_path(path))).open_containing_folder(
+        Some(window),
+        gio::Cancellable::NONE,
+        move |result| {
+            if let Err(error) = result {
+                log::error!("Could not show {what} in its folder: {error}");
+            }
+        },
+    );
+}
+
 fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
     let about = gio::SimpleAction::new("about", None);
     about.connect_activate({

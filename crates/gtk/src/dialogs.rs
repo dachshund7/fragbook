@@ -62,6 +62,33 @@ pub fn boxed_list(row: &impl IsA<gtk::Widget>) -> gtk::ListBox {
     list
 }
 
+/// A row to pick one of `labels`, `selected` at first (else the first), which gives `on_pick`
+/// the index of each one picked
+pub fn choice_row(
+    title: &str,
+    labels: &[&str],
+    selected: Option<usize>,
+    on_pick: impl Fn(usize) + 'static,
+) -> adw::ComboRow {
+    let row = adw::ComboRow::builder()
+        .title(title)
+        .model(&gtk::StringList::new(labels))
+        .use_subtitle(false)
+        .build();
+    // Set before the handler, which would send the pick back
+    row.set_selected(
+        selected
+            .and_then(|index| u32::try_from(index).ok())
+            .unwrap_or(0),
+    );
+    row.connect_selected_notify(move |row| {
+        if let Ok(index) = usize::try_from(row.selected()) {
+            on_pick(index);
+        }
+    });
+    row
+}
+
 pub fn show_error(label: &gtk::Label, error: Option<&str>) {
     label.set_label(error.unwrap_or_default());
     label.set_visible(error.is_some());

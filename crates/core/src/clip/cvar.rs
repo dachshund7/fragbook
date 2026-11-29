@@ -1,11 +1,16 @@
 //! The game settings a recording reads over RCON, changes and puts back, and the note that keeps
 //! what to put back on disk, in case Fragbook or TF2 goes before it could
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use serde::{Deserialize, Serialize};
 
-use super::vdm::{FPS, Restore};
+use super::{FPS, vdm::Restore};
 
 /// The command that lifts the mute of an unfocused TF2, sent once `snd_mute_losefocus` is 0
 /// ([`Settings::unmute_command`]). It opens TF2's sound again on the default output.
@@ -170,14 +175,42 @@ impl Note {
     /// Reads the note at `path`, `None` if there's none
     ///
     /// # Errors
-    /// If it can't be read, or isn't a note
+    /// If it can't be read, or isn't a note this version can read, as
+    /// [`io::ErrorKind::InvalidData`]
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
         match std::fs::read(path) {
             Ok(json) => serde_json::from_slice(&json)
                 .map(Some)
-                .map_err(io::Error::other),
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Moves the note at `path`, one that can't be read, aside, to
+    /// `<name>.unreadable-<time>-<pid>-<n>` beside it, which never replaces a file, and returns
+    /// where: what it held can't be put back, but is kept
+    ///
+    /// # Errors
+    /// If it can't be moved
+    pub fn set_aside(path: &Path) -> io::Result<std::path::PathBuf> {
+        static ASIDE: AtomicU64 = AtomicU64::new(0);
+
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        loop {
+            let mut name = path.file_name().unwrap_or_default().to_owned();
+            name.push(format!(
+                ".unreadable-{time}-{}-{}",
+                std::process::id(),
+                ASIDE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let aside = path.with_file_name(name);
+            if super::session::rename_new(path, &aside)? {
+                return Ok(aside);
+            }
         }
     }
 }
@@ -353,5 +386,32 @@ mod tests {
         };
         note.save(&path).unwrap();
         assert_eq!(Note::load(&path).unwrap(), Some(note));
+    }
+
+    /// A note this version can't read is set aside, each one apart, and one that can't be read
+    /// at all is no such note
+    #[test]
+    fn test_an_unreadable_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.json");
+        let mut aside = Vec::new();
+        for held in ["not a note", "nor this"] {
+            std::fs::write(&path, held).unwrap();
+            let error = Note::load(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let set = Note::set_aside(&path).unwrap();
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_to_string(&set).unwrap(), held);
+            aside.push(set);
+        }
+        assert_ne!(aside[0], aside[1]);
+        let name = aside[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("note.json.unreadable-"), "{name}");
+
+        std::fs::create_dir(&path).unwrap();
+        assert_ne!(
+            Note::load(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

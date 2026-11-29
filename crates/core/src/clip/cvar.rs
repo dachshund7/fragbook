@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use super::vdm::{FPS, Restore};
 
+/// The command that lifts the mute of an unfocused TF2, sent once `snd_mute_losefocus` is 0
+/// ([`Settings::unmute_command`]). It opens TF2's sound again on the default output.
+pub const RESTART_SOUND: &str = "snd_restart";
+
 /// The command that reads the settings a recording needs
 pub const READ_COMMAND: &str = "host_framerate; snd_mute_losefocus; engine_no_focus_sleep; volume; spec_autodirector; \
      cl_spec_carrieditems";
@@ -51,12 +55,13 @@ impl Settings {
         self.volume <= 0.0
     }
 
-    /// The commands that make TF2 record sound while unfocused, if it doesn't: it mutes as it loses
-    /// focus while `snd_mute_losefocus` is 1, and only a focus change, or `snd_restart` with it at
-    /// 0, lifts that
+    /// The command that has TF2 record sound while unfocused, if it doesn't: it mutes as it loses
+    /// focus while `snd_mute_losefocus` is 1, and only a focus change, or [`RESTART_SOUND`] with
+    /// it at 0, lifts that. TF2 refuses it while it plays a demo or is on a server (the setting is
+    /// `notconnected`), and answers it all the same.
     #[must_use]
-    pub fn unmute_commands(&self) -> Option<&'static str> {
-        (self.snd_mute_losefocus != 0.0).then_some("snd_mute_losefocus 0; snd_restart")
+    pub fn unmute_command(&self) -> Option<&'static str> {
+        (self.snd_mute_losefocus != 0.0).then_some("snd_mute_losefocus 0")
     }
 
     /// What the end of a recording puts back, of one that follows a player if `follows`
@@ -72,18 +77,20 @@ impl Settings {
     }
 }
 
-/// The value of `name` in an answer that has a line like `"volume" = "0.09" ( def. "1.0" )`
+/// The value of `name` in an answer that has `"volume" = "0.09"` in it, which TF2 prints in one
+/// piece. The pieces around it (the default, the flags, the help, the line breaks) come out of
+/// order while TF2 plays a demo, as ` client"cl_spec_carrieditems" = "1" archive`, or not at all,
+/// so it's looked for anywhere rather than at a line's start. The quote before the name keeps a
+/// longer name ending in it, as `"snd_volume"`, from matching.
 fn value(answer: &str, name: &str) -> Option<f32> {
-    answer.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix('"')?.strip_prefix(name)?;
-        let rest = rest.strip_prefix("\" = \"")?;
-        let (number, _) = rest.split_once('"')?;
-        number
-            .trim()
-            .parse()
-            .ok()
-            .filter(|value: &f32| value.is_finite())
-    })
+    let key = format!("\"{name}\" = \"");
+    let at = answer.find(&key)?;
+    let (number, _) = answer.get(at + key.len()..)?.split_once('"')?;
+    number
+        .trim()
+        .parse()
+        .ok()
+        .filter(|value: &f32| value.is_finite())
 }
 
 /// What a recording changed, kept on disk from before the change until the settings are back
@@ -110,7 +117,7 @@ impl Note {
         Self {
             host_framerate: settings.host_framerate,
             snd_mute_losefocus: settings
-                .unmute_commands()
+                .unmute_command()
                 .map(|_| settings.snd_mute_losefocus),
             spec_autodirector: (follows && settings.spec_autodirector != 0.0)
                 .then_some(settings.spec_autodirector),
@@ -200,10 +207,7 @@ mod tests {
                 cl_spec_carrieditems: 1.0,
             }
         );
-        assert_eq!(
-            settings.unmute_commands(),
-            Some("snd_mute_losefocus 0; snd_restart")
-        );
+        assert_eq!(settings.unmute_command(), Some("snd_mute_losefocus 0"));
     }
 
     /// What doesn't parse refuses the recording, rather than putting RCON's text in the `.vdm`
@@ -218,11 +222,53 @@ mod tests {
             Settings::parse(&ANSWER.replace("\"0\"\n", "\"nan\"\n")),
             None
         );
-        // Another setting whose name starts with it
+        // Another setting whose name starts with it, or ends with it
         assert_eq!(
             value("\"host_framerate_x\" = \"3\"", "host_framerate"),
             None
         );
+        assert_eq!(value("\"snd_volume\" = \"1\"", "volume"), None);
+    }
+
+    /// TF2's answer while it plays a demo, as RCON had it: the pieces around each value come out
+    /// of order, and the last value no longer starts a line
+    const ANSWER_PLAYING: &str = "\"host_framerate\" = \"0\"\n - Set to lock per-frame time \
+        elapse.\n\"snd_mute_losefocus\" = \"1\" archive\n notconnected\n\"engine_no_focus_sleep\" \
+        = \"0\" ( def. \"50\" )\n archive\n\"volume\" = \"0.09\" ( def. \"1.0\" ) min. 0.000000 \
+        max. 1.000000\n archive\n - Sound volume\n\"spec_autodirector\" = \"0\" ( def. \"1\" )\n \
+        client clientcmd_can_execute\n - Auto-director chooses best view modes while \
+        spectating\n client\"cl_spec_carrieditems\" = \"1\" archive\n\n - Show non-standard \
+        items being carried by player you're spectating.\n";
+
+    #[test]
+    fn test_parse_while_playing_a_demo() {
+        assert_eq!(
+            Settings::parse(ANSWER_PLAYING),
+            Some(Settings {
+                host_framerate: 0.0,
+                snd_mute_losefocus: 1.0,
+                engine_no_focus_sleep: 0.0,
+                volume: 0.09,
+                spec_autodirector: 0.0,
+                cl_spec_carrieditems: 1.0,
+            })
+        );
+        // Each alone, as TF2 answered it then: its line break before it, its rest missing
+        for (answer, name, expected) in [
+            (
+                "\n\"host_framerate\" = \"0\" - Set to lock per-frame time elapse.\n",
+                "host_framerate",
+                0.0,
+            ),
+            (
+                "\"engine_no_focus_sleep\" = \"0\" ( def. \"50\" )",
+                "engine_no_focus_sleep",
+                0.0,
+            ),
+            ("\"volume\" = \"0.09\"", "volume", 0.09),
+        ] {
+            assert_eq!(value(answer, name), Some(expected), "{answer:?}");
+        }
     }
 
     #[test]

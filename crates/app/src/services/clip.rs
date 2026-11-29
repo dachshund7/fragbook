@@ -5,7 +5,9 @@
 //! applied, so that the settings read next are the user's; they're read over RCON and the note
 //! written, before anything changes; the recording is made ready (the session, the `.vdm`, the
 //! guard), holding the lock, and put in the slot before anything else is awaited, so that
-//! quitting finds it; TF2 is unmuted if it mutes in the background; and then it plays the demo.
+//! quitting finds it; TF2 is unmuted if it mutes in the background, after a `disconnect` from the
+//! demo or server it may be on, which it refuses the setting on, and the recording refused if it
+//! still won't be; and then it plays the demo.
 //! However it ends, the recording sends the end commands itself, through the stop hook here,
 //! which deletes the note once TF2 answered them. A note left over is applied when RCON connects,
 //! and every 30 s while it stays connected, while no instance records.
@@ -301,7 +303,7 @@ mod linux {
                 format!("TF2's settings from the last clip couldn't be put back: {error}")
             })?;
         let answer = slot.send(clip::READ_COMMAND, &password).await?;
-        let settings = Settings::parse(&answer).ok_or("TF2's settings couldn't be read")?;
+        let settings = read_settings(&answer)?;
         if settings.is_silent() {
             return Err(
                 "TF2's volume is 0, so the clip would have no sound: turn it up first".into(),
@@ -345,7 +347,12 @@ mod linux {
             });
             Err(error)
         };
-        if let Some(unmute) = settings.unmute_commands() {
+        // Before the unmute, which takes TF2 off a server it's on: not for a demo it can't play
+        let command = match play::playdemo_command(&demo.to_string_lossy()) {
+            Ok(command) => command,
+            Err(error) => return fail(error.to_string(), true),
+        };
+        if let Some(unmute) = settings.unmute_command() {
             if slot.with_own(generation, |_| ()).is_none() {
                 return Err(LET_GO.into());
             }
@@ -353,10 +360,6 @@ mod linux {
                 return fail(error, true);
             }
         }
-        let command = match play::playdemo_command(&demo.to_string_lossy()) {
-            Ok(command) => command,
-            Err(error) => return fail(error.to_string(), true),
-        };
         // From here TF2 may play it, which the release then `disconnect`s from
         if slot
             .with_own(generation, Recording::playdemo_sent)
@@ -391,9 +394,14 @@ mod linux {
             })
     }
 
-    /// Unmutes TF2 in the background with `unmute`, which holds `snd_restart`: that opens TF2's
-    /// sound again on the default output, rather than the one the user picked for it, as the
-    /// demo's load may again, so each new stream is moved back there until the first frame
+    /// Unmutes TF2 in the background with `unmute` and then [`clip::RESTART_SOUND`], which opens
+    /// TF2's sound again on the default output, rather than the one the user picked for it, as the
+    /// demo's load may again, so each new stream is moved back there until the first frame.
+    ///
+    /// TF2 refuses the setting while it plays a demo or is on a server, so `disconnect` comes
+    /// first: the clip's `playdemo` would leave either anyway. It answers a setting it refused
+    /// too, so the restart waits until it's read back taken, and the recording is refused if it
+    /// isn't, rather than made silent: a restart's stream wouldn't be moved back.
     async fn unmute_where_it_plays(
         slot: &Arc<Slot>,
         generation: u64,
@@ -404,7 +412,11 @@ mod linux {
             .await
             .ok()
             .flatten();
-        slot.send(unmute, password).await?;
+        slot.send(&format!("disconnect; {unmute}"), password)
+            .await?;
+        let answer = slot.send(clip::READ_COMMAND, password).await?;
+        check_unmuted(&read_settings(&answer)?)?;
+        slot.send(clip::RESTART_SOUND, password).await?;
         if let Some(placement) = placement {
             let slot = Arc::clone(slot);
             tokio::task::spawn_blocking(move || {
@@ -559,8 +571,25 @@ mod linux {
         password: &str,
     ) -> Result<Option<String>, String> {
         let answer = slot.send(clip::READ_COMMAND, password).await?;
-        let now = Settings::parse(&answer).ok_or("TF2's settings couldn't be read")?;
-        Ok(note.commands(&now))
+        Ok(note.commands(&read_settings(&answer)?))
+    }
+
+    /// TF2's settings in its `answer` to [`clip::READ_COMMAND`], or the error that says they
+    /// couldn't be read, with the answer logged
+    fn read_settings(answer: &str) -> Result<Settings, String> {
+        Settings::parse(answer).ok_or_else(|| {
+            log::warn!("TF2's settings couldn't be read from its answer: {answer:?}");
+            "TF2's settings couldn't be read".to_owned()
+        })
+    }
+
+    /// Whether TF2 took the unmute, by `settings` read back after it, which it answers when it
+    /// refuses it too: a TF2 still muted in the background would make the clip silent
+    fn check_unmuted(settings: &Settings) -> Result<(), String> {
+        match settings.unmute_command() {
+            None => Ok(()),
+            Some(_) => Err("TF2 didn't unmute, so the clip would be silent".to_owned()),
+        }
     }
 
     /// Puts back what the note at `path` says, where TF2 still has it as the recording set it,
@@ -649,7 +678,7 @@ mod linux {
         use fragbook_core::clip::{self, Lock, Note, Settings};
         use tempfile::TempDir;
 
-        use super::{Clips, Starter, restore, stop_tf2};
+        use super::{Clips, Starter, check_unmuted, restore, stop_tf2};
         use crate::{
             clip::ClipResolution,
             clip::ClipState,
@@ -972,6 +1001,24 @@ mod linux {
             assert!(error.contains("volume is 0"), "{error}");
             assert!(fixture.seen.lock().unwrap().is_empty());
             assert!(!fixture.note().exists());
+        }
+
+        /// TF2 answers a change of `snd_mute_losefocus` it refused too, as it refuses one while
+        /// it plays a demo or is on a server: the setting read back refuses the recording, which
+        /// would be silent
+        #[test]
+        fn test_a_refused_unmute_refuses_the_recording() {
+            let settings = |snd_mute_losefocus| Settings {
+                host_framerate: 0.0,
+                snd_mute_losefocus,
+                engine_no_focus_sleep: 0.0,
+                volume: 1.0,
+                spec_autodirector: 1.0,
+                cl_spec_carrieditems: 0.0,
+            };
+            assert_eq!(check_unmuted(&settings(0.0)), Ok(()));
+            let refused = check_unmuted(&settings(1.0)).unwrap_err();
+            assert!(refused.contains("silent"), "{refused}");
         }
 
         /// The note a start wrote goes with it, when it fails

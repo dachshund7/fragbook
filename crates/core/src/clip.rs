@@ -33,7 +33,7 @@ use std::{
     time::Duration,
 };
 
-pub use cvar::{Note, READ_COMMAND, Settings};
+pub use cvar::{Note, READ_COMMAND, RESTART_SOUND, Settings};
 pub use recorder::{OnStatus, Recording, Started, StopHook};
 pub use session::{LINK_NAME, Lock, root};
 pub use vdm::{FPS, Restore, can_follow, end_commands};

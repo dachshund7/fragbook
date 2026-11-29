@@ -10,8 +10,9 @@ Linux and GNOME.
 ### Added
 
 - Recording part of a demo to an MP4, from a bookmark, a highlight of the timeline or the play
-  menu: TF2 plays the demo and records the clip at 60 frames a second in its window's size, and
-  the clip goes to `~/Videos/Fragbook`. It needs TF2 running with RCON, as the Play button does,
+  menu: TF2 plays the demo and records the clip at 60 frames a second, in its window's size or
+  scaled down to 1080p or 720p for a smaller file (the dialog remembers which), and the clip
+  goes to `~/Videos/Fragbook`. It needs TF2 running with RCON, as the Play button does,
   and ffmpeg with libx264. Linux only
 - A library of every demo folder you add, searched and sorted as one list, rather than one folder
   at a time. It follows the demos as they're recorded, renamed or deleted, by TF2 or a file

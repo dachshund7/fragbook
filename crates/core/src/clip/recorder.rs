@@ -98,7 +98,7 @@ impl Recording {
         on_status: OnStatus,
     ) -> Result<Started, Error> {
         super::ffmpeg::check()?;
-        let sink = Box::new(Encoder::new(config.output_dir.clone()));
+        let sink = Box::new(Encoder::new(config.output_dir.clone(), config.max_height));
         Self::start_with(config, lock, sink, stop, on_status)
     }
 

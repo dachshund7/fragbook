@@ -52,6 +52,16 @@ pub fn error_label() -> gtk::Label {
         .build()
 }
 
+/// A boxed list of `row`, as the dialogs show their fields, each list with its error below it
+pub fn boxed_list(row: &impl IsA<gtk::Widget>) -> gtk::ListBox {
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list.append(row);
+    list
+}
+
 pub fn show_error(label: &gtk::Label, error: Option<&str>) {
     label.set_label(error.unwrap_or_default());
     label.set_visible(error.is_some());
@@ -209,13 +219,8 @@ fn build(model: &Dialog, skip_trash: bool, send: &Rc<dyn Fn(dialogs::Msg)>) -> D
                 let send = Rc::clone(send);
                 move |entry| send(dialogs::Msg::Text(entry.text().into()))
             });
-            let list = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["boxed-list"])
-                .build();
-            list.append(&entry);
             let error = error_label();
-            dialog.extra().append(&list);
+            dialog.extra().append(&boxed_list(&entry));
             dialog.extra().append(&error);
             dialog.set_focus(Some(&entry));
 
@@ -477,12 +482,7 @@ impl AddFolderView {
 
         let (label_error, path_error) = (error_label(), error_label());
         for (row, error) in [(&label, &label_error), (&path, &path_error)] {
-            let list = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["boxed-list"])
-                .build();
-            list.append(row);
-            dialog.extra().append(&list);
+            dialog.extra().append(&boxed_list(row));
             dialog.extra().append(error);
         }
         dialog.present(Some(parent));

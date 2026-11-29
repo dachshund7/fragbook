@@ -279,6 +279,7 @@ mod recording {
                 tf2: Tf2Source::Pid(self.tf2.pid()),
                 timeouts: self.timeouts,
                 follow: self.follow.clone(),
+                max_height: None,
             };
             let sink = Box::new(Sink {
                 collected: Arc::clone(&self.collected),

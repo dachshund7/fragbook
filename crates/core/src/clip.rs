@@ -106,6 +106,9 @@ pub struct Config {
     /// The player whose view a SourceTV demo's clip shows, by the name they have at its start,
     /// else wherever SourceTV's camera is
     pub follow: Option<String>,
+    /// The most rows the clip's video has: TF2 records at its window's size, and ffmpeg scales
+    /// taller frames down to this, keeping their shape. None keeps the window's size.
+    pub max_height: Option<u32>,
 }
 
 /// How a recording is going

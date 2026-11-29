@@ -2,11 +2,13 @@
 //!
 //! Debug builds keep their own file (`settings-dev.json`), as dev and release builds of DemoMan
 //! kept their own webview storage. The keys are those DemoMan stored, so that importing its
-//! settings maps one to one, plus `colorScheme`, which it didn't have (it was always dark):
+//! settings maps one to one, plus `colorScheme`, which it didn't have (it was always dark), and
+//! `clipResolution`, the clip dialog's last pick (`window`, `1080p` or `720p`):
 //!
 //! ```json
 //! {
 //!   "backgroundAnalysis": true,
+//!   "clipResolution": "window",
 //!   "colorScheme": "system",
 //!   "demoDirs": [{ "path": "/home/me/tf/demos", "label": "My demos" }],
 //!   "preferredPlayOption": "rcon",
@@ -48,7 +50,7 @@ use fragbook_core::{paths, write_private_atomically};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 
-use crate::play::PlayOption;
+use crate::{clip::ClipResolution, play::PlayOption};
 
 /// The version of the file's layout that this version writes
 pub const VERSION: u64 = 1;
@@ -149,6 +151,8 @@ pub struct Settings {
     /// Analyze the demos of each folder listed in the background
     pub background_analysis: bool,
     pub color_scheme: ColorScheme,
+    /// The size the clip dialog records at, as it was last picked
+    pub clip_resolution: ClipResolution,
     /// Set from the first launch until the user has been asked whether to import DemoMan's
     /// settings. The RCON monitor doesn't ping meanwhile: with TF2 running on DemoMan's password,
     /// each ping with the new random one would be a failed login.
@@ -166,6 +170,7 @@ impl Settings {
             preferred_play_option: PlayOption::Rcon,
             background_analysis: true,
             color_scheme: ColorScheme::System,
+            clip_resolution: ClipResolution::Window,
             first_launch: true,
         }
     }
@@ -239,6 +244,7 @@ pub enum SettingsChange {
     PreferredPlayOption(PlayOption),
     BackgroundAnalysis(bool),
     ColorScheme(ColorScheme),
+    ClipResolution(ClipResolution),
     /// Ends the first launch: DemoMan's settings are imported, or else TF2's demo folder is
     /// added if it isn't listed. Nothing changes if it has ended already, as when another instance
     /// asked too and was answered first: the settings may have changed since.
@@ -261,6 +267,7 @@ impl SettingsChange {
             Self::PreferredPlayOption(option) => settings.preferred_play_option = option,
             Self::BackgroundAnalysis(enabled) => settings.background_analysis = enabled,
             Self::ColorScheme(scheme) => settings.color_scheme = scheme,
+            Self::ClipResolution(resolution) => settings.clip_resolution = resolution,
             Self::EndFirstLaunch { .. } if !settings.first_launch => {}
             Self::EndFirstLaunch {
                 import,
@@ -667,6 +674,12 @@ fn parse(object: &Map<String, Value>, bytes: &[u8], fallback: &Settings) -> (Set
         |value| value.as_str().and_then(ColorScheme::from_key),
         &mut problems,
     );
+    let clip_resolution = field(
+        object,
+        "clipResolution",
+        |value| value.as_str().and_then(ClipResolution::from_key),
+        &mut problems,
+    );
 
     // From the text rather than `object`, whose keys are sorted: DemoMan's form is an object
     let demo_dirs = if object.contains_key("demoDirs") {
@@ -697,6 +710,7 @@ fn parse(object: &Map<String, Value>, bytes: &[u8], fallback: &Settings) -> (Set
         preferred_play_option: preferred_play_option.unwrap_or(fallback.preferred_play_option),
         background_analysis: background_analysis.unwrap_or(fallback.background_analysis),
         color_scheme: color_scheme.unwrap_or(fallback.color_scheme),
+        clip_resolution: clip_resolution.unwrap_or(fallback.clip_resolution),
         // Not a problem when missing: only a new file has it
         first_launch: object
             .get("firstLaunch")
@@ -885,6 +899,10 @@ fn write_fields(object: &mut Map<String, Value>, settings: &Settings) {
         settings.background_analysis.into(),
     );
     object.insert("colorScheme".into(), settings.color_scheme.key().into());
+    object.insert(
+        "clipResolution".into(),
+        settings.clip_resolution.key().into(),
+    );
     if settings.first_launch {
         object.insert("firstLaunch".into(), true.into());
     } else {
@@ -903,7 +921,7 @@ mod tests {
         ColorScheme, DemoDir, Imported, Password, Settings, SettingsChange, SettingsFile,
         random_password,
     };
-    use crate::play::PlayOption;
+    use crate::{clip::ClipResolution, play::PlayOption};
 
     fn demo_dir(path: &str, label: &str) -> DemoDir {
         DemoDir {
@@ -933,11 +951,13 @@ mod tests {
         SettingsChange::PreferredPlayOption(PlayOption::CopyCommand).apply(&mut settings);
         SettingsChange::BackgroundAnalysis(false).apply(&mut settings);
         SettingsChange::ColorScheme(ColorScheme::Dark).apply(&mut settings);
+        SettingsChange::ClipResolution(ClipResolution::P720).apply(&mut settings);
         assert_eq!(settings.rcon_password.as_str(), "secret");
         assert!(settings.skip_trash);
         assert_eq!(settings.preferred_play_option, PlayOption::CopyCommand);
         assert!(!settings.background_analysis);
         assert_eq!(settings.color_scheme, ColorScheme::Dark);
+        assert_eq!(settings.clip_resolution, ClipResolution::P720);
     }
 
     #[test]
@@ -1057,6 +1077,8 @@ mod tests {
         assert_eq!(settings.preferred_play_option, PlayOption::Rcon);
         assert_eq!(settings.color_scheme, ColorScheme::System);
         assert_eq!(read_json(&path)["colorScheme"], "system");
+        assert_eq!(settings.clip_resolution, ClipResolution::Window);
+        assert_eq!(read_json(&path)["clipResolution"], "window");
         // The random password is kept, and it's still a first launch until it's answered
         let mut again = SettingsFile::load(path.clone()).unwrap();
         assert_eq!(again.settings().rcon_password, settings.rcon_password);
@@ -1124,6 +1146,7 @@ mod tests {
                 "preferredPlayOption": "copyCommand",
                 "backgroundAnalysis": false,
                 "colorScheme": "dark",
+                "clipResolution": "1080p",
             }),
         );
         let before = fs::read(&path).unwrap();
@@ -1139,6 +1162,7 @@ mod tests {
                 preferred_play_option: PlayOption::CopyCommand,
                 background_analysis: false,
                 color_scheme: ColorScheme::Dark,
+                clip_resolution: ClipResolution::P1080,
                 first_launch: false,
             }
         );
@@ -1183,6 +1207,7 @@ mod tests {
             "skipTrash": true,
             "preferredPlayOption": "telepathy",
             "colorScheme": "sepia",
+            "clipResolution": "8k",
             "demoDirs": [{ "path": "/a", "label": "A" }],
             "unknownKey": [1, 2],
         });
@@ -1195,6 +1220,7 @@ mod tests {
         assert!(settings.skip_trash);
         assert_eq!(settings.preferred_play_option, PlayOption::Rcon);
         assert_eq!(settings.color_scheme, ColorScheme::System);
+        assert_eq!(settings.clip_resolution, ClipResolution::Window);
         assert_eq!(settings.demo_dirs, [demo_dir("/a", "A")]);
         // Written back with the defaults, keeping the unknown key
         let json = read_json(&path);

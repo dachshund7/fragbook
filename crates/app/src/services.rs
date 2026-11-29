@@ -489,6 +489,7 @@ impl Services {
                 interval_per_tick,
                 last_tick,
                 follow,
+                resolution,
             } => {
                 let password = self.settings.borrow().rcon_password.as_str().to_owned();
                 self.spawn(self.clips.record(
@@ -499,6 +500,7 @@ impl Services {
                         interval_per_tick,
                         last_tick,
                         follow,
+                        resolution,
                     },
                     password,
                 ))

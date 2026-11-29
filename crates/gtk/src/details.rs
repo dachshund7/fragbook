@@ -5,7 +5,9 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
-    bookmarks, format,
+    bookmarks,
+    clip::ClipResolution,
+    format,
     play::{self, PlayOption, PlayState},
     screens::{
         Context, Msg as AppMsg, PageId, PageMsg,
@@ -814,12 +816,7 @@ impl DetailsView {
             dialogs::error_label(),
         );
         for (row, row_error) in [(&tick, &tick_error), (&text, &text_error)] {
-            let list = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["boxed-list"])
-                .build();
-            list.append(row);
-            alert.extra().append(&list);
+            alert.extra().append(&dialogs::boxed_list(row));
             alert.extra().append(row_error);
         }
         alert.extra().append(&error);
@@ -845,8 +842,8 @@ impl DetailsView {
     ) -> ClipView {
         let alert = dialogs::alert(
             "Record Clip",
-            "TF2 plays the demo and records the clip, at 60 frames a second in its window's size, \
-             to your Videos folder. It runs slower than the demo while it records.",
+            "TF2 plays the demo and records the clip at 60 frames a second, to your Videos \
+             folder. It runs slower than the demo while it records.",
             "_Record",
             Appearance::Suggested,
             &self.send_dialog,
@@ -870,21 +867,21 @@ impl DetailsView {
             dialogs::error_label(),
             dialogs::error_label(),
         );
-        for (row, row_error) in [(&start, &start_error), (&end, &end_error)] {
-            let list = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["boxed-list"])
-                .build();
-            list.append(row);
-            alert.extra().append(&list);
-            alert.extra().append(row_error);
-        }
+        // In the end's row rather than a line of its own, which a SourceTV demo's dialog, with
+        // an error, has no room for in a window of the least height
         let length = gtk::Label::builder()
-            .xalign(0.0)
+            .valign(gtk::Align::Center)
             .css_classes(["dim-label"])
             .build();
-        alert.extra().append(&length);
+        end.add_suffix(&length);
+        for (row, row_error) in [(&start, &start_error), (&end, &end_error)] {
+            alert.extra().append(&dialogs::boxed_list(row));
+            alert.extra().append(row_error);
+        }
 
+        let resolution = resolution_row(dialog.resolution(), Rc::clone(&self.send));
+        let options = dialogs::boxed_list(&resolution);
+        alert.extra().append(&options);
         // A SourceTV demo's camera goes wherever SourceTV's did, so its clip can follow a player
         let follow_error = dialogs::error_label();
         if summary.is_stv {
@@ -913,12 +910,7 @@ impl DetailsView {
                     send(Msg::ClipFollow(follow));
                 }
             });
-            let list = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["boxed-list"])
-                .build();
-            list.append(&row);
-            alert.extra().append(&list);
+            options.prepend(&row);
             alert.extra().append(&follow_error);
         }
         alert.extra().append(&error);
@@ -935,6 +927,31 @@ impl DetailsView {
             error,
         }
     }
+}
+
+/// The clip dialog's choice of size, `shown` at first: TF2 records at its window's size, and the
+/// encoder can scale the frames down
+fn resolution_row(shown: ClipResolution, send: Rc<dyn Fn(Msg)>) -> adw::ComboRow {
+    let labels = ClipResolution::ALL.map(ClipResolution::label);
+    let row = adw::ComboRow::builder()
+        .title("Resolution")
+        .model(&gtk::StringList::new(&labels))
+        .use_subtitle(false)
+        .build();
+    let index = ClipResolution::ALL
+        .iter()
+        .position(|&resolution| resolution == shown)
+        .unwrap_or(0);
+    row.set_selected(u32::try_from(index).unwrap_or(0));
+    row.connect_selected_notify(move |row| {
+        if let Some(&picked) = usize::try_from(row.selected())
+            .ok()
+            .and_then(|index| ClipResolution::ALL.get(index))
+        {
+            send(Msg::ClipResolution(picked));
+        }
+    });
+    row
 }
 
 fn render_clip_dialog(view: &ClipView, dialog: &ClipDialog, summary: &GameSummary) {

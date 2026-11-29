@@ -39,7 +39,7 @@ use super::{
 };
 use crate::{
     bookmarks::{self, CHANGED_MEANWHILE, EventEdit},
-    clip::{self, Around, FieldErrors},
+    clip::{self, Around, ClipResolution, FieldErrors},
     play::{self, PlayButton, PlayOption},
     players::{self, ScoreboardTab},
     request::{Reply, Request, TickInterval},
@@ -111,6 +111,8 @@ pub enum Msg {
     ClipStart(String),
     /// For the clip dialog: its end tick field
     ClipEnd(String),
+    /// For the clip dialog: the size to record at, which it remembers
+    ClipResolution(ClipResolution),
     /// For the clip dialog of a SourceTV demo: the player to follow, or none for SourceTV's
     /// camera
     ClipFollow(Option<UserId>),
@@ -217,6 +219,7 @@ pub struct ClipDialog {
     /// The player a SourceTV demo's clip follows; never one in a POV demo's, which shows its
     /// recorder's view
     follow: Option<UserId>,
+    resolution: ClipResolution,
     /// Why the recording didn't start
     error: Option<String>,
     starting: bool,
@@ -237,6 +240,12 @@ impl ClipDialog {
     #[must_use]
     pub const fn follow(&self) -> Option<UserId> {
         self.follow
+    }
+
+    /// The size to record at: the settings' as the dialog opened, until another is picked
+    #[must_use]
+    pub const fn resolution(&self) -> ClipResolution {
+        self.resolution
     }
 
     /// The name TF2 is to follow, at the clip's start
@@ -674,6 +683,7 @@ impl Details {
             Msg::RecordClip(_)
             | Msg::ClipStart(_)
             | Msg::ClipEnd(_)
+            | Msg::ClipResolution(_)
             | Msg::ClipFollow(_)
             | Msg::CancelClip => {
                 return self.update_clip(msg, context);
@@ -699,6 +709,20 @@ impl Details {
                 if let Some(DetailsDialog::Clip(dialog)) = &mut self.dialog {
                     dialog.end = end;
                     dialog.error = None;
+                }
+            }
+            // Remembered as it's picked, as the play option is. Compared with the dialog's, not
+            // the settings', which a pick made before the last one's change came back would
+            // find unchanged.
+            Msg::ClipResolution(resolution) => {
+                if let Some(DetailsDialog::Clip(dialog)) = &mut self.dialog
+                    && resolution != dialog.resolution
+                {
+                    dialog.resolution = resolution;
+                    dialog.error = None;
+                    return vec![Command::Request(Request::Settings(
+                        SettingsChange::ClipResolution(resolution),
+                    ))];
                 }
             }
             Msg::ClipFollow(follow) => {
@@ -1153,6 +1177,7 @@ impl Details {
             start: start.to_string(),
             end: end.to_string(),
             follow,
+            resolution: context.settings.clip_resolution,
             error: None,
             starting: false,
         }));
@@ -1201,6 +1226,7 @@ impl Details {
                         interval_per_tick: TickInterval(summary.interval_per_tick),
                         last_tick: u32::from(summary.last_tick),
                         follow: dialog.follow_name(&summary, start),
+                        resolution: dialog.resolution,
                     })]
                 }
                 _ => Vec::new(),
@@ -2228,10 +2254,11 @@ mod tests {
 
         use super::{Details, DetailsDialog, Msg, PATH, bookmark, loaded, parse_generation};
         use crate::{
-            clip::{ClipState, ClipStatus},
+            clip::{ClipResolution, ClipState, ClipStatus},
             rcon_monitor::RconStatus,
             request::{Reply, Request, TickInterval},
             screens::{Command, Context, UiEffect, details::ClipFrom, dialogs, tests::context},
+            settings::SettingsChange,
             timeline::tests::{chat, kill},
         };
 
@@ -2344,6 +2371,7 @@ mod tests {
                     interval_per_tick: TickInterval(0.015),
                     last_tick: 9107,
                     follow: None,
+                    resolution: ClipResolution::Window,
                 })]
             );
             // Not twice, nor closed while it starts
@@ -2379,6 +2407,50 @@ mod tests {
                 details.update(Msg::CancelClip, &recording, now),
                 [Command::Request(Request::CancelClip)]
             );
+        }
+
+        /// The dialog opens at the size last picked, and remembers each one picked, which the
+        /// recording gets
+        #[test]
+        fn test_the_dialog_remembers_its_resolution() {
+            let now = Instant::now();
+            let mut context = connected();
+            context.settings.clip_resolution = ClipResolution::P1080;
+            let mut details = parsed();
+            details.update(Msg::RecordClip(None), &context, now);
+            let resolution = |details: &Details| match details.dialog() {
+                Some(DetailsDialog::Clip(dialog)) => dialog.resolution(),
+                other => panic!("no clip dialog: {other:?}"),
+            };
+            assert_eq!(resolution(&details), ClipResolution::P1080);
+
+            let remember = |resolution| {
+                vec![Command::Request(Request::Settings(
+                    SettingsChange::ClipResolution(resolution),
+                ))]
+            };
+            assert_eq!(
+                details.update(Msg::ClipResolution(ClipResolution::P720), &context, now),
+                remember(ClipResolution::P720)
+            );
+            assert_eq!(resolution(&details), ClipResolution::P720);
+            assert_eq!(
+                details.update(Msg::ClipResolution(ClipResolution::P720), &context, now),
+                []
+            );
+            // Back before the settings have the last pick: remembered all the same
+            assert_eq!(
+                details.update(Msg::ClipResolution(ClipResolution::P1080), &context, now),
+                remember(ClipResolution::P1080)
+            );
+
+            details.update(Msg::ClipResolution(ClipResolution::Window), &context, now);
+            let commands = details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now);
+            let [Command::Request(Request::RecordClip { resolution, .. })] = commands.as_slice()
+            else {
+                panic!("{commands:?}");
+            };
+            assert_eq!(*resolution, ClipResolution::Window);
         }
 
         /// While a clip of the demo records, playing would take TF2 off it, and a rename or

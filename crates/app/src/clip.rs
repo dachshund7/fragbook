@@ -226,6 +226,60 @@ pub fn followable(summary: &GameSummary) -> Vec<(UserId, String)> {
     players
 }
 
+/// How large a clip's video is: TF2 records at its window's size, and the encoder can scale the
+/// frames down, for a smaller file. That doesn't make recording faster, as TF2 writes the frames
+/// slower than x264 encodes them, even at 4K. The clip dialog remembers the last one picked, as
+/// the `clipResolution` setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipResolution {
+    /// TF2's window's
+    #[default]
+    Window,
+    /// At most 1080 rows, keeping the window's shape
+    P1080,
+    /// At most 720 rows
+    P720,
+}
+
+impl ClipResolution {
+    /// In the order the dialog offers them
+    pub const ALL: [Self; 3] = [Self::Window, Self::P1080, Self::P720];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Window => "TF2's window size",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+        }
+    }
+
+    /// The most rows the video has, none for the window's
+    #[must_use]
+    pub const fn max_height(self) -> Option<u32> {
+        match self {
+            Self::Window => None,
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+        }
+    }
+
+    /// Its value in the settings file
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|resolution| resolution.key() == key)
+    }
+}
+
 /// The length of a clip, as the dialog shows it: `8.0 s`
 #[must_use]
 pub fn length_text(start: u32, end: u32, interval_per_tick: f32) -> String {
@@ -426,6 +480,16 @@ mod tests {
             Some("The demo ends before this")
         );
         assert_eq!(length_text(312, 845, 0.015), "8.0 s");
+    }
+
+    #[test]
+    fn test_resolution_keys() {
+        for resolution in ClipResolution::ALL {
+            assert_eq!(ClipResolution::from_key(resolution.key()), Some(resolution));
+        }
+        assert_eq!(ClipResolution::from_key("1080P"), None);
+        assert_eq!(ClipResolution::P1080.max_height(), Some(1080));
+        assert_eq!(ClipResolution::default().max_height(), None);
     }
 
     #[test]

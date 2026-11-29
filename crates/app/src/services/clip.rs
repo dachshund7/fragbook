@@ -15,7 +15,7 @@ use std::{path::PathBuf, pin::Pin, sync::Arc};
 use tokio::{runtime::Handle, sync::watch};
 
 use crate::{
-    clip::{ClipState, ClipStatus},
+    clip::{ClipResolution, ClipState, ClipStatus},
     request::{Reply, TickInterval},
 };
 
@@ -54,6 +54,7 @@ pub(crate) struct ClipRequest {
     pub interval_per_tick: TickInterval,
     pub last_tick: u32,
     pub follow: Option<String>,
+    pub resolution: ClipResolution,
 }
 
 #[cfg(target_os = "linux")]
@@ -320,6 +321,7 @@ mod linux {
             tf2: Tf2Source::Find,
             timeouts: clip::Timeouts::default(),
             follow: request.follow,
+            max_height: request.resolution.max_height(),
         };
         let demo = {
             let slot = Arc::clone(&slot);
@@ -649,6 +651,7 @@ mod linux {
 
         use super::{Clips, Starter, restore, stop_tf2};
         use crate::{
+            clip::ClipResolution,
             clip::ClipState,
             request::{Reply, TickInterval},
             services::clip::{ClipDirs, ClipRequest, SendCommand},
@@ -785,6 +788,7 @@ mod linux {
                     interval_per_tick: TickInterval(0.015),
                     last_tick: 9000,
                     follow: None,
+                    resolution: ClipResolution::Window,
                 };
                 match self
                     .runtime

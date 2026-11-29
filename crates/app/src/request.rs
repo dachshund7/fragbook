@@ -19,6 +19,7 @@ use crate::{
     autocomplete::KnownValues,
     batch::Failure,
     bookmarks::EventEdit,
+    clip::ClipResolution,
     list::{Listed, Sort},
     settings::SettingsChange,
     tags::TagChange,
@@ -119,6 +120,7 @@ pub enum Request {
         last_tick: u32,
         /// The player a SourceTV demo's clip follows, by their name at its start
         follow: Option<String>,
+        resolution: ClipResolution,
     },
     /// Cancels the recording that runs
     CancelClip,

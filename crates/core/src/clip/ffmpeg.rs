@@ -45,23 +45,43 @@ pub fn check() -> Result<(), Error> {
     }
 }
 
-/// The arguments that encode frames like `header`'s, given on stdin, to `video` (Matroska)
+/// The size frames of `width` by `height` are scaled down to, if they're taller than
+/// `max_height`: that high, and as wide as keeps their shape, both even, as 4:2:0 needs
+fn scaled_size(width: u32, height: u32, max_height: Option<u32>) -> Option<(u32, u32)> {
+    let scaled_height = max_height? & !1;
+    if scaled_height == 0 || height <= scaled_height {
+        return None;
+    }
+    // Half the width, rounded to the nearest whole number
+    let half =
+        (u64::from(width) * u64::from(scaled_height) + u64::from(height)) / (2 * u64::from(height));
+    let scaled_width = u32::try_from(half.max(1) * 2).ok()?;
+    Some((scaled_width, scaled_height))
+}
+
+/// The arguments that encode frames like `header`'s, given on stdin, to `video` (Matroska),
+/// scaled down to at most `max_height` rows
 #[must_use]
-pub fn encode_args(header: &Header, fps: u32, video: &Path) -> Vec<OsString> {
+pub fn encode_args(
+    header: &Header,
+    fps: u32,
+    max_height: Option<u32>,
+    video: &Path,
+) -> Vec<OsString> {
     let pixel_format = if header.bytes_per_pixel == 4 {
         "bgra"
     } else {
         "bgr24"
     };
-    let mut filters = String::new();
-    if !header.top_down {
-        filters.push_str("vflip,");
-    }
-    // 4:2:0 needs even sizes
-    filters.push_str(
-        "crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,\
-         format=yuv420p",
-    );
+    let flip = if header.top_down { "" } else { "vflip," };
+    let size = match scaled_size(header.width, header.height, max_height) {
+        // One scale both resizes and converts the colors. Lanczos keeps more of the detail than
+        // the default bicubic as 4K's pixels are taken 4 into 1.
+        Some((width, height)) => format!("scale={width}:{height}:flags=lanczos:"),
+        // 4:2:0 needs even sizes, and cutting off an odd row keeps the rest pixel for pixel
+        None => "crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=".to_owned(),
+    };
+    let filters = format!("{flip}{size}out_color_matrix=bt709:out_range=tv,format=yuv420p");
     let mut args: Vec<OsString> = [
         "-hide_banner",
         "-nostdin",
@@ -338,6 +358,8 @@ pub trait FrameSink: Send {
 /// The sink that encodes the video with ffmpeg, then puts it and the sound in an MP4
 pub struct Encoder {
     output_dir: PathBuf,
+    /// The most rows the video has
+    max_height: Option<u32>,
     /// The temporary files it made, deleted as it's dropped
     temporaries: Vec<PathBuf>,
     /// The ffmpeg running, which the killer kills
@@ -347,11 +369,12 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// An encoder of clips to `output_dir`
+    /// An encoder of clips to `output_dir`, at most `max_height` rows high
     #[must_use]
-    pub fn new(output_dir: PathBuf) -> Self {
+    pub fn new(output_dir: PathBuf, max_height: Option<u32>) -> Self {
         Self {
             output_dir,
+            max_height,
             temporaries: Vec::new(),
             running: Arc::default(),
             killed: Arc::default(),
@@ -389,7 +412,7 @@ impl Encoder {
 impl FrameSink for Encoder {
     fn begin(&mut self, header: &Header) -> Result<Killer, Error> {
         let video = self.temporary("mkv");
-        let args = encode_args(header, super::vdm::FPS, &video);
+        let args = encode_args(header, super::vdm::FPS, self.max_height, &video);
         self.spawn(&args, true)?;
         let running = Arc::clone(&self.running);
         let killed = Arc::clone(&self.killed);
@@ -462,7 +485,7 @@ mod tests {
     fn test_encode_args() {
         let header = Header::parse(&crate::clip::tga::header(3840, 2160, 24, 0x20)).unwrap();
         assert_eq!(
-            joined(&encode_args(&header, 60, Path::new("/v/.clip.mkv"))),
+            joined(&encode_args(&header, 60, None, Path::new("/v/.clip.mkv"))),
             "-hide_banner -nostdin -loglevel error -f rawvideo -pixel_format bgr24 -video_size \
              3840x2160 -framerate 60 -i pipe:0 -vf crop=trunc(iw/2)*2:trunc(ih/2)*2,\
              scale=out_color_matrix=bt709:out_range=tv,format=yuv420p -c:v libx264 -preset \
@@ -470,9 +493,54 @@ mod tests {
              -color_range tv -f matroska -y /v/.clip.mkv"
         );
         let bottom_up = Header::parse(&crate::clip::tga::header(4, 2, 32, 0x08)).unwrap();
-        let args = joined(&encode_args(&bottom_up, 60, Path::new("v.mkv")));
+        let args = joined(&encode_args(&bottom_up, 60, None, Path::new("v.mkv")));
         assert!(args.contains("-pixel_format bgra"));
         assert!(args.contains("-vf vflip,crop"));
+
+        // Scaled down, its size still the frames' as TF2 wrote them
+        let args = joined(&encode_args(&header, 60, Some(1080), Path::new("v.mkv")));
+        assert!(args.contains("-video_size 3840x2160"), "{args}");
+        assert!(
+            args.contains(
+                "-vf scale=1920:1080:flags=lanczos:out_color_matrix=bt709:out_range=tv,\
+                 format=yuv420p -c:v"
+            ),
+            "{args}"
+        );
+        let bottom_up = Header::parse(&crate::clip::tga::header(3840, 2160, 24, 0x08)).unwrap();
+        let args = joined(&encode_args(&bottom_up, 60, Some(720), Path::new("v.mkv")));
+        assert!(
+            args.contains("-vf vflip,scale=1280:720:flags=lanczos:"),
+            "{args}"
+        );
+        // No taller than it was: cut to even sizes alone
+        let args = joined(&encode_args(&header, 60, Some(2160), Path::new("v.mkv")));
+        assert!(args.contains("-vf crop="), "{args}");
+    }
+
+    #[test]
+    fn test_scaled_size() {
+        assert_eq!(scaled_size(3840, 2160, None), None);
+        assert_eq!(scaled_size(3840, 2160, Some(1080)), Some((1920, 1080)));
+        assert_eq!(scaled_size(3840, 2160, Some(720)), Some((1280, 720)));
+        assert_eq!(scaled_size(2560, 1440, Some(1080)), Some((1920, 1080)));
+        // Ultrawide and 16:10, keeping their shape
+        assert_eq!(scaled_size(3440, 1440, Some(1080)), Some((2580, 1080)));
+        assert_eq!(scaled_size(1920, 1200, Some(1080)), Some((1728, 1080)));
+        // A window of odd size: 1279.2 wide, to the nearest even width
+        assert_eq!(scaled_size(1281, 721, Some(720)), Some((1280, 720)));
+        // Never up, nor to the same height
+        assert_eq!(scaled_size(1920, 1080, Some(1080)), None);
+        assert_eq!(scaled_size(1280, 720, Some(1080)), None);
+        // An odd height to the even one below it, and none at all
+        assert_eq!(scaled_size(3840, 2160, Some(1081)), Some((1920, 1080)));
+        assert_eq!(scaled_size(3840, 2160, Some(1)), None);
+        // A sliver keeps a width
+        assert_eq!(scaled_size(1, 2000, Some(720)), Some((2, 720)));
+        assert_eq!(
+            scaled_size(u32::from(u16::MAX), u32::from(u16::MAX), Some(1080)),
+            Some((1080, 1080))
+        );
     }
 
     /// A WAV of `seconds` of a quiet 440 Hz tone, as TF2 writes them: 44.1 kHz, stereo, 16 bits
@@ -505,6 +573,37 @@ mod tests {
         std::fs::write(path, wav).unwrap();
     }
 
+    /// A clip of 30 frames of 65 by 37 pixels, an odd size, encoded with `max_height` into `dir`,
+    /// with the encoder that has it, as dropping it deletes the clip
+    fn encode(dir: &Path, max_height: Option<u32>) -> (Encoder, PathBuf) {
+        let sound = dir.join("frame.wav");
+        tone(&sound, 1.0);
+        let header = Header::parse(&crate::clip::tga::header(65, 37, 24, 0x20)).unwrap();
+        let mut encoder = Encoder::new(dir.to_owned(), max_height);
+        let _killer = encoder.begin(&header).unwrap();
+        let pixels = usize::try_from(header.pixels_len()).unwrap();
+        for index in 0..30u8 {
+            encoder.write(&vec![index * 8; pixels]).unwrap();
+        }
+        let clip = encoder.finish(&sound).unwrap();
+        (encoder, clip)
+    }
+
+    /// What ffprobe says of `clip`'s streams, a `key=value` a line
+    fn probe(clip: &Path) -> String {
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries"])
+            .arg(
+                "stream=codec_name,pix_fmt,width,height,nb_read_frames,color_space,\
+                 color_primaries,color_transfer,r_frame_rate",
+            )
+            .args(["-count_frames", "-of", "default=noprint_wrappers=1"])
+            .arg(clip)
+            .output()
+            .unwrap();
+        String::from_utf8(probe.stdout).unwrap()
+    }
+
     /// The real encoder, where ffmpeg can encode H.264: CI's can't
     #[test]
     fn test_encoder() {
@@ -514,28 +613,10 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let sound = dir.path().join("frame.wav");
-        tone(&sound, 1.0);
-        // An odd size, cropped to an even one
-        let header = Header::parse(&crate::clip::tga::header(65, 37, 24, 0x20)).unwrap();
-        let mut encoder = Encoder::new(dir.path().to_owned());
-        let _killer = encoder.begin(&header).unwrap();
-        let pixels = usize::try_from(header.pixels_len()).unwrap();
-        for index in 0..30u8 {
-            encoder.write(&vec![index * 8; pixels]).unwrap();
-        }
-        let clip = encoder.finish(&sound).unwrap();
+        // Its odd size cropped to an even one
+        let (encoder, clip) = encode(dir.path(), None);
 
-        let probe = Command::new("ffprobe")
-            .args(["-v", "error", "-show_entries"])
-            .arg(
-                "stream=codec_name,pix_fmt,width,height,nb_read_frames,color_space,\
-                 color_primaries,color_transfer,r_frame_rate",
-            )
-            .args(["-count_frames", "-of", "default=noprint_wrappers=1"])
-            .arg(&clip)
-            .output()
-            .unwrap();
-        let probe = String::from_utf8(probe.stdout).unwrap();
+        let probe = probe(&clip);
         for line in [
             "codec_name=h264",
             "width=64",
@@ -573,6 +654,31 @@ mod tests {
         assert_eq!(left[0], sound);
     }
 
+    /// Scaled down by ffmpeg, which takes the scale's arguments
+    #[test]
+    fn test_encoder_scales() {
+        if check().is_err() {
+            eprintln!("skipped: no ffmpeg with libx264");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // 65 by 37 to 20 rows: 35.1 wide, to the nearest even width
+        let (_encoder, clip) = encode(dir.path(), Some(20));
+        let probe = probe(&clip);
+        for line in [
+            "width=36",
+            "height=20",
+            "pix_fmt=yuv420p",
+            "color_space=bt709",
+            "nb_read_frames=30",
+        ] {
+            assert!(
+                probe.lines().any(|found| found == line),
+                "{line} in {probe}"
+            );
+        }
+    }
+
     /// Killed from another thread, as a cancel does, a write blocked on it ends
     #[test]
     fn test_encoder_killed() {
@@ -582,7 +688,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let header = Header::parse(&crate::clip::tga::header(640, 360, 24, 0x20)).unwrap();
-        let mut encoder = Encoder::new(dir.path().to_owned());
+        let mut encoder = Encoder::new(dir.path().to_owned(), None);
         let killer = encoder.begin(&header).unwrap();
         killer();
         let pixels = vec![0; usize::try_from(header.pixels_len()).unwrap()];

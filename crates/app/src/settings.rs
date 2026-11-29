@@ -413,6 +413,7 @@ impl SettingsFile {
                 problems,
                 ..
             } => {
+                log_problems(&path, &problems);
                 let complete = problems.missing.is_empty() && problems.invalid.is_empty();
                 (settings, version <= VERSION && !complete)
             }
@@ -618,7 +619,29 @@ fn keep_copy(path: &Path, bytes: &[u8], kind: &str) -> io::Result<PathBuf> {
     }
 }
 
-/// Reads the file at `path`, with `fallback`'s values for fields that are missing or invalid
+/// Logs what [`read`] found wrong with the fields of the file at `path`, once a launch, as the
+/// load reads it: each change reads the file again. A field missing is no fault, as one this
+/// version added is missing from an older version's file, while an invalid one has the file
+/// copied aside before it's written.
+fn log_problems(path: &Path, problems: &Problems) {
+    if !problems.missing.is_empty() {
+        log::info!(
+            "Settings missing from {} use their defaults: {:?}",
+            path.display(),
+            problems.missing
+        );
+    }
+    if !problems.invalid.is_empty() {
+        log::warn!(
+            "Settings in {} are invalid and use their defaults: {:?}",
+            path.display(),
+            problems.invalid
+        );
+    }
+}
+
+/// Reads the file at `path`, with `fallback`'s values for fields that are missing or invalid,
+/// which it lists as its problems
 fn read(path: &Path, fallback: &Settings) -> io::Result<Read> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -636,14 +659,6 @@ fn read(path: &Path, fallback: &Settings) -> io::Result<Read> {
 
     let version = object.get("version").and_then(Value::as_u64).unwrap_or(1);
     let (settings, problems) = parse(&object, &bytes, fallback);
-    if !problems.missing.is_empty() || !problems.invalid.is_empty() {
-        log::warn!(
-            "Settings in {} use their defaults: missing {:?}, invalid {:?}",
-            path.display(),
-            problems.missing,
-            problems.invalid
-        );
-    }
 
     Ok(Read::Object {
         settings,

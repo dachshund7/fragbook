@@ -2,15 +2,19 @@
 //!
 //! A recording starts in this order: the clips' lock is taken, which every change of the note of
 //! TF2's settings is made under, as other instances share it and TF2; a note a recording left is
-//! applied, so that the settings read next are the user's; they're read over RCON and the note
-//! written, before anything changes; the recording is made ready (the session, the `.vdm`, the
-//! guard), holding the lock, and put in the slot before anything else is awaited, so that
-//! quitting finds it; TF2 is unmuted if it mutes in the background, after a `disconnect` from the
-//! demo or server it may be on, which it refuses the setting on, and the recording refused if it
-//! still won't be; and then it plays the demo.
+//! applied (after a `disconnect` if TF2 refuses it), so that the settings read next are the
+//! user's; they're read over RCON and the note written, before anything changes; the recording is
+//! made ready (the session, the `.vdm`, the guard), holding the lock, and put in the slot before
+//! anything else is awaited, so that quitting finds it; TF2 is unmuted if it mutes in the
+//! background, after a `disconnect` from the demo or server it may be on, which it refuses the
+//! setting on, and the recording refused if it still won't be; and then it plays the demo. Each
+//! step looks first whether the recording was let go, and the start holds `Slot::sending`
+//! meanwhile.
+//!
 //! However it ends, the recording sends the end commands itself, through the stop hook here,
-//! which deletes the note once TF2 answered them. A note left over is applied when RCON connects,
-//! and every 30 s while it stays connected, while no instance records.
+//! which then, once a start still sending is done, puts back what the note still finds, and
+//! deletes the note once TF2 has it all back. A note left over is applied when RCON connects, and
+//! every 30 s while it stays connected, while no instance records.
 
 use std::{path::PathBuf, pin::Pin, sync::Arc};
 
@@ -109,6 +113,15 @@ mod linux {
         dirs: ClipDirs,
         tf2: SendCommand,
         start: Starter,
+        /// Held by a start while it sends TF2 its commands, which the release waits for before
+        /// it reads back what to put back: a command already on its way when the recording was
+        /// let go would otherwise land after
+        sending: tokio::sync::Mutex<()>,
+        /// Whether the clean-up at startup is done, which holds the clips' lock meanwhile
+        cleaned: watch::Receiver<bool>,
+        /// Whether a recording moves TF2's sound streams back where they played (`clip::audio`),
+        /// which tests leave out, as it acts on the desktop's sound server
+        moves_sound: bool,
     }
 
     impl Slot {
@@ -130,10 +143,13 @@ mod linux {
                 .is_some_and(|(_, recording)| !recording.is_finished())
         }
 
-        /// Runs `act` on the recording of `generation`, if it's still the slot's and runs
+        /// Runs `act` on the recording of `generation`, if it's still the slot's, runs and wasn't
+        /// let go
         fn with_own<T>(&self, generation: u64, act: impl FnOnce(&Recording) -> T) -> Option<T> {
             match &*self.recording() {
-                Some((own, recording)) if *own == generation && !recording.is_finished() => {
+                Some((own, recording))
+                    if *own == generation && !recording.is_finished() && !recording.is_let_go() =>
+                {
                     Some(act(recording))
                 }
                 _ => None,
@@ -164,8 +180,10 @@ mod linux {
         }
 
         /// Takes the clips' lock, which every note's change is made under: another instance may
-        /// be recording
+        /// be recording. The clean-up at startup holds it too, which this waits for.
         async fn lock(&self) -> Result<Lock, clip::Error> {
+            // Ended without saying, it's done
+            let _ = self.cleaned.clone().wait_for(|cleaned| *cleaned).await;
             let root = self.dirs.root.clone();
             tokio::task::spawn_blocking(move || Lock::take(&root))
                 .await
@@ -182,7 +200,7 @@ mod linux {
     impl Clips {
         /// Starts with nothing recording, and lets go of what a recording that didn't end left
         pub(crate) fn new(handle: &Handle, dirs: ClipDirs, tf2: SendCommand) -> Self {
-            Self::with_starter(handle, dirs, tf2, Arc::new(Recording::start))
+            Self::with_starter(handle, dirs, tf2, Arc::new(Recording::start), true)
         }
 
         pub(crate) fn with_starter(
@@ -190,12 +208,19 @@ mod linux {
             dirs: ClipDirs,
             tf2: SendCommand,
             start: Starter,
+            moves_sound: bool,
         ) -> Self {
             let (sender, status) = watch::channel(ClipStatus::default());
+            let (clean, cleaned) = watch::channel(false);
             if let Some(output) = dirs.output.clone() {
                 let root = dirs.root.clone();
                 // It takes the clips' lock, so a recording started meanwhile waits for it
-                handle.spawn_blocking(move || clip::clean_up(&root, &output));
+                handle.spawn_blocking(move || {
+                    clip::clean_up(&root, &output);
+                    let _ = clean.send(true);
+                });
+            } else {
+                let _ = clean.send(true);
             }
             let slot = Arc::new(Slot {
                 recording: Mutex::default(),
@@ -205,6 +230,9 @@ mod linux {
                 dirs,
                 tf2,
                 start,
+                sending: tokio::sync::Mutex::new(()),
+                cleaned,
+                moves_sound,
             });
             Self { slot, status }
         }
@@ -295,20 +323,7 @@ mod linux {
             clip::Error::Busy => BUSY.to_owned(),
             error => error.to_string(),
         })?;
-        // What the last recording left, which the settings read next would otherwise take for
-        // the user's
-        apply_note(&slot, &note_path, &password)
-            .await
-            .map_err(|error| {
-                format!("TF2's settings from the last clip couldn't be put back: {error}")
-            })?;
-        let answer = slot.send(clip::READ_COMMAND, &password).await?;
-        let settings = read_settings(&answer)?;
-        if settings.is_silent() {
-            return Err(
-                "TF2's volume is 0, so the clip would have no sound: turn it up first".into(),
-            );
-        }
+        let settings = read_tf2(&slot, &note_path, &password).await?;
 
         let generation = slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let config = Config {
@@ -329,12 +344,16 @@ mod linux {
             let slot = Arc::clone(&slot);
             let path = request.path.clone();
             let password = password.clone();
+            let note_path = note_path.clone();
             tokio::task::spawn_blocking(move || {
                 start(&slot, config, lock, generation, path, &note_path, password)
             })
             .await
             .map_err(|error| error.to_string())?
         }?;
+        // Taken once the recording is in the slot, so that its release, as Fragbook quits while
+        // the recording's made ready, doesn't wait for this start, which waits for that
+        let _sending = slot.sending.lock().await;
 
         // Every step from here lets the recording go if it fails, and stops if it was let go
         let fail = |error: String, refused: bool| {
@@ -352,13 +371,10 @@ mod linux {
             Ok(command) => command,
             Err(error) => return fail(error.to_string(), true),
         };
-        if let Some(unmute) = settings.unmute_command() {
-            if slot.with_own(generation, |_| ()).is_none() {
-                return Err(LET_GO.into());
-            }
-            if let Err(error) = unmute_where_it_plays(&slot, generation, unmute, &password).await {
-                return fail(error, true);
-            }
+        match ready_tf2(&slot, generation, &settings, &password).await {
+            Ok(()) => {}
+            Err(Stopped::LetGo) => return Err(LET_GO.into()),
+            Err(Stopped::Failed(error)) => return fail(error, true),
         }
         // From here TF2 may play it, which the release then `disconnect`s from
         if slot
@@ -394,26 +410,92 @@ mod linux {
             })
     }
 
+    /// TF2's settings, as the user has them, read under the clips' lock before anything changes
+    async fn read_tf2(slot: &Slot, note_path: &Path, password: &str) -> Result<Settings, String> {
+        // What the last recording left, which the settings read next would otherwise take for
+        // the user's. TF2 refuses some of it while it plays a demo or is on a server, which the
+        // recording would leave anyway.
+        if let Err(error) = apply_note(slot, note_path, password).await {
+            log::info!("Putting back what the last clip left once TF2 is disconnected: {error}");
+            slot.send("disconnect", password).await?;
+            apply_note(slot, note_path, password)
+                .await
+                .map_err(|error| {
+                    format!("TF2's settings from the last clip couldn't be put back: {error}")
+                })?;
+        }
+        let answer = slot.send(clip::READ_COMMAND, password).await?;
+        let settings = read_settings(&answer)?;
+        if settings.is_silent() {
+            return Err(
+                "TF2's volume is 0, so the clip would have no sound: turn it up first".into(),
+            );
+        }
+        Ok(settings)
+    }
+
+    /// Why a start's step stopped it
+    enum Stopped {
+        /// The recording was let go meanwhile
+        LetGo,
+        Failed(String),
+    }
+
+    /// Gets TF2 ready for the recording of `generation`, before it plays the demo: `disconnect`s
+    /// it, as it doesn't take the unmute while it plays a demo or is on a server, which
+    /// `playdemo` would leave anyway, and unmutes it in the background. Each step looks first
+    /// whether the recording is still its own: one let go has put TF2's settings back, or does
+    /// once this start ends.
+    async fn ready_tf2(
+        slot: &Arc<Slot>,
+        generation: u64,
+        settings: &Settings,
+        password: &str,
+    ) -> Result<(), Stopped> {
+        let own = || slot.with_own(generation, |_| ()).ok_or(Stopped::LetGo);
+        if let Some(unmute) = settings.unmute_command() {
+            own()?;
+            // A command of its own, so that the unmute comes as TF2 plays nothing
+            slot.send("disconnect", password)
+                .await
+                .map_err(Stopped::Failed)?;
+            own()?;
+            unmute_where_it_plays(slot, generation, unmute, password)
+                .await
+                .map_err(Stopped::Failed)?;
+        }
+        Ok(())
+    }
+
     /// Unmutes TF2 in the background with `unmute` and then [`clip::RESTART_SOUND`], which opens
     /// TF2's sound again on the default output, rather than the one the user picked for it, as the
     /// demo's load may again, so each new stream is moved back there until the first frame.
     ///
-    /// TF2 refuses the setting while it plays a demo or is on a server, so `disconnect` comes
-    /// first: the clip's `playdemo` would leave either anyway. It answers a setting it refused
-    /// too, so the restart waits until it's read back taken, and the recording is refused if it
-    /// isn't, rather than made silent: a restart's stream wouldn't be moved back.
+    /// TF2 refuses the setting while it plays a demo or is on a server, so the start
+    /// `disconnect`s it first: the clip's `playdemo` would leave either anyway. It answers a
+    /// setting it refused too, so the restart waits until it's read back taken, and the
+    /// recording is refused if it isn't, rather than made silent: a restart's stream wouldn't be
+    /// moved back.
     async fn unmute_where_it_plays(
         slot: &Arc<Slot>,
         generation: u64,
         unmute: &str,
         password: &str,
     ) -> Result<(), String> {
-        let placement = tokio::task::spawn_blocking(clip::audio::tf2_placement)
+        let placement = if slot.moves_sound {
+            // pactl, which a sound server that doesn't answer would hold up
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::task::spawn_blocking(clip::audio::tf2_placement),
+            )
             .await
             .ok()
-            .flatten();
-        slot.send(&format!("disconnect; {unmute}"), password)
-            .await?;
+            .and_then(Result::ok)
+            .flatten()
+        } else {
+            None
+        };
+        slot.send(unmute, password).await?;
         let answer = slot.send(clip::READ_COMMAND, password).await?;
         check_unmuted(&read_settings(&answer)?)?;
         slot.send(clip::RESTART_SOUND, password).await?;
@@ -493,13 +575,20 @@ mod linux {
         Ok(started.demo)
     }
 
-    /// The stop hook: sends the end commands, and deletes the note once TF2 has the settings
-    /// back, as read back from it: it answers a command it refused too, with why (it refuses
-    /// `snd_mute_losefocus` while it plays a demo). It runs on the recorder's thread, with a
-    /// runtime of its own, as the app's may be shutting down, and gives up 4 s after a quit
-    /// begins.
+    /// The stop hook: sends the end commands, then puts back what the note still finds as the
+    /// recording set it (TF2 answers a command it refused too), once a start still sending is
+    /// done, and deletes the note once TF2 has it all back. It runs on the recorder's thread, with a runtime of its
+    /// own, as the app's may be shutting down, and gives up 4 s after a quit begins.
     fn stop_tf2(slot: &Slot, commands: &str, password: &str, note: &Path) {
         let started = Instant::now();
+        let left = || {
+            let timeout = if slot.quitting.load(Ordering::SeqCst) {
+                STOP_AT_QUIT
+            } else {
+                STOP
+            };
+            timeout.saturating_sub(started.elapsed())
+        };
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -514,15 +603,11 @@ mod linux {
             let send = slot.send(commands, password);
             tokio::pin!(send);
             loop {
-                let timeout = if slot.quitting.load(Ordering::SeqCst) {
-                    STOP_AT_QUIT
-                } else {
-                    STOP
-                };
-                let Some(left) = timeout.checked_sub(started.elapsed()) else {
+                let left = left();
+                if left.is_zero() {
                     log::warn!("TF2 didn't answer the end of the recording");
                     return false;
-                };
+                }
                 // Looked at again every 100 ms, for a quit beginning meanwhile
                 match tokio::time::timeout(left.min(Duration::from_millis(100)), &mut send).await {
                     Ok(Ok(_answer)) => return true,
@@ -537,30 +622,18 @@ mod linux {
         if !answered {
             return;
         }
-        let pending = match Note::load(note) {
-            Ok(Some(pending)) => pending,
-            Ok(None) => return,
-            Err(error) => {
-                log::warn!("Could not read {}: {error}", note.display());
-                return;
-            }
-        };
-        let left = runtime.block_on(async {
-            let timeout = STOP_AT_QUIT.min(STOP.saturating_sub(started.elapsed()));
-            tokio::time::timeout(timeout, left_to_put_back(slot, &pending, password)).await
+        let put_back = runtime.block_on(async {
+            // A start still sending finds the recording let go at its next step
+            let Ok(_sending) = tokio::time::timeout(left(), slot.sending.lock()).await else {
+                return Err("the start of the recording didn't end".to_owned());
+            };
+            tokio::time::timeout(left(), apply_note(slot, note, password))
+                .await
+                .map_err(|_elapsed| "TF2 didn't answer for its settings".to_owned())?
         });
-        match left {
-            Ok(Ok(None)) => {
-                if let Err(error) = fs::remove_file(note)
-                    && error.kind() != io::ErrorKind::NotFound
-                {
-                    log::warn!("Could not delete {}: {error}", note.display());
-                }
-            }
-            // Kept, and applied once TF2 takes it
-            Ok(Ok(Some(left))) => log::warn!("TF2 didn't take {left}: put back later"),
-            Ok(Err(error)) => log::warn!("Could not read TF2's settings back: {error}"),
-            Err(_elapsed) => log::warn!("TF2 didn't answer for its settings"),
+        // Kept, and applied once TF2 takes it
+        if let Err(error) = put_back {
+            log::warn!("TF2's settings aren't all back yet, which is tried again: {error}");
         }
     }
 
@@ -607,10 +680,15 @@ mod linux {
         let note = match note {
             Ok(Some(note)) => note,
             Ok(None) => return Ok(()),
-            // Not one this version can read: what it held can't be put back
+            // Not one this version can read: what it held can't be put back, but is kept
             Err(error) => {
-                log::warn!("Dropping {}, which can't be read: {error}", path.display());
-                let _ = fs::remove_file(path);
+                let aside = path.with_extension("json.unreadable");
+                log::warn!(
+                    "Setting {} aside as {}, which can't be read: {error}",
+                    path.display(),
+                    aside.display()
+                );
+                let _ = fs::rename(path, &aside);
                 return Ok(());
             }
         };
@@ -636,9 +714,13 @@ mod linux {
         })
     }
 
-    /// Applies a note left over, unless a recording runs in any instance
+    /// Applies a note left over, unless a recording runs in any instance, or one of this
+    /// instance still starts: its release puts back what it sends
     async fn restore(slot: &Slot, password: &str) {
         let Ok(path) = slot.note_path() else {
+            return;
+        };
+        let Ok(_sending) = slot.sending.try_lock() else {
             return;
         };
         let Ok(_lock) = slot.lock().await else {
@@ -672,19 +754,25 @@ mod linux {
             collections::BTreeMap,
             fmt::Write as _,
             path::{Path, PathBuf},
-            sync::{Arc, Mutex},
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::{Duration, Instant},
         };
 
-        use fragbook_core::clip::{self, Lock, Note, Settings};
+        use fragbook_core::clip::{self, Config, Lock, Note, Recording, Settings};
         use tempfile::TempDir;
 
         use super::{Clips, Starter, check_unmuted, restore, stop_tf2};
         use crate::{
-            clip::ClipResolution,
-            clip::ClipState,
+            clip::{ClipResolution, ClipState},
             request::{Reply, TickInterval},
             services::clip::{ClipDirs, ClipRequest, SendCommand},
         };
+
+        /// A command's hook in [`FakeTf2`]
+        type Hook = Arc<dyn Fn(&str) + Send + Sync>;
 
         /// A TF2 that answers what its settings are, takes the ones it's sent, and refuses the
         /// commands that hold `refuse`. While it plays a demo, until `disconnect`, it refuses
@@ -695,6 +783,8 @@ mod linux {
             sent: Mutex<Vec<String>>,
             refuse: Mutex<Option<&'static str>>,
             playing: Mutex<bool>,
+            /// Runs on each command as it comes, before it's answered
+            hook: Mutex<Option<Hook>>,
         }
 
         impl FakeTf2 {
@@ -712,6 +802,10 @@ mod linux {
             }
 
             fn answer(&self, command: &str) -> Result<String, String> {
+                let hook = self.hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(command);
+                }
                 self.sent.lock().unwrap().push(command.to_owned());
                 if self
                     .refuse
@@ -730,6 +824,10 @@ mod linux {
                     return Ok(answer);
                 }
                 let mut playing = self.playing.lock().unwrap();
+                if let Some(demo) = command.strip_prefix("playdemo ") {
+                    *playing = true;
+                    return Ok(format!("Playing demo from {demo}.\n"));
+                }
                 let mut answer = String::new();
                 for part in command.split("; ") {
                     if part == "disconnect" {
@@ -762,21 +860,33 @@ mod linux {
             }
         }
 
-        /// What the stand-in for the recording's start saw: the settings, and whether the note
+        /// What the stand-in for the recording's start saw: the recording, and whether the note
         /// was written by then
-        type Seen = Arc<Mutex<Vec<(Settings, bool)>>>;
+        type Seen = Arc<Mutex<Vec<(Config, bool)>>>;
 
         struct Fixture {
             dir: TempDir,
             runtime: tokio::runtime::Runtime,
             tf2: Arc<FakeTf2>,
             seen: Seen,
-            clips: Clips,
+            clips: Arc<Clips>,
         }
 
         impl Fixture {
+            /// Where a recording's start fails, as where ffmpeg isn't installed (CI's isn't)
             fn new(tf2: Arc<FakeTf2>) -> Self {
+                Self::with(tf2, false)
+            }
+
+            /// Where a recording starts, its frames going nowhere, and waits for a TF2 that
+            /// never comes
+            fn recording(tf2: Arc<FakeTf2>) -> Self {
+                Self::with(tf2, true)
+            }
+
+            fn with(tf2: Arc<FakeTf2>, starts: bool) -> Self {
                 let dir = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(dir.path().join("tf")).unwrap();
                 let runtime = tokio::runtime::Runtime::new().unwrap();
                 let dirs = ClipDirs {
                     root: dir.path().join("clips"),
@@ -788,14 +898,25 @@ mod linux {
                 let starter: Starter = {
                     let seen = Arc::clone(&seen);
                     let note = dir.path().join("clip-restore.json");
-                    // As where ffmpeg isn't installed, which CI's isn't
-                    Arc::new(move |config, _lock, _stop, _on_status| {
-                        seen.lock().unwrap().push((config.settings, note.exists()));
-                        Err(clip::Error::NoFfmpeg)
+                    Arc::new(move |config: Config, lock, stop, on_status| {
+                        seen.lock().unwrap().push((config.clone(), note.exists()));
+                        if starts {
+                            Recording::start_discarding(config, lock, stop, on_status)
+                        } else {
+                            Err(clip::Error::NoFfmpeg)
+                        }
                     })
                 };
-                let clips =
-                    Clips::with_starter(runtime.handle(), dirs, tf2.send_command(), starter);
+                let clips = Arc::new(Clips::with_starter(
+                    runtime.handle(),
+                    dirs,
+                    tf2.send_command(),
+                    starter,
+                    false,
+                ));
+                // As the clean-up holds the clips' lock, which a test may take
+                let mut cleaned = clips.slot.cleaned.clone();
+                let _ = runtime.block_on(cleaned.wait_for(|cleaned| *cleaned));
                 Self {
                     dir,
                     runtime,
@@ -810,14 +931,19 @@ mod linux {
             }
 
             fn record(&self) -> Result<(), String> {
+                self.record_at(ClipResolution::Window)
+            }
+
+            /// A recording at `resolution`
+            fn record_at(&self, resolution: ClipResolution) -> Result<(), String> {
                 let request = ClipRequest {
                     path: self.dir.path().join("a.dem").to_string_lossy().into_owned(),
-                    start: 100,
-                    end: 400,
+                    start: 400,
+                    end: 700,
                     interval_per_tick: TickInterval(0.015),
                     last_tick: 9000,
                     follow: None,
-                    resolution: ClipResolution::Window,
+                    resolution,
                 };
                 match self
                     .runtime
@@ -830,6 +956,15 @@ mod linux {
 
             fn lock(&self) -> Lock {
                 Lock::take(&self.dir.path().join("clips")).unwrap()
+            }
+
+            /// Waits until the recording has ended, TF2 let go
+            fn ended(&self) {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !self.clips.status().borrow().state.is_finished() {
+                    assert!(Instant::now() < deadline, "never ended");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
 
@@ -863,13 +998,16 @@ mod linux {
                 ]
             );
             let seen = fixture.seen.lock().unwrap();
-            let (settings, noted) = seen[0];
+            let (config, noted) = &seen[0];
             assert_eq!(
-                (settings.host_framerate, settings.snd_mute_losefocus),
+                (
+                    config.settings.host_framerate,
+                    config.settings.snd_mute_losefocus
+                ),
                 (0.0, 1.0)
             );
             // Before anything changed, and deleted as the start failed, changing nothing
-            assert!(noted);
+            assert!(*noted);
             assert!(!has_note(&fixture.note()));
             assert_eq!(fixture.clips.status().borrow().state, ClipState::Idle);
         }
@@ -931,7 +1069,9 @@ mod linux {
             );
         }
 
-        /// TF2 answers a setting it refused too, so the note goes only once it has it back
+        /// TF2 answers a setting it refused too, so the note goes only once it has it back.
+        /// Connecting can't take the user off a demo or server for it, but a start, which plays a
+        /// demo anyway, does.
         #[test]
         fn test_a_refused_setting_keeps_the_note() {
             let fixture = Fixture::new(FakeTf2::new("60", "0", "0.5"));
@@ -943,17 +1083,21 @@ mod linux {
             assert!(has_note(&fixture.note()));
             // The frame rate went back, which the note no longer asks for
             assert_eq!(fixture.tf2.settings.lock().unwrap()["host_framerate"], "0");
-            let error = fixture.record().unwrap_err();
-            assert!(error.contains("Can't change snd_mute_losefocus"), "{error}");
+            assert!(!fixture.tf2.sent().contains(&"disconnect".to_owned()));
 
-            *fixture.tf2.playing.lock().unwrap() = false;
-            fixture
-                .runtime
-                .block_on(restore(&fixture.clips.slot, "password"));
-            assert!(!has_note(&fixture.note()));
+            assert_eq!(fixture.record(), Err("ffmpeg isn't installed".into()));
+            assert!(fixture.tf2.sent().contains(&"disconnect".to_owned()));
             assert_eq!(
                 fixture.tf2.settings.lock().unwrap()["snd_mute_losefocus"],
                 "1"
+            );
+            // Read as the user's
+            assert_eq!(
+                fixture.seen.lock().unwrap()[0]
+                    .0
+                    .settings
+                    .snd_mute_losefocus,
+                1.0
             );
         }
 
@@ -1028,9 +1172,155 @@ mod linux {
             assert_eq!(fixture.record(), Err("ffmpeg isn't installed".into()));
             let seen = fixture.seen.lock().unwrap();
             assert!(seen[0].1);
-            assert_eq!(seen[0].0.snd_mute_losefocus, 1.0);
+            assert_eq!(seen[0].0.settings.snd_mute_losefocus, 1.0);
             assert!(!fixture.note().exists());
             assert_eq!(fixture.tf2.sent(), [clip::READ_COMMAND]);
+        }
+
+        /// The resolution picked reaches the encoder, which scales the frames down to it, and asks
+        /// nothing more of TF2
+        #[test]
+        fn test_the_resolution_reaches_the_encoder() {
+            let fixture = Fixture::new(FakeTf2::new("0", "0", "0.5"));
+            assert_eq!(
+                fixture.record_at(ClipResolution::P1080),
+                Err("ffmpeg isn't installed".into())
+            );
+            assert_eq!(fixture.seen.lock().unwrap()[0].0.max_height, Some(1080));
+            assert_eq!(fixture.tf2.sent(), [clip::READ_COMMAND]);
+        }
+
+        /// The start's commands to a TF2 that mutes in the background and plays a demo, but for
+        /// its `playdemo`
+        const START: [&str; 5] = [
+            clip::READ_COMMAND,
+            "disconnect",
+            "snd_mute_losefocus 0",
+            clip::READ_COMMAND,
+            clip::RESTART_SOUND,
+        ];
+
+        /// A TF2 that mutes in the background and plays a demo
+        fn playing() -> Arc<FakeTf2> {
+            let tf2 = FakeTf2::new("0", "1", "0.5");
+            *tf2.playing.lock().unwrap() = true;
+            tf2
+        }
+
+        /// Whether TF2 is as the user had it: muted in the background, at its frame rate
+        fn as_the_user_had_it(tf2: &FakeTf2) -> bool {
+            let settings = tf2.settings.lock().unwrap().clone();
+            settings["snd_mute_losefocus"] == "1" && settings["host_framerate"] == "0"
+        }
+
+        /// A recording from a demo that plays: TF2 is taken off it, unmuted and plays the clip's
+        /// demo, and its release puts it all back
+        #[test]
+        fn test_a_recording_puts_back() {
+            let fixture = Fixture::recording(playing());
+            // The note has the user's settings before TF2's change
+            let note = fixture.note();
+            *fixture.tf2.hook.lock().unwrap() = Some(Arc::new(move |command: &str| {
+                if command == "snd_mute_losefocus 0" {
+                    assert_eq!(
+                        Note::load(&note).unwrap().unwrap().snd_mute_losefocus,
+                        Some(1.0)
+                    );
+                }
+            }));
+            assert_eq!(fixture.record(), Ok(()));
+            let sent = fixture.tf2.sent();
+            let [start @ .., playdemo] = sent.as_slice() else {
+                panic!("{sent:?}");
+            };
+            assert_eq!(start, START);
+            assert!(playdemo.starts_with("playdemo "), "{playdemo}");
+
+            fixture.clips.cancel();
+            fixture.ended();
+            let ended = fixture.tf2.sent();
+            assert_eq!(
+                &ended[sent.len()..],
+                [
+                    "endmovie; disconnect; host_framerate 0; snd_mute_losefocus 1",
+                    clip::READ_COMMAND,
+                ]
+            );
+            assert!(as_the_user_had_it(&fixture.tf2));
+            assert!(!fixture.note().exists());
+        }
+
+        /// A cancel at each of the start's commands: TF2 goes back as the user had it, the note
+        /// with it, and the start sends nothing after, the release waiting for it
+        #[test]
+        fn test_a_cancel_at_each_step() {
+            for step in 0..=START.len() {
+                let fixture = Fixture::recording(playing());
+                let clips = Arc::downgrade(&fixture.clips);
+                let count = std::sync::atomic::AtomicUsize::new(0);
+                *fixture.tf2.hook.lock().unwrap() = Some(Arc::new(move |_command: &str| {
+                    if count.fetch_add(1, Ordering::SeqCst) == step
+                        && let Some(clips) = clips.upgrade()
+                    {
+                        clips.cancel();
+                    }
+                }));
+                let result = fixture.record();
+                // Before the recording is made ready, there's none to cancel
+                if step == 0 {
+                    assert_eq!(result, Ok(()), "{step}");
+                    fixture.clips.cancel();
+                }
+                fixture.ended();
+                *fixture.tf2.hook.lock().unwrap() = None;
+                let sent = fixture.tf2.sent();
+                let played = sent.iter().any(|sent| sent.starts_with("playdemo"));
+                assert_eq!(played, step == 0 || step == START.len(), "{step}: {sent:?}");
+                assert!(as_the_user_had_it(&fixture.tf2), "{step}: {sent:?}");
+                assert!(!fixture.note().exists(), "{step}");
+            }
+        }
+
+        /// A cancel as the start unmutes TF2: the release, which ends meanwhile, waits for the
+        /// start before it reads back what to put back, so that the unmute landing after its end
+        /// commands is put back too
+        #[test]
+        fn test_a_cancel_as_the_unmute_is_sent() {
+            let fixture = Fixture::recording(playing());
+            let clips = Arc::downgrade(&fixture.clips);
+            let sent = Arc::downgrade(&fixture.tf2);
+            let fired = AtomicBool::new(false);
+            *fixture.tf2.hook.lock().unwrap() = Some(Arc::new(move |command: &str| {
+                if command != "snd_mute_losefocus 0" || fired.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                clips.upgrade().unwrap().cancel();
+                // Until the release's end commands came, and a while for what follows them
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let ended = || {
+                    let tf2 = sent.upgrade().unwrap();
+                    tf2.sent().iter().any(|sent| sent.starts_with("endmovie"))
+                };
+                while !ended() {
+                    assert!(Instant::now() < deadline, "the release never came");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }));
+            assert_eq!(fixture.record(), Err("The clip was canceled".into()));
+            fixture.ended();
+            *fixture.tf2.hook.lock().unwrap() = None;
+            let sent = fixture.tf2.sent();
+            assert!(
+                !sent.iter().any(|sent| sent.starts_with("playdemo")),
+                "{sent:?}"
+            );
+            // The unmute that landed after the end commands, put back too
+            let unmuted = sent.iter().position(|sent| sent == "snd_mute_losefocus 0");
+            let ended = sent.iter().position(|sent| sent.starts_with("endmovie"));
+            assert!(unmuted > ended, "{sent:?}");
+            assert!(as_the_user_had_it(&fixture.tf2), "{sent:?}");
+            assert!(!fixture.note().exists());
         }
     }
 }

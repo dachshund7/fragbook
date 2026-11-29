@@ -27,6 +27,8 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 tempfile = "3"
 
 [dev-dependencies]
+# Recordings without ffmpeg, for the clip service's tests
+fragbook-core = { path = "../core", features = ["test-support"] }
 # Random inputs for the property tests of the string code
 fastrand = "2.5"
 tempfile = "3"

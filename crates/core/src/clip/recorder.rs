@@ -102,6 +102,21 @@ impl Recording {
         Self::start_with(config, lock, sink, stop, on_status)
     }
 
+    /// [`Recording::start`] with frames that go nowhere, for the tests of what drives a
+    /// recording, which can't count on ffmpeg (CI's lacks libx264)
+    ///
+    /// # Errors
+    /// If the session can't be made
+    #[cfg(feature = "test-support")]
+    pub fn start_discarding(
+        config: Config,
+        lock: Lock,
+        stop: StopHook,
+        on_status: OnStatus,
+    ) -> Result<Started, Error> {
+        Self::start_with(config, lock, Box::new(Discard), stop, on_status)
+    }
+
     pub(crate) fn start_with(
         config: Config,
         lock: Lock,
@@ -213,6 +228,13 @@ impl Recording {
         self.cancel();
     }
 
+    /// Whether it has been let go, by [`Self::cancel`] or [`Self::refused`], or by quitting: it
+    /// ends meanwhile, putting TF2's settings back
+    #[must_use]
+    pub fn is_let_go(&self) -> bool {
+        self.shared.release.load(Ordering::SeqCst)
+    }
+
     /// Lets the recording go, without a clip
     pub fn cancel(&self) {
         self.shared.canceled.store(true, Ordering::SeqCst);
@@ -234,6 +256,25 @@ impl Drop for Recording {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// The frames of [`Recording::start_discarding`], which go nowhere
+#[cfg(feature = "test-support")]
+struct Discard;
+
+#[cfg(feature = "test-support")]
+impl FrameSink for Discard {
+    fn begin(&mut self, _header: &Header) -> Result<Killer, Error> {
+        Ok(Box::new(|| {}))
+    }
+
+    fn write(&mut self, _pixels: &[u8]) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn finish(&mut self, _sound: &Path) -> Result<PathBuf, Error> {
+        Err(Error::NoFrames)
     }
 }
 

@@ -10,6 +10,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# `clip::Recording::start_discarding`, for the tests of what drives a recording
+test-support = []
+
 [dependencies]
 bitbuffer = "0.11"
 dirs = "7.0"

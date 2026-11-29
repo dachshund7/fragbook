@@ -61,7 +61,7 @@ impl Lock {
     /// Takes the lock of `root`, making the folder if it isn't there
     ///
     /// # Errors
-    /// [`Error::Busy`] if another recording holds it
+    /// [`Error::Busy`] if another recording holds it, 200 ms on
     pub fn take(root: &Path) -> Result<Self, Error> {
         ensure_root(root)?;
         // Never deleted, so that two processes can't each lock a file of their own
@@ -71,10 +71,18 @@ impl Lock {
             .write(true)
             .open(root.join("lock"))
             .map_err(Error::Io)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self(file)),
-            Err(TryLockError::WouldBlock) => Err(Error::Busy),
-            Err(TryLockError::Error(error)) => Err(Error::Io(error)),
+        // A process forked meanwhile holds a copy of the file until it runs its program (the
+        // guard, ffmpeg, pactl), and with it a lock just let go, for a moment
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => return Err(Error::Busy),
+                Err(TryLockError::Error(error)) => return Err(Error::Io(error)),
+            }
         }
     }
 }

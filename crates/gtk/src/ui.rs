@@ -67,7 +67,7 @@ pub struct Ui {
     pages: Vec<(PageId, PageView)>,
     add_folder: Option<dialogs::AddFolderView>,
     settings: Option<SettingsView>,
-    search_syntax: Option<adw::Dialog>,
+    search_syntax: Option<dialogs::SearchSyntax>,
     watch: FolderWatch,
     first_launch_asked: bool,
     /// The style last applied, since applying one restyles every widget
@@ -196,6 +196,18 @@ impl Ui {
             (None, None) => {}
         }
 
+        // A dialog that closed itself is gone even where the model opened it again, in the
+        // batch that also had its message saying it closed
+        if self.settings.as_ref().is_some_and(SettingsView::is_closed) {
+            self.settings = None;
+        }
+        if self
+            .search_syntax
+            .as_ref()
+            .is_some_and(dialogs::SearchSyntax::is_closed)
+        {
+            self.search_syntax = None;
+        }
         match (&mut self.settings, app.is_settings_open()) {
             (None, true) => {
                 let mut view = SettingsView::open(self.window.upcast_ref(), &self.sender);
@@ -221,7 +233,7 @@ impl Ui {
                 ));
             }
             (Some(dialog), false) => {
-                dialog.force_close();
+                dialog.close();
                 self.search_syntax = None;
             }
             _ => {}

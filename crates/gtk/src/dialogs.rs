@@ -3,8 +3,10 @@
 //!
 //! They can't close themselves (`can-close` is off): Escape and the buttons send messages, and
 //! the model decides, so that a dialog stays open while its request runs, or to show an error.
+//! Those with nothing to wait for (the search syntax, the questions and notices at startup, the
+//! about dialog) close themselves.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use adw::prelude::*;
 use fragbook_app::{
@@ -584,8 +586,26 @@ pub fn settings_moved_aside(path: &std::path::Path, parent: &gtk::Widget) {
     dialog.present(Some(parent));
 }
 
-/// The help on the search syntax, which says when it's closed
-pub fn search_syntax(parent: &gtk::Widget, on_closed: impl Fn() + 'static) -> adw::Dialog {
+/// The help on the search syntax, which closes itself, unlike the dialogs above
+pub struct SearchSyntax {
+    dialog: adw::Dialog,
+    closed: Rc<Cell<bool>>,
+}
+
+impl SearchSyntax {
+    /// Whether it has closed itself. The message it sent then can come in the same batch as
+    /// one that opens it again, whose render would otherwise keep it as though it showed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    pub fn close(&self) {
+        self.dialog.force_close();
+    }
+}
+
+/// Opens the help on the search syntax, which runs `on_closed` when it closes itself
+pub fn search_syntax(parent: &gtk::Widget, on_closed: impl Fn() + 'static) -> SearchSyntax {
     let page = adw::PreferencesPage::new();
     for section in fragbook_app::screens::search_syntax::sections() {
         // Both are markup, and the examples have < and >
@@ -617,9 +637,16 @@ pub fn search_syntax(parent: &gtk::Widget, on_closed: impl Fn() + 'static) -> ad
         .content_height(640)
         .child(&view)
         .build();
-    dialog.connect_closed(move |_dialog| on_closed());
+    let closed = Rc::new(Cell::new(false));
+    dialog.connect_closed({
+        let closed = Rc::clone(&closed);
+        move |_dialog| {
+            closed.set(true);
+            on_closed();
+        }
+    });
     dialog.present(Some(parent));
-    dialog
+    SearchSyntax { dialog, closed }
 }
 
 /// The about dialog

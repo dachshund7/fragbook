@@ -4,6 +4,8 @@
 //! given each keystroke, and only one TF2's launch options can take (`validate::rcon_password`),
 //! which the row says as it's typed.
 
+use std::{cell::Cell, rc::Rc};
+
 use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
@@ -73,6 +75,7 @@ pub struct SettingsView {
     shown: Option<Settings>,
     /// Set while rendering, so that the switches' own signals don't come back as changes
     rendering: Rendering,
+    closed: Rc<Cell<bool>>,
 }
 
 impl SettingsView {
@@ -150,9 +153,12 @@ impl SettingsView {
                 }
             }
         });
+        let closed = Rc::new(Cell::new(false));
         dialog.connect_closed({
             let sender = sender.clone();
+            let closed = Rc::clone(&closed);
             move |_dialog| {
+                closed.set(true);
                 let _closed = sender.try_send(Msg::ShowSettings(false));
             }
         });
@@ -164,7 +170,14 @@ impl SettingsView {
             folder_rows: Vec::new(),
             shown: None,
             rendering,
+            closed,
         }
+    }
+
+    /// Whether it has closed itself. The message it sent then can come in the same batch as
+    /// one that opens it again, whose render would otherwise keep it as though it showed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.get()
     }
 
     pub fn close(&self) {

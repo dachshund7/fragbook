@@ -257,7 +257,7 @@ pub struct App {
 
 impl App {
     /// The app as it starts, scanning its folders: the library, under the details of `file` if
-    /// the app was opened with a demo. On a first launch, it asks whether to import DemoMan's settings if `first_launch`
+    /// the app was opened with a demo, a relative path going by the current directory. On a first launch, it asks whether to import DemoMan's settings if `first_launch`
     /// found some, or else ends the first launch at once.
     #[must_use]
     pub fn new(
@@ -285,10 +285,11 @@ impl App {
         app.scan(&mut effects);
         app.push(Route::Library, now, &mut effects);
         if let Some(file) = file {
-            let route = Route::Details {
-                path: file,
-                search: None,
-            };
+            // As the library has it, and TF2 can play it: a relative path, as from a terminal,
+            // goes by the directory the app started in, where TF2 would look in its own
+            let path =
+                std::path::absolute(&file).map_or(file, |path| path.to_string_lossy().into_owned());
+            let route = Route::Details { path, search: None };
             app.push(route, now, &mut effects);
         }
         match first_launch {
@@ -779,6 +780,19 @@ pub(crate) mod tests {
         ));
         // The scan, the library's search, and the details' three loads
         assert_eq!(effects.len(), 5);
+    }
+
+    /// A relative path, as from a terminal, is the library's path of the demo: TF2 would look
+    /// for it in its own folder, and a clip recording from it would go by another path
+    #[test]
+    fn test_a_relative_file_opens_by_its_full_path() {
+        let (app, _effects) = App::new(context(), Some("a.dem".into()), None, Instant::now());
+
+        let [_, (_, Page::Details(details))] = app.pages() else {
+            panic!("no details");
+        };
+        let expected = std::env::current_dir().unwrap().join("a.dem");
+        assert_eq!(details.path(), expected.to_string_lossy());
     }
 
     #[test]

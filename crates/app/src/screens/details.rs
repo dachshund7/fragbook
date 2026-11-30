@@ -902,7 +902,7 @@ impl Details {
                     return match outcome.done {
                         Some(Done::Renamed { new_path }) => {
                             self.path = new_path;
-                            self.load_demo()
+                            self.renamed()
                         }
                         Some(Done::Deleted) => vec![Command::Close],
                         Some(Done::Batch) | None => Vec::new(),
@@ -970,11 +970,30 @@ impl Details {
         self.summary.value = None;
         self.parsed_players = None;
         self.search_texts = Vec::new();
-        commands.push(Command::Request(Request::Details {
+        commands.push(self.load_summary());
+        commands.extend(self.load_plays());
+
+        commands
+    }
+
+    fn load_summary(&mut self) -> Command {
+        Command::Request(Request::Details {
             generation: self.summary.start(),
             path: self.path.clone(),
-        }));
-        commands.extend(self.load_plays());
+        })
+    }
+
+    /// The demo was renamed: what loads from it still is asked for again by its new path, as the
+    /// file may have gone from the old one before its load opened it, as when the parse it waits
+    /// for, background analysis's, is taken over and begins anew
+    fn renamed(&mut self) -> Vec<Command> {
+        let mut commands = self.load_demo();
+        if self.summary.get().is_none() {
+            commands.push(self.load_summary());
+        }
+        if self.plays.get().is_none() {
+            commands.extend(self.load_plays());
+        }
 
         commands
     }
@@ -1127,8 +1146,11 @@ impl Details {
         commands
     }
 
+    /// Saves a change of the tags, but not while a dialog is open: its reply goes by the demo's
+    /// path, which the rename dialog may change meanwhile, and the change would never end. A
+    /// dialog's own change is the only other, and none opens while one is saved.
     fn save_tags(&mut self, change: TagChange) -> Vec<Command> {
-        if !self.can_write() {
+        if !self.can_write() || self.dialog.is_some() {
             return Vec::new();
         }
         self.write = Write::Saving;
@@ -1627,6 +1649,28 @@ mod tests {
         assert!(details.dialog().is_some());
     }
 
+    /// Nor a tag change while a dialog is open, as GTK's, being modal, never sends: one saved
+    /// while the rename dialog is open would be dropped when the rename's reply came first, as
+    /// its reply goes by the old path, leaving the page saving for good
+    #[test]
+    fn test_no_tag_change_while_a_dialog_is_open() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+        details.update(Msg::Rename, &context(), now);
+        assert!(details.dialog().is_some());
+
+        for msg in [Msg::ToggleTag("scrim".into()), Msg::CreateTag("pub".into())] {
+            assert_eq!(details.update(msg, &context(), now), []);
+        }
+        assert!(!details.is_writing());
+
+        details.update(Msg::Dialog(dialogs::Msg::Close), &context(), now);
+        assert!(matches!(
+            &details.update(Msg::ToggleTag("scrim".into()), &context(), now)[..],
+            [Command::Request(Request::EditTags { .. })]
+        ));
+    }
+
     #[test]
     fn test_a_change_doesnt_drop_the_parse() {
         let now = Instant::now();
@@ -1949,11 +1993,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_a_rename_keeps_the_page() {
-        let mut details = loaded(Vec::new());
+    /// Renames the demo of `details` to `final`, and returns the page's commands
+    fn rename(details: &mut Details) -> Vec<Command> {
         let now = Instant::now();
-
         details.update(Msg::Rename, &context(), now);
         details.update(
             Msg::Dialog(dialogs::Msg::Text("final".into())),
@@ -1961,14 +2003,36 @@ mod tests {
             now,
         );
         details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
-        let commands = details.reply(
+        details.reply(
             Reply::Renamed {
                 path: PATH.into(),
                 new_path: "/demos/final.dem".into(),
                 result: Ok(()),
             },
             now,
+        )
+    }
+
+    #[test]
+    fn test_a_rename_keeps_the_page() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+        details.reply(
+            Reply::Details {
+                generation: 1,
+                result: Err("not a demo".into()),
+            },
+            now,
         );
+        details.reply(
+            Reply::PlayStats {
+                generation: 1,
+                result: Ok(PlayStats::default()),
+            },
+            now,
+        );
+
+        let commands = rename(&mut details);
 
         assert_eq!(details.path(), "/demos/final.dem");
         assert!(details.dialog().is_none());
@@ -1976,6 +2040,54 @@ mod tests {
             &commands[..],
             [Command::Request(Request::Demo { path, .. })] if path == "/demos/final.dem"
         ));
+    }
+
+    /// The parse and the play stats are asked for again by the new path while they load: the
+    /// rename may have taken the file from the old one before they opened it, as when a parse of
+    /// background analysis they waited for is taken over
+    #[test]
+    fn test_a_rename_reloads_what_still_loads() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+
+        let commands = rename(&mut details);
+
+        let path = String::from("/demos/final.dem");
+        assert_eq!(
+            commands,
+            [
+                Command::Request(Request::Demo {
+                    generation: 2,
+                    path: path.clone()
+                }),
+                Command::Request(Request::Details {
+                    generation: 2,
+                    path: path.clone()
+                }),
+                Command::Request(Request::PlayStats {
+                    generation: 2,
+                    path
+                }),
+            ]
+        );
+        // Of the old path, which is gone
+        let gone = || "No such file or directory".to_owned();
+        details.reply(
+            Reply::Details {
+                generation: 1,
+                result: Err(gone()),
+            },
+            now,
+        );
+        details.reply(
+            Reply::PlayStats {
+                generation: 1,
+                result: Err(gone()),
+            },
+            now,
+        );
+        assert!(details.summary().is_none());
+        assert!(details.plays().is_none());
     }
 
     #[test]

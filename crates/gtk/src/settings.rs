@@ -1,17 +1,19 @@
 //! The settings dialog, which changes the settings directly: each change is a message
 //!
 //! The password applies with the row's apply button or Return, so that the RCON monitor isn't
-//! given each keystroke.
+//! given each keystroke, and only one TF2's launch options can take (`validate::rcon_password`),
+//! which the row says as it's typed.
 
 use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
     screens::Msg,
     settings::{self, ColorScheme, DemoDir, Settings, SettingsChange},
+    validate,
 };
 use gtk::glib;
 
-use crate::rendering::Rendering;
+use crate::{dialogs::show_error, rendering::Rendering};
 
 mod imp {
     use adw::subclass::prelude::*;
@@ -24,6 +26,8 @@ mod imp {
         pub color_scheme: gtk::TemplateChild<adw::ComboRow>,
         #[template_child]
         pub password: gtk::TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub password_error: gtk::TemplateChild<gtk::Label>,
         #[template_child]
         pub generate: gtk::TemplateChild<gtk::Button>,
         #[template_child]
@@ -102,9 +106,28 @@ impl SettingsView {
                 }
             }
         });
+        // As it's typed, but not as a render shows the password the settings hold, which may be
+        // DemoMan's, that its launch options took
+        imp.password.connect_changed({
+            let label = imp.password_error.get();
+            let rendering = rendering.clone();
+            move |row| {
+                if !rendering.is_on() {
+                    show_password_error(row, &label, validate::rcon_password(&row.text()).err());
+                }
+            }
+        });
         imp.password.connect_apply({
             let change = change.clone();
-            move |row| change(SettingsChange::RconPassword(row.text().as_str().into()))
+            let label = imp.password_error.get();
+            move |row| {
+                let password = row.text();
+                let checked = validate::rcon_password(&password);
+                show_password_error(row, &label, checked.err());
+                if checked.is_ok() {
+                    change(SettingsChange::RconPassword(password.as_str().into()));
+                }
+            }
         });
         imp.generate.connect_clicked({
             let change = change.clone();
@@ -162,6 +185,7 @@ impl SettingsView {
                 .is_none_or(|shown| shown.rcon_password != settings.rcon_password)
             {
                 imp.password.set_text(settings.rcon_password.as_str());
+                show_password_error(&imp.password, &imp.password_error, None);
             }
             if let Some(index) = ColorScheme::ALL
                 .iter()
@@ -217,5 +241,21 @@ impl SettingsView {
             group.add(&row);
             self.folder_rows.push(row);
         }
+    }
+}
+
+/// Shows `error` under the password row, which is marked invalid meanwhile, or that it has none
+fn show_password_error(row: &adw::EntryRow, label: &gtk::Label, error: Option<&str>) {
+    show_error(label, error);
+    // Every widget is accessible, which the binding of `AdwEntryRow` doesn't say
+    let row = row.upcast_ref::<gtk::Widget>();
+    if error.is_some() {
+        row.add_css_class("error");
+        row.update_state(&[gtk::accessible::State::Invalid(
+            gtk::AccessibleInvalidState::True,
+        )]);
+    } else {
+        row.remove_css_class("error");
+        row.reset_state(gtk::AccessibleState::Invalid);
     }
 }

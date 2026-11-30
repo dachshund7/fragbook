@@ -1,4 +1,5 @@
-//! The checks of the rename and add-folder dialogs, with the messages they show under a field
+//! The checks of the rename and add-folder dialogs and of the RCON password, with the messages
+//! they show under a field
 
 use std::path::Path;
 
@@ -65,10 +66,62 @@ pub fn demo_dir_path(path: &str, demo_dirs: &[DemoDir]) -> Result<(), &'static s
     }
 }
 
+/// Checks an RCON password typed in the settings, which TF2 is given in its launch options
+/// ([`launch_options`](crate::rcon_setup::launch_options)), unquoted: a space or a `;` would end
+/// it there, a `-` or `+` at its start would begin another option, nothing escapes a `"`, and
+/// Steam may run the options through a shell, as with `%command%`. So it takes only what all of
+/// those leave as it is, which the passwords Generate makes are.
+///
+/// # Errors
+/// The message to show if the password is empty, or has a character it can't
+pub fn rcon_password(password: &str) -> Result<(), &'static str> {
+    if password.is_empty() {
+        Err("This cannot be empty")
+    } else if !password
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+    {
+        Err("Use only A–Z, a–z, 0–9, -, _ and .")
+    } else if password.starts_with('-') {
+        Err("The password can't start with -")
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{demo_dir_label, demo_dir_path, demo_name, renamed_path};
-    use crate::{settings::DemoDir, tests::absolute};
+    use super::{demo_dir_label, demo_dir_path, demo_name, rcon_password, renamed_path};
+    use crate::{
+        settings::{self, DemoDir},
+        tests::absolute,
+    };
+
+    #[test]
+    fn test_rcon_password() {
+        for password in ["hunter2", "my_pass-2.0", ".x", "A"] {
+            assert_eq!(rcon_password(password), Ok(()), "{password:?}");
+        }
+        for password in [
+            "",
+            "my pass",
+            "a\tb",
+            "a;b",
+            "a\"b",
+            "-abc",
+            "+abc",
+            "a$b",
+            "a`b",
+            "pässword",
+            "a\nb",
+        ] {
+            assert!(rcon_password(password).is_err(), "{password:?}");
+        }
+        for _ in 0..100 {
+            let generated = settings::random_password();
+            assert_eq!(rcon_password(generated.as_str()), Ok(()));
+        }
+    }
 
     #[test]
     fn test_demo_name() {

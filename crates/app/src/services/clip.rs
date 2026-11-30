@@ -351,13 +351,26 @@ mod linux {
         }
 
         /// Records the clip, and returns whether it started
+        ///
+        /// The start is registered as this is called, not as the future first runs: a cancel or
+        /// a play that comes before the runtime gets to it would otherwise find none
         pub(crate) fn record(
             &self,
             request: ClipRequest,
             password: String,
         ) -> impl Future<Output = Reply> + Send + 'static {
+            let starting = if self.slot.is_running() {
+                None
+            } else {
+                Starting::begin(&self.slot)
+            };
             let slot = Arc::clone(&self.slot);
-            async move { Reply::ClipStarted(record(slot, request, password).await) }
+            async move {
+                Reply::ClipStarted(match starting {
+                    Some(starting) => record(slot, starting, request, password).await,
+                    None => Err(BUSY.into()),
+                })
+            }
         }
 
         /// Cancels the recording, or the start under way, which stops at its next step
@@ -424,12 +437,16 @@ mod linux {
         }
     }
 
-    async fn record(slot: Arc<Slot>, request: ClipRequest, password: String) -> Result<(), String> {
-        if slot.is_running() {
-            return Err(BUSY.into());
-        }
-        // Abandoned by a cancel until its recording is in the slot, which then lets that go
-        let starting = Starting::begin(&slot).ok_or(BUSY)?;
+    /// Records the clip of the start `starting`, which a cancel abandons until its recording is
+    /// in the slot, which then lets that go
+    async fn record(
+        slot: Arc<Slot>,
+        starting: Starting,
+        request: ClipRequest,
+        password: String,
+    ) -> Result<(), String> {
+        // Canceled before the runtime got to it
+        starting.go_on()?;
         let output_dir = slot
             .dirs
             .output
@@ -1661,6 +1678,31 @@ mod linux {
             );
             assert!(as_the_user_had_it(&fixture.tf2), "{sent:?}");
             assert!(!fixture.note().exists());
+        }
+
+        /// A start is registered as it's asked for, not as the runtime gets to it: a cancel right
+        /// after, as of the same batch of the UI's messages, stops it before it sends TF2
+        /// anything, and a play meanwhile is refused
+        #[test]
+        fn test_a_cancel_before_the_start_runs() {
+            let fixture = Fixture::recording(playing());
+            let request = fixture.request(ClipResolution::Window);
+            let start = fixture.clips.record(request, "password".into());
+            assert_eq!(
+                fixture.runtime.block_on(fixture.clips.recording_anywhere()),
+                Some(crate::clip::RECORDING)
+            );
+            fixture.clips.cancel();
+            assert!(matches!(
+                fixture.runtime.block_on(start),
+                Reply::ClipStarted(Err(error)) if error == "The clip was canceled"
+            ));
+            assert_eq!(fixture.tf2.sent(), Vec::<String>::new());
+            assert!(fixture.seen.lock().unwrap().is_empty());
+            assert_eq!(
+                fixture.runtime.block_on(fixture.clips.recording_anywhere()),
+                None
+            );
         }
 
         /// A quit while a start makes its recording ready, on the blocking pool, waits for it: the

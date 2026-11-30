@@ -123,26 +123,23 @@ impl DemoMetadataCache {
         Ok(changed)
     }
 
+    /// Deletes the demo at `path`, then its JSON file, or moves them to the trash if `trash`. Fails
+    /// without changing anything if the demo can't be, and with [`Error::JsonNotDeleted`] if it
+    /// was but its JSON file couldn't be.
     pub fn delete(&mut self, path: &str, trash: bool) -> Result<()> {
         self.cache.remove(path);
 
-        let json_path = Path::new(path).with_extension("json");
-
         if trash {
             trash::delete(path)?;
-
-            if json_path.exists() {
-                trash::delete(json_path)?;
-            }
         } else {
             remove_file(path)?;
-
-            if json_path.exists() {
-                remove_file(json_path)?;
-            }
         }
 
-        Ok(())
+        let json_path = Path::new(path).with_extension("json");
+        delete_sidecar(&json_path, trash).map_err(|error| {
+            let name = json_path.file_name().unwrap_or_default().to_string_lossy();
+            Error::JsonNotDeleted(name.into_owned(), Box::new(error))
+        })
     }
 
     /// Renames the demo at `path` to `new_path`, together with its JSON file. Fails without
@@ -196,6 +193,30 @@ impl DemoMetadataCache {
         }
 
         Ok(())
+    }
+}
+
+/// Deletes the sidecar at `json_path`, or moves it to the trash, if there is one: a link too, even
+/// one that leads nowhere, which goes itself, not what it leads to (the trash takes the link too),
+/// but not a folder by that name, which is no sidecar. One that's gone meanwhile, as another
+/// instance deleted it, is no error.
+fn delete_sidecar(json_path: &Path, trash: bool) -> Result<()> {
+    let gone = || matches!(fs::symlink_metadata(json_path), Err(error) if error.kind() == ErrorKind::NotFound);
+    match fs::symlink_metadata(json_path) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+
+    let result = if trash {
+        trash::delete(json_path).map_err(Error::from)
+    } else {
+        remove_file(json_path).map_err(Error::from)
+    };
+    match result {
+        Err(_) if gone() => Ok(()),
+        result => result,
     }
 }
 
@@ -436,6 +457,45 @@ mod tests {
 
         set_tags(&mut cache, &path, Vec::new()).unwrap();
         assert!(!json_path(&path).exists());
+    }
+
+    #[test]
+    fn test_delete_takes_the_json_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = DemoMetadataCache::new();
+        let path = demo(&dir, "a.dem");
+        set_tags(&mut cache, &path, vec!["x".into()]).unwrap();
+
+        cache.delete(&path, false).unwrap();
+        assert!(!Path::new(&path).exists());
+        assert!(!json_path(&path).exists());
+    }
+
+    /// A linked JSON file goes as a link, even one that leads nowhere, and a folder named as one is
+    /// no JSON file
+    #[test]
+    fn test_delete_takes_links_but_not_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = DemoMetadataCache::new();
+        let target = dir.path().join("target.json");
+        fs::write(&target, "{}").unwrap();
+
+        let linked = demo(&dir, "linked.dem");
+        std::os::unix::fs::symlink(&target, json_path(&linked)).unwrap();
+        cache.delete(&linked, false).unwrap();
+        assert!(fs::symlink_metadata(json_path(&linked)).is_err());
+        assert!(target.exists());
+
+        let dangling = demo(&dir, "dangling.dem");
+        std::os::unix::fs::symlink(dir.path().join("nowhere.json"), json_path(&dangling)).unwrap();
+        cache.delete(&dangling, false).unwrap();
+        assert!(fs::symlink_metadata(json_path(&dangling)).is_err());
+
+        let folder = demo(&dir, "folder.dem");
+        fs::create_dir(json_path(&folder)).unwrap();
+        cache.delete(&folder, false).unwrap();
+        assert!(!Path::new(&folder).exists());
+        assert!(json_path(&folder).is_dir());
     }
 
     #[test]

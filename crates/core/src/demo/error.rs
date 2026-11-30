@@ -13,6 +13,10 @@ pub enum Error {
     /// undone
     #[error("could not rename {0}: {1}")]
     JsonNotRenamed(String, #[source] std::io::Error),
+    /// A demo was deleted, or moved to the trash, but its JSON file, named by its file name,
+    /// couldn't be
+    #[error("the demo is deleted, but {0} couldn't be: {1}")]
+    JsonNotDeleted(String, #[source] Box<Error>),
     #[error("postcard (de-)serialization failed: {0}")]
     Postcard(#[from] postcard::Error),
     #[error("bitbuffer error: {0}")]

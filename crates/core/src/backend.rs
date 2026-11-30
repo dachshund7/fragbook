@@ -138,15 +138,21 @@ impl Backend {
     /// Deletes the demo at `demo_path` and its sidecar, or moves them to the trash if `trash`
     ///
     /// # Errors
-    /// If either file can't be deleted or moved to the trash
+    /// If either file can't be deleted or moved to the trash: [`Error::JsonNotDeleted`] if the
+    /// demo was, but its sidecar wasn't
     pub async fn delete_demo(&self, demo_path: &str, trash: bool) -> Result<()> {
         let path = demo_path.to_owned();
-        self.with_demo_cache(move |demo_cache| demo_cache.delete(&path, trash))
-            .await?;
-        written(self.library.deleted(demo_path)).await;
-        self.demo_moved(demo_path, None).await;
+        let result = self
+            .with_demo_cache(move |demo_cache| demo_cache.delete(&path, trash))
+            .await;
+        // Once the demo is gone, the library and the parsed-demo cache follow, whether or not its
+        // sidecar went too
+        if matches!(result, Ok(()) | Err(Error::JsonNotDeleted(..))) {
+            written(self.library.deleted(demo_path)).await;
+            self.demo_moved(demo_path, None).await;
+        }
 
-        Ok(())
+        result
     }
 
     /// Renames the demo at `demo_path` to `new_path`, together with its sidecar

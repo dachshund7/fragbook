@@ -125,6 +125,8 @@ Linux and GNOME.
 - The time of a life that ended in a respawn rather than a death, as changing class or loadout in
   a respawn room does, wasn't counted: the players tab could leave out a class someone played, or
   put them on the wrong team, and `class:` miss the demo
+- Deleting a demo moved a folder named like its `.json` to the trash with it, or failed once the
+  demo was gone, and left a `.json` that was a broken link behind
 
 ### Removed
 

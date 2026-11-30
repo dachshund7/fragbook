@@ -1,6 +1,13 @@
 //! Commands for a running TF2, over RCON
+//!
+//! TF2 bans an address that fails 5 logins within 30 s (`sv_rcon_minfailures`,
+//! `sv_rcon_minfailuretime`), counting failures further apart too, until it restarts or the user
+//! lifts the ban, and closes every connection from a banned address before answering its login,
+//! the right password's too. So a caller trying again should tell a wrong password
+//! ([`Error::WrongPassword`]) apart, and [`is_listening`] tells whether TF2 runs without logging
+//! in, which doesn't count as a failure.
 
-use std::time::Duration;
+use std::{io, time::Duration};
 
 /// Where TF2 listens for RCON with the launch options the RCON setup page gives
 /// (`-usercon … +hostport 27969`)
@@ -11,11 +18,21 @@ const ADDRESS: &str = "localhost:27969";
 /// hangs for good from leaving the call waiting for ever.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long [`is_listening`] waits for TF2 to take the connection, which its main thread doesn't
+/// need to
+const LISTENING_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// TF2 isn't listening, refused the password, or closed the connection
+    #[error("TF2 refused the password")]
+    WrongPassword,
+    /// TF2 took the connection but closed it before answering the login, as it does from an
+    /// address it banned after failed logins
+    #[error("TF2 closed the connection before answering the login")]
+    Blocked,
+    /// TF2 isn't listening, or closed the connection
     #[error(transparent)]
-    Rcon(#[from] ::rcon::Error),
+    Rcon(::rcon::Error),
     #[error("TF2 didn't answer within {} s", TIMEOUT.as_secs())]
     Timeout,
 }
@@ -24,19 +41,77 @@ pub enum Error {
 /// answer
 ///
 /// # Errors
-/// If TF2 can't be reached, refuses the password, or doesn't answer within 30 s
+/// If TF2 can't be reached, refuses the password, closes the connection before answering the
+/// login, or doesn't answer within 30 s
 pub async fn send_command(command: &str, password: &str) -> Result<String, Error> {
     let send = async {
-        let answer = ::rcon::Connection::builder()
+        let mut connection = ::rcon::Connection::builder()
             .connect(ADDRESS, password)
-            .await?
-            .cmd(command)
-            .await?;
+            .await
+            .map_err(login_error)?;
 
-        Ok(answer)
+        connection.cmd(command).await.map_err(Error::Rcon)
     };
 
     tokio::time::timeout(TIMEOUT, send)
         .await
         .map_err(|_elapsed| Error::Timeout)?
+}
+
+/// Connects to TF2's RCON without logging in, and closes the connection: whether TF2 is
+/// running with RCON open
+///
+/// # Errors
+/// Why it isn't, as when nothing listens
+pub async fn is_listening() -> Result<(), Error> {
+    match tokio::time::timeout(LISTENING_TIMEOUT, tokio::net::TcpStream::connect(ADDRESS)).await {
+        Ok(Ok(_connection)) => Ok(()),
+        Ok(Err(error)) => Err(Error::Rcon(::rcon::Error::Io(error))),
+        Err(_elapsed) => Err(Error::Timeout),
+    }
+}
+
+/// The error of a login: once TF2 took the connection, an end to it is a ban, as a connection
+/// that can't be made fails as it's made
+fn login_error(error: ::rcon::Error) -> Error {
+    match error {
+        ::rcon::Error::Auth => Error::WrongPassword,
+        ::rcon::Error::Io(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Error::Blocked
+        }
+        error => Error::Rcon(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::{Error, login_error};
+
+    #[test]
+    fn test_login_errors() {
+        let io_error = |kind| ::rcon::Error::Io(io::Error::from(kind));
+
+        assert!(matches!(
+            login_error(::rcon::Error::Auth),
+            Error::WrongPassword
+        ));
+        // As the experiments against TF2 ended, with its ban in place
+        for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::ConnectionReset] {
+            assert!(matches!(login_error(io_error(kind)), Error::Blocked));
+        }
+        assert!(matches!(
+            login_error(io_error(io::ErrorKind::ConnectionRefused)),
+            Error::Rcon(_)
+        ));
+    }
 }

@@ -53,7 +53,11 @@ pub(crate) type SendCommand = Arc<dyn Fn(String, String) -> Answer + Send + Sync
 pub(crate) fn send_command(tf2: Arc<impl crate::rcon_monitor::Tf2>) -> SendCommand {
     Arc::new(move |command, password| {
         let tf2 = Arc::clone(&tf2);
-        Box::pin(async move { tf2.send(&command, &password).await })
+        Box::pin(async move {
+            tf2.send(&command, &password)
+                .await
+                .map_err(|failure| failure.to_string())
+        })
     })
 }
 
@@ -1109,15 +1113,22 @@ mod linux {
                 &self,
                 command: &str,
                 _password: &str,
-            ) -> impl Future<Output = Result<String, String>> + Send {
+            ) -> impl Future<Output = Result<String, crate::rcon_monitor::Failure>> + Send
+            {
                 let stalls = *self.stall.lock().unwrap() == Some(command);
-                let answer = self.answer(command);
+                let answer = self
+                    .answer(command)
+                    .map_err(crate::rcon_monitor::Failure::Other);
                 async move {
                     if stalls {
                         std::future::pending::<()>().await;
                     }
                     answer
                 }
+            }
+
+            fn is_listening(&self) -> impl Future<Output = Result<(), String>> + Send {
+                std::future::ready(Ok(()))
             }
         }
 

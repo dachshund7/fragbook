@@ -127,6 +127,12 @@ Linux and GNOME.
   put them on the wrong team, and `class:` miss the demo
 - Deleting a demo moved a folder named like its `.json` to the trash with it, or failed once the
   demo was gone, and left a `.json` that was a broken link behind
+- With a wrong RCON password, the connection check got TF2 to block RCON from your computer
+  20 seconds in, until TF2 restarted, even once the password was right, and for every other
+  tool using RCON too. The launch options Set Up RCON gives now exempt your computer
+  (`+sv_rcon_whitelist_address 127.0.0.1`): copy them into TF2's again. With the launch options
+  set up before, Fragbook tries a password TF2 refused once, and again when it changes or TF2
+  restarts, and when TF2 has blocked it, it says how to lift that
 
 ### Removed
 

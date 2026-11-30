@@ -1,17 +1,24 @@
 //! Watches over RCON whether TF2 is running, and pauses background analysis while it is
 //!
 //! It pings TF2 every 5 seconds, one ping at a time: TF2 answers RCON from its main thread, so a
-//! ping can wait as long as a map takes to load, and another would only queue behind it. A new
-//! password is tried once it has stayed the same for a second, so that typing one doesn't send a
-//! failed login per keystroke: Source bans an address after `sv_rcon_maxfailures` of them. A ping
+//! ping can wait as long as a map takes to load, and another would only queue behind it. A ping
 //! that was sent with a password that has changed since is answered for nothing: its answer is
 //! dropped, and the ping repeated at once.
 //!
-//! Background analysis is paused from the start until the first ping answers, and from a ping
-//! TF2 answered until three in a row fail, so that one failure, as during a map load, doesn't
-//! resume it at the worst moment. Before any ping succeeded, the first failure resumes it.
+//! Failed logins are few, as TF2 bans an address after 5 of them, however far apart, until it
+//! restarts, and refuses the right password from it then too (see `fragbook_core::rcon`). A new
+//! password is tried once it has stayed the same for a second, so that typing one doesn't send a
+//! failed login per keystroke, and a password TF2 refused isn't tried again while that TF2 runs:
+//! the monitor checks every 5 seconds whether TF2 still listens, without logging in, and tries
+//! it again once the password changes or a TF2 that closed is back. A ban doesn't stop the pings,
+//! which can't add to it, so that the monitor finds out when it's lifted.
+//!
+//! Background analysis is paused from the start until the first ping answers, and while TF2 runs:
+//! from a ping TF2 answered, the refused or banned ones too, until three in a row fail, so that
+//! one failure, as during a map load, doesn't resume it at the worst moment. Before any ping
+//! succeeded, the first failure resumes it.
 
-use std::future::Future;
+use std::{fmt, future::Future};
 
 use tokio::{
     runtime::Handle,
@@ -54,6 +61,31 @@ impl RconStatus {
     }
 }
 
+/// Why TF2 didn't answer a command
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// TF2 refused the password
+    WrongPassword,
+    /// TF2 closed the connection before answering the login, as it does from an address it
+    /// banned after failed logins
+    Blocked,
+    /// Anything else, as TF2 not running, with why
+    Other(String),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongPassword => f.write_str("TF2 refused the password"),
+            Self::Blocked => f.write_str(
+                "TF2 blocks RCON from this computer after failed logins. Restart TF2, or enter \
+                 removeip 127.0.0.1 in its console.",
+            ),
+            Self::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Sends commands to TF2: over RCON, or a fake in tests
 pub(crate) trait Tf2: Send + Sync + 'static {
     /// TF2's answer to `command`, or why there is none
@@ -61,7 +93,10 @@ pub(crate) trait Tf2: Send + Sync + 'static {
         &self,
         command: &str,
         password: &str,
-    ) -> impl Future<Output = Result<String, String>> + Send;
+    ) -> impl Future<Output = Result<String, Failure>> + Send;
+
+    /// Whether TF2 is running with RCON open, found without logging in, or why it isn't
+    fn is_listening(&self) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 /// One TF2, shared: the monitor's and the clip recordings'
@@ -70,8 +105,12 @@ impl<T: Tf2> Tf2 for std::sync::Arc<T> {
         &self,
         command: &str,
         password: &str,
-    ) -> impl Future<Output = Result<String, String>> + Send {
+    ) -> impl Future<Output = Result<String, Failure>> + Send {
         (**self).send(command, password)
+    }
+
+    fn is_listening(&self) -> impl Future<Output = Result<(), String>> + Send {
+        (**self).is_listening()
     }
 }
 
@@ -79,8 +118,20 @@ impl<T: Tf2> Tf2 for std::sync::Arc<T> {
 pub(crate) struct Rcon;
 
 impl Tf2 for Rcon {
-    async fn send(&self, command: &str, password: &str) -> Result<String, String> {
-        fragbook_core::rcon::send_command(command, password)
+    async fn send(&self, command: &str, password: &str) -> Result<String, Failure> {
+        use fragbook_core::rcon::{Error, send_command};
+
+        send_command(command, password)
+            .await
+            .map_err(|error| match error {
+                Error::WrongPassword => Failure::WrongPassword,
+                Error::Blocked => Failure::Blocked,
+                error => Failure::Other(error.to_string()),
+            })
+    }
+
+    async fn is_listening(&self) -> Result<(), String> {
+        fragbook_core::rcon::is_listening()
             .await
             .map_err(|error| error.to_string())
     }
@@ -132,6 +183,7 @@ pub(crate) fn start(
             pause: pause_sender,
             wanted_pause: first_pause,
             failures_in_a_row: FAILURES_UNTIL_CLOSED,
+            refused: None,
         };
 
         tokio::spawn(debounce_password(settings, password_sender));
@@ -191,6 +243,15 @@ struct Monitor<T> {
     /// The pause last applied
     wanted_pause: Option<AnalysisPause>,
     failures_in_a_row: u32,
+    /// The password TF2 last refused, until it's tried again
+    refused: Option<Refused>,
+}
+
+/// A password TF2 refused, not to be tried again while that TF2 runs
+struct Refused {
+    password: Password,
+    /// Whether TF2 was found closed since, so that a TF2 listening now is another
+    closed_since: bool,
 }
 
 impl<T: Tf2> Monitor<T> {
@@ -206,7 +267,15 @@ impl<T: Tf2> Monitor<T> {
                 return;
             }
 
-            self.ping().await;
+            let refused = self
+                .refused
+                .as_ref()
+                .is_some_and(|refused| *self.password.borrow() == refused.password);
+            if refused {
+                self.check_listening().await;
+            } else {
+                self.ping().await;
+            }
 
             // Intervals that passed during a slow ping are skipped
             let now = Instant::now();
@@ -223,24 +292,70 @@ impl<T: Tf2> Monitor<T> {
             let answer = self.tf2.send(PING_COMMAND, password.as_str()).await;
 
             if *self.password.borrow() == password {
-                self.handle_answer(answer);
+                self.handle_answer(answer, password);
                 return;
             }
         }
     }
 
-    fn handle_answer(&mut self, answer: Result<String, String>) {
-        let reason = match answer {
+    /// While the password is refused: whether TF2 still runs, found without logging in. Once a
+    /// TF2 that closed is back, as when it restarted with other launch options, the password is
+    /// tried again.
+    async fn check_listening(&mut self) {
+        let listening = self.tf2.is_listening().await;
+        let closed_since = self
+            .refused
+            .as_ref()
+            .is_some_and(|refused| refused.closed_since);
+
+        match listening {
+            Ok(()) if closed_since => {
+                self.refused = None;
+                self.ping().await;
+            }
+            // Refused still
+            Ok(()) => self.running(),
+            Err(reason) => {
+                if let Some(refused) = &mut self.refused {
+                    refused.closed_since = true;
+                }
+                self.failed(reason);
+            }
+        }
+    }
+
+    fn handle_answer(&mut self, answer: Result<String, Failure>, password: Password) {
+        match answer {
             Ok(answer) if answer == PING_ANSWER => {
                 self.set_status(RconStatus::Connected);
-                self.failures_in_a_row = 0;
-                self.set_pause(Some(AnalysisPause::Tf2Running));
-                return;
+                self.running();
             }
-            Ok(_answer) => "Server returned an unexpected response".to_owned(),
-            Err(reason) => reason,
-        };
+            Ok(_answer) => self.failed("Server returned an unexpected response".to_owned()),
+            // TF2 answered these, so it runs
+            Err(failure @ Failure::WrongPassword) => {
+                self.refused = Some(Refused {
+                    password,
+                    closed_since: false,
+                });
+                self.set_status(RconStatus::Failed(failure.to_string()));
+                self.running();
+            }
+            Err(failure @ Failure::Blocked) => {
+                self.set_status(RconStatus::Failed(failure.to_string()));
+                self.running();
+            }
+            Err(Failure::Other(reason)) => self.failed(reason),
+        }
+    }
 
+    /// TF2 runs: background analysis pauses
+    fn running(&mut self) {
+        self.failures_in_a_row = 0;
+        self.set_pause(Some(AnalysisPause::Tf2Running));
+    }
+
+    /// TF2 didn't answer, for `reason`: after a few times in a row, it counts as closed
+    fn failed(&mut self, reason: String) {
         self.set_status(RconStatus::Failed(reason));
         self.failures_in_a_row = self.failures_in_a_row.saturating_add(1);
         if self.failures_in_a_row >= FAILURES_UNTIL_CLOSED {
@@ -277,27 +392,51 @@ mod tests {
         time::{Duration, Instant, sleep},
     };
 
-    use super::{RconStatus, Receivers, Tf2, start};
+    use super::{Failure, RconStatus, Receivers, Tf2, start};
     use crate::{progress::AnalysisPause, settings::Settings};
 
     /// An answer after a delay
-    type Answer = (Duration, Result<String, String>);
+    type Answer = (Duration, Result<String, Failure>);
 
-    /// A TF2 that answers each ping after a delay, as scripted, and records when it was pinged
-    /// with which password
+    /// A TF2 that answers each ping after a delay, and each check of whether it listens, as
+    /// scripted, and records when it was pinged with which password, and when checked
     #[derive(Clone, Default)]
     struct FakeTf2 {
         answers: Arc<Mutex<VecDeque<Answer>>>,
         pings: Arc<Mutex<Vec<(Duration, String)>>>,
+        listening: Arc<Mutex<VecDeque<bool>>>,
+        checks: Arc<Mutex<Vec<Duration>>>,
         start: Arc<Mutex<Option<Instant>>>,
     }
 
     impl FakeTf2 {
         fn answer(&self, after_ms: u64, answer: Result<&str, &str>) {
-            self.answers.lock().unwrap().push_back((
-                Duration::from_millis(after_ms),
-                answer.map(str::to_owned).map_err(str::to_owned),
-            ));
+            self.fail_or_answer(
+                after_ms,
+                answer
+                    .map(str::to_owned)
+                    .map_err(|reason| Failure::Other(reason.to_owned())),
+            );
+        }
+
+        fn fail(&self, after_ms: u64, failure: Failure) {
+            self.fail_or_answer(after_ms, Err(failure));
+        }
+
+        fn fail_or_answer(&self, after_ms: u64, answer: Result<String, Failure>) {
+            self.answers
+                .lock()
+                .unwrap()
+                .push_back((Duration::from_millis(after_ms), answer));
+        }
+
+        /// The answer to the next check of whether TF2 listens
+        fn listen(&self, listening: bool) {
+            self.listening.lock().unwrap().push_back(listening);
+        }
+
+        fn since_start(&self) -> Duration {
+            self.start.lock().unwrap().unwrap().elapsed()
         }
 
         /// The time of each ping since the start, in ms, and its password
@@ -309,25 +448,44 @@ mod tests {
                 .map(|(time, password)| (time.as_millis(), password.clone()))
                 .collect()
         }
+
+        /// The time of each check of whether TF2 listens since the start, in ms
+        fn checks(&self) -> Vec<u128> {
+            self.checks
+                .lock()
+                .unwrap()
+                .iter()
+                .map(Duration::as_millis)
+                .collect()
+        }
     }
 
     impl Tf2 for FakeTf2 {
-        async fn send(&self, command: &str, password: &str) -> Result<String, String> {
+        async fn send(&self, command: &str, password: &str) -> Result<String, Failure> {
             assert_eq!(command, "echo ping");
-            let since_start = self.start.lock().unwrap().unwrap().elapsed();
             self.pings
                 .lock()
                 .unwrap()
-                .push((since_start, password.to_owned()));
+                .push((self.since_start(), password.to_owned()));
             // Unscripted pings fail at once, as when TF2 isn't running
-            let (delay, answer) = self
-                .answers
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or((Duration::ZERO, Err("Connection refused".into())));
+            let (delay, answer) = self.answers.lock().unwrap().pop_front().unwrap_or((
+                Duration::ZERO,
+                Err(Failure::Other("Connection refused".into())),
+            ));
             sleep(delay).await;
             answer
+        }
+
+        fn is_listening(&self) -> impl Future<Output = Result<(), String>> + Send {
+            self.checks.lock().unwrap().push(self.since_start());
+            // As for pings, unscripted ones find TF2 closed
+            std::future::ready(
+                if self.listening.lock().unwrap().pop_front() == Some(true) {
+                    Ok(())
+                } else {
+                    Err("Connection refused".into())
+                },
+            )
         }
     }
 
@@ -554,6 +712,109 @@ mod tests {
                     RconStatus::Failed("Connection refused".into())
                 );
                 assert_eq!(fixture.pause(), None);
+            },
+        );
+    }
+
+    #[test]
+    fn test_a_refused_password_isnt_tried_again() {
+        run(
+            |tf2| {
+                tf2.fail(0, Failure::WrongPassword);
+                for _ in 0..3 {
+                    tf2.listen(true);
+                }
+            },
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 15_100).await;
+
+                // One failed login, then checks that TF2 still runs, which don't log in
+                assert_eq!(fixture.tf2.pings(), [(0, "old".into())]);
+                assert_eq!(fixture.tf2.checks(), [5000, 10_000, 15_000]);
+                assert_eq!(
+                    fixture.status(),
+                    RconStatus::Failed(Failure::WrongPassword.to_string())
+                );
+                assert_eq!(fixture.pause(), Some(AnalysisPause::Tf2Running));
+            },
+        );
+    }
+
+    #[test]
+    fn test_a_refused_password_is_tried_again_once_changed() {
+        run(
+            |tf2| {
+                tf2.fail(0, Failure::WrongPassword);
+                tf2.answer(0, OK);
+            },
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 1000).await;
+                fixture.set_password("new");
+                at_ms(start, 2100).await;
+
+                assert_eq!(
+                    fixture.tf2.pings(),
+                    [(0, "old".into()), (2000, "new".into())]
+                );
+                assert_eq!(fixture.status(), RconStatus::Connected);
+            },
+        );
+    }
+
+    #[test]
+    fn test_a_refused_password_is_tried_again_once_tf2_restarts() {
+        run(
+            |tf2| {
+                tf2.fail(0, Failure::WrongPassword);
+                tf2.listen(true);
+                // Closed, then back with other launch options
+                tf2.listen(false);
+                tf2.listen(true);
+                tf2.answer(0, OK);
+            },
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 10_100).await;
+                assert_eq!(
+                    fixture.status(),
+                    RconStatus::Failed("Connection refused".into())
+                );
+
+                at_ms(start, 15_100).await;
+                assert_eq!(fixture.tf2.checks(), [5000, 10_000, 15_000]);
+                assert_eq!(
+                    fixture.tf2.pings(),
+                    [(0, "old".into()), (15_000, "old".into())]
+                );
+                assert_eq!(fixture.status(), RconStatus::Connected);
+            },
+        );
+    }
+
+    #[test]
+    fn test_pings_go_on_while_blocked() {
+        run(
+            |tf2| {
+                tf2.fail(0, Failure::Blocked);
+                tf2.fail(0, Failure::Blocked);
+                tf2.answer(0, OK);
+            },
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 100).await;
+                assert_eq!(
+                    fixture.status(),
+                    RconStatus::Failed(Failure::Blocked.to_string())
+                );
+                assert_eq!(fixture.pause(), Some(AnalysisPause::Tf2Running));
+
+                // The ban lifted between the second ping and the third
+                at_ms(start, 10_100).await;
+                assert_eq!(fixture.tf2.pings().len(), 3);
+                assert_eq!(fixture.tf2.checks(), [] as [u128; 0]);
+                assert_eq!(fixture.status(), RconStatus::Connected);
             },
         );
     }

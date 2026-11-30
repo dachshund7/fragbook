@@ -87,7 +87,9 @@ keep them, so both apps see the same ones.
 
 To play a demo with a click, TF2 has to accept RCON from Fragbook. Set Up RCON, in the main menu,
 gives the launch options to add to TF2 in Steam
-(`-usercon +rcon_password … +ip 0.0.0.0 +hostport 27969 +net_start`) and tests the connection.
+(`-usercon +rcon_password … +sv_rcon_whitelist_address 127.0.0.1 +ip 0.0.0.0 +hostport 27969
++net_start`) and tests the connection. The whitelist keeps TF2 from blocking RCON from your
+computer after failed logins, as with a mistyped password, until it restarts.
 Without them, Fragbook can copy the `playdemo` command for TF2's console instead. The wiki's
 [Playing demos over RCON](https://github.com/dachshund7/fragbook/wiki/Playing-demos-over-RCON)
 explains the options, and what to do when the connection fails.

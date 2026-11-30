@@ -810,7 +810,7 @@ mod tests {
     use super::{InFlight, Services};
     use crate::{
         progress::AnalysisPause,
-        rcon_monitor::{RconStatus, Tf2},
+        rcon_monitor::{Failure, RconStatus, Tf2},
         request::{Reply, Request},
         settings::{Password, SettingsChange, SettingsFile},
     };
@@ -823,7 +823,11 @@ mod tests {
             &self,
             _command: &str,
             _password: &str,
-        ) -> impl Future<Output = Result<String, String>> + Send {
+        ) -> impl Future<Output = Result<String, Failure>> + Send {
+            std::future::ready(Err(Failure::Other("Connection refused".into())))
+        }
+
+        fn is_listening(&self) -> impl Future<Output = Result<(), String>> + Send {
             std::future::ready(Err("Connection refused".into()))
         }
     }

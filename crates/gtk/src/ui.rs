@@ -198,16 +198,8 @@ impl Ui {
 
         // A dialog that closed itself is gone even where the model opened it again, in the
         // batch that also had its message saying it closed
-        if self.settings.as_ref().is_some_and(SettingsView::is_closed) {
-            self.settings = None;
-        }
-        if self
-            .search_syntax
-            .as_ref()
-            .is_some_and(dialogs::SearchSyntax::is_closed)
-        {
-            self.search_syntax = None;
-        }
+        self.settings.take_if(|view| view.is_closed());
+        self.search_syntax.take_if(|view| view.is_closed());
         match (&mut self.settings, app.is_settings_open()) {
             (None, true) => {
                 let mut view = SettingsView::open(self.window.upcast_ref(), &self.sender);

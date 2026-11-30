@@ -129,11 +129,7 @@ impl DemoMetadataCache {
     pub fn delete(&mut self, path: &str, trash: bool) -> Result<()> {
         self.cache.remove(path);
 
-        if trash {
-            trash::delete(path)?;
-        } else {
-            remove_file(path)?;
-        }
+        delete_file(Path::new(path), trash)?;
 
         let json_path = Path::new(path).with_extension("json");
         delete_sidecar(&json_path, trash).map_err(|error| {
@@ -201,7 +197,6 @@ impl DemoMetadataCache {
 /// but not a folder by that name, which is no sidecar. One that's gone meanwhile, as another
 /// instance deleted it, is no error.
 fn delete_sidecar(json_path: &Path, trash: bool) -> Result<()> {
-    let gone = || matches!(fs::symlink_metadata(json_path), Err(error) if error.kind() == ErrorKind::NotFound);
     match fs::symlink_metadata(json_path) {
         Ok(metadata) if metadata.is_dir() => return Ok(()),
         Ok(_) => {}
@@ -209,15 +204,25 @@ fn delete_sidecar(json_path: &Path, trash: bool) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
 
-    let result = if trash {
-        trash::delete(json_path).map_err(Error::from)
-    } else {
-        remove_file(json_path).map_err(Error::from)
-    };
-    match result {
-        Err(_) if gone() => Ok(()),
+    match delete_file(json_path, trash) {
+        Err(_) if is_gone(json_path) => Ok(()),
         result => result,
     }
+}
+
+/// Deletes the file at `path`, or moves it to the trash if `trash`
+fn delete_file(path: &Path, trash: bool) -> Result<()> {
+    if trash {
+        trash::delete(path)?;
+    } else {
+        remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Whether nothing is at `path`, not even a link that leads nowhere
+fn is_gone(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == ErrorKind::NotFound)
 }
 
 /// Fails if renaming `from` to `to` would replace another file, as a rename does on Linux and

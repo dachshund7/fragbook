@@ -72,8 +72,10 @@ impl Budget {
     /// `node` for each of `takers`: copies, and `node` itself for one, or [`Node::All`] for the
     /// others once the copies would take more than is left
     fn share(&mut self, node: Node, takers: usize) -> Vec<Node> {
-        let Some(copies) = takers.checked_sub(1) else {
-            return Vec::new();
+        let copies = match takers {
+            0 => return Vec::new(),
+            1 => return vec![node],
+            takers => takers - 1,
         };
         let cost = size(&node).saturating_mul(copies);
         let mut shares = if let Some(left) = self.left.checked_sub(cost) {

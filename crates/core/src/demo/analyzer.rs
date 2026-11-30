@@ -780,8 +780,9 @@ impl PlayerState {
     /// Follows the player's `m_lifeState`, which starts a life only as a fallback
     ///
     /// Lives start with the spawn events and end with the death events or the next spawn, which
-    /// reach the recorder wherever the player is. In a POV demo, the prop changes only while the player is in the recorder's PVS,
-    /// possibly long after the spawn, so it doesn't restart a life that's open.
+    /// reach the recorder wherever the player is. In a POV demo, the prop changes only while the
+    /// player is in the recorder's PVS, possibly long after the spawn, so it doesn't restart a
+    /// life that's open.
     fn handle_life_state(&mut self, life_state: PlayerLifeState, tick: DemoTick) {
         if life_state == PlayerLifeState::Alive
             && self.life_state != life_state
@@ -816,8 +817,6 @@ impl PlayerState {
         }
     }
 
-    /// Forgets the pending uber, which wasn't one, so that it's no other's first sight, and
-    /// returns its index in the highlights
     /// The player left, or connected again: the charge their medigun had says nothing of the
     /// next connection's, which starts at 0, and the player resource's falling to 0 as they leave
     /// isn't an uber
@@ -827,6 +826,8 @@ impl PlayerState {
         self.pending_uber = None;
     }
 
+    /// Forgets the pending uber, which wasn't one, so that it's no other's first sight, and
+    /// returns its index in the highlights
     fn disprove_pending_uber(&mut self) -> Option<usize> {
         let index = self.pending_uber.take()?.index;
         if self.last_seen_uber.is_some_and(|last| last.index == index) {

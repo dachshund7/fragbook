@@ -496,26 +496,36 @@ impl Services {
     /// plays it through a link to its path. Of a batch, the others are deleted.
     fn rename_or_delete(&self, request: Request) -> JoinHandle<Reply> {
         let refused = || Err(crate::clip::RECORDING_FROM.to_owned());
+        let Some(recorded) = self.recorded_demo() else {
+            return self.spawn(run(Arc::clone(&self.backend), request));
+        };
+        // By the file, not only the path: a recording started from a page opened by another path
+        // to the demo, as one with `..` or through a linked folder, wouldn't otherwise stop the
+        // library's rename or delete of it
+        let canonical = std::fs::canonicalize(&recorded).ok();
+        let records_from = |path: &str| {
+            path == recorded
+                || canonical.is_some()
+                    && std::fs::canonicalize(path).ok().as_ref() == canonical.as_ref()
+        };
         match request {
-            Request::Rename { path, new_path } if self.records_from(&path) => {
+            Request::Rename { path, new_path } if records_from(&path) => {
                 self.spawn(std::future::ready(Reply::Renamed {
                     path,
                     new_path,
                     result: refused(),
                 }))
             }
-            Request::Delete { path, .. } if self.records_from(&path) => {
+            Request::Delete { path, .. } if records_from(&path) => {
                 self.spawn(std::future::ready(Reply::Deleted {
                     path,
                     result: refused(),
                     sidecar_kept: None,
                 }))
             }
-            Request::DeleteEach { paths, trash }
-                if paths.iter().any(|path| self.records_from(path)) =>
-            {
+            Request::DeleteEach { paths, trash } => {
                 let (refused, paths): (Vec<_>, Vec<_>) =
-                    paths.into_iter().partition(|path| self.records_from(path));
+                    paths.into_iter().partition(|path| records_from(path));
                 let backend = Arc::clone(&self.backend);
                 self.spawn(async move {
                     let mut reply = run(backend, Request::DeleteEach { paths, trash }).await;
@@ -533,23 +543,11 @@ impl Services {
         }
     }
 
-    /// Whether a clip records from the demo at `path`, which TF2 plays through a link to it
-    ///
-    /// By the file, not only the path: a recording started from a page opened by another path to
-    /// the demo, as one with `..` or through a linked folder, wouldn't otherwise stop the
-    /// library's rename or delete of it.
-    fn records_from(&self, path: &str) -> bool {
-        let (running, recorded) = {
-            let status = self.clips.status();
-            let status = status.borrow();
-            (status.state.is_running(), status.demo.clone())
-        };
-        running
-            && (recorded == path
-                || matches!(
-                    (std::fs::canonicalize(&recorded), std::fs::canonicalize(path)),
-                    (Ok(recorded), Ok(path)) if recorded == path
-                ))
+    /// The demo a clip records from, which TF2 plays through a link to it, while one runs
+    fn recorded_demo(&self) -> Option<String> {
+        let status = self.clips.status();
+        let status = status.borrow();
+        status.state.is_running().then(|| status.demo.clone())
     }
 }
 

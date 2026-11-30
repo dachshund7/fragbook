@@ -35,6 +35,22 @@ pub fn set_tooltip(widget: &impl IsA<gtk::Widget>, text: Option<&str>) {
     }
 }
 
+/// Marks `widget` as holding what's invalid, or not: the `error` style class, and the accessible
+/// Invalid state
+pub fn set_invalid(widget: &impl IsA<gtk::Widget>, invalid: bool) {
+    // Every widget is accessible, which the bindings of some (`AdwEntryRow`) don't say
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    if invalid {
+        widget.add_css_class("error");
+        widget.update_state(&[gtk::accessible::State::Invalid(
+            gtk::AccessibleInvalidState::True,
+        )]);
+    } else {
+        widget.remove_css_class("error");
+        widget.reset_state(gtk::AccessibleState::Invalid);
+    }
+}
+
 /// Gives `widget` a tooltip of `text` made as it shows, for the widgets of a list's rows, which
 /// a `ListView` builds by the 200 as it first shows. Setting a tooltip on a visible widget, even
 /// one not in a window yet, grabs the X server and queries the pointer's position, about 150 µs

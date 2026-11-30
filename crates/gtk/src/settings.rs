@@ -4,8 +4,6 @@
 //! given each keystroke, and only one TF2's launch options can take (`validate::rcon_password`),
 //! which the row says as it's typed.
 
-use std::{cell::Cell, rc::Rc};
-
 use adw::{prelude::*, subclass::prelude::*};
 use async_channel::Sender;
 use fragbook_app::{
@@ -15,7 +13,10 @@ use fragbook_app::{
 };
 use gtk::glib;
 
-use crate::{dialogs::show_error, rendering::Rendering};
+use crate::{
+    dialogs::{Closed, show_error},
+    rendering::{self, Rendering},
+};
 
 mod imp {
     use adw::subclass::prelude::*;
@@ -75,7 +76,7 @@ pub struct SettingsView {
     shown: Option<Settings>,
     /// Set while rendering, so that the switches' own signals don't come back as changes
     rendering: Rendering,
-    closed: Rc<Cell<bool>>,
+    closed: Closed,
 }
 
 impl SettingsView {
@@ -153,12 +154,9 @@ impl SettingsView {
                 }
             }
         });
-        let closed = Rc::new(Cell::new(false));
-        dialog.connect_closed({
+        let closed = Closed::watch(&dialog, {
             let sender = sender.clone();
-            let closed = Rc::clone(&closed);
-            move |_dialog| {
-                closed.set(true);
+            move || {
                 let _closed = sender.try_send(Msg::ShowSettings(false));
             }
         });
@@ -174,8 +172,7 @@ impl SettingsView {
         }
     }
 
-    /// Whether it has closed itself. The message it sent then can come in the same batch as
-    /// one that opens it again, whose render would otherwise keep it as though it showed.
+    /// Whether it has closed itself (see [`Closed`])
     pub fn is_closed(&self) -> bool {
         self.closed.get()
     }
@@ -260,15 +257,5 @@ impl SettingsView {
 /// Shows `error` under the password row, which is marked invalid meanwhile, or that it has none
 fn show_password_error(row: &adw::EntryRow, label: &gtk::Label, error: Option<&str>) {
     show_error(label, error);
-    // Every widget is accessible, which the binding of `AdwEntryRow` doesn't say
-    let row = row.upcast_ref::<gtk::Widget>();
-    if error.is_some() {
-        row.add_css_class("error");
-        row.update_state(&[gtk::accessible::State::Invalid(
-            gtk::AccessibleInvalidState::True,
-        )]);
-    } else {
-        row.remove_css_class("error");
-        row.reset_state(gtk::AccessibleState::Invalid);
-    }
+    rendering::set_invalid(row, error.is_some());
 }

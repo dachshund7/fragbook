@@ -14,7 +14,7 @@ use std::{
 };
 
 use super::{Error, proc};
-use crate::disk_cache::MAX_FILE_NAME;
+use crate::disk_cache::cut_to_fit;
 
 /// The link under `tf/` that `startmovie`'s prefix goes through
 pub const LINK_NAME: &str = "fragbook-clips";
@@ -296,8 +296,7 @@ pub fn output_name(stem: &str, start: u32, n: u32) -> String {
     } else {
         format!("-{start} ({n}).mp4")
     };
-    let end = stem.floor_char_boundary(MAX_FILE_NAME.saturating_sub(suffix.len()));
-    format!("{}{suffix}", stem.get(..end).unwrap_or_default())
+    format!("{}{suffix}", cut_to_fit(stem, &suffix))
 }
 
 /// Gives `temporary` the first name for a clip of `stem` from `start` that no file in `dir` has,
@@ -344,6 +343,7 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk_cache::MAX_FILE_NAME;
 
     #[test]
     fn test_lock() {

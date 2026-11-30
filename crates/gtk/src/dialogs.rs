@@ -616,15 +616,37 @@ pub fn settings_moved_aside(path: &std::path::Path, parent: &gtk::Widget) {
     dialog.present(Some(parent));
 }
 
+/// Whether a dialog that closes itself has. The message it sent then can come in the same batch
+/// as one that opens it again, whose render would otherwise keep it as though it showed.
+pub struct Closed(Rc<Cell<bool>>);
+
+impl Closed {
+    /// Runs `on_closed` as `dialog` closes, and keeps that it has
+    pub fn watch(dialog: &impl IsA<adw::Dialog>, on_closed: impl Fn() + 'static) -> Self {
+        let closed = Rc::new(Cell::new(false));
+        dialog.connect_closed({
+            let closed = Rc::clone(&closed);
+            move |_dialog| {
+                closed.set(true);
+                on_closed();
+            }
+        });
+        Self(closed)
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.get()
+    }
+}
+
 /// The help on the search syntax, which closes itself, unlike the dialogs above
 pub struct SearchSyntax {
     dialog: adw::Dialog,
-    closed: Rc<Cell<bool>>,
+    closed: Closed,
 }
 
 impl SearchSyntax {
-    /// Whether it has closed itself. The message it sent then can come in the same batch as
-    /// one that opens it again, whose render would otherwise keep it as though it showed.
+    /// Whether it has closed itself (see [`Closed`])
     pub fn is_closed(&self) -> bool {
         self.closed.get()
     }
@@ -667,14 +689,7 @@ pub fn search_syntax(parent: &gtk::Widget, on_closed: impl Fn() + 'static) -> Se
         .content_height(640)
         .child(&view)
         .build();
-    let closed = Rc::new(Cell::new(false));
-    dialog.connect_closed({
-        let closed = Rc::clone(&closed);
-        move |_dialog| {
-            closed.set(true);
-            on_closed();
-        }
-    });
+    let closed = Closed::watch(&dialog, on_closed);
     dialog.present(Some(parent));
     SearchSyntax { dialog, closed }
 }

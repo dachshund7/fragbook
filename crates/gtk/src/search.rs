@@ -23,6 +23,8 @@ use fragbook_app::{
 };
 use gtk::{gdk, glib, pango, prelude::*};
 
+use crate::rendering;
+
 /// What the field tells its page
 pub enum Event {
     Edited {
@@ -166,15 +168,7 @@ impl Search {
         self.flags.begun.set(begun);
         if self.shown.0 != highlights || self.shown.1 != problems {
             self.entry.set_attributes(&attributes(highlights, problems));
-            if problems.iter().any(Problem::is_error) {
-                self.entry.add_css_class("error");
-                self.entry.update_state(&[gtk::accessible::State::Invalid(
-                    gtk::AccessibleInvalidState::True,
-                )]);
-            } else {
-                self.entry.remove_css_class("error");
-                self.entry.reset_state(gtk::AccessibleState::Invalid);
-            }
+            rendering::set_invalid(&self.entry, problems.iter().any(Problem::is_error));
             self.shown = (highlights.to_vec(), problems.to_vec());
         }
 

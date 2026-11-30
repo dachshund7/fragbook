@@ -827,13 +827,19 @@ impl Details {
                 if let Err(error) = &result {
                     log::error!("Could not read {}: {error}", self.path);
                 }
+                // The headers' cache answers with the same demo while its files are as they were,
+                // as after most scans
+                let unchanged = matches!(
+                    (self.loaded_demo(), &result),
+                    (Some(shown), Ok(read)) if Arc::ptr_eq(shown, read)
+                );
                 self.demo.value = Some(result);
                 // Read after the change, so the next one starts from what's on disk
                 if self.write == Write::Reloading {
                     self.write = Write::Idle;
                 }
                 // The search may look at the header, as `client:me chat:gg` does
-                if self.search.is_some() {
+                if self.search.is_some() && !unchanged {
                     self.find();
                 }
             }

@@ -113,13 +113,18 @@ pub fn temporary_path(path: &Path) -> PathBuf {
     let mut file_name = if name.len() + suffix.len() <= MAX_FILE_NAME {
         name.to_owned()
     } else {
-        let name = name.to_string_lossy();
-        let end = name.floor_char_boundary(MAX_FILE_NAME.saturating_sub(suffix.len()));
-        name.get(..end).unwrap_or_default().into()
+        cut_to_fit(&name.to_string_lossy(), &suffix).into()
     };
     file_name.push(suffix);
 
     path.with_file_name(file_name)
+}
+
+/// The start of `name` that `suffix` fits after in [`MAX_FILE_NAME`], cut at a character's
+/// boundary
+pub(crate) fn cut_to_fit<'a>(name: &'a str, suffix: &str) -> &'a str {
+    let end = name.floor_char_boundary(MAX_FILE_NAME.saturating_sub(suffix.len()));
+    name.get(..end).unwrap_or_default()
 }
 
 /// Whether `file_name` is that of a temporary file [`temporary_path`] makes for a file named

@@ -82,6 +82,14 @@ impl Guard {
     /// Ends it without it doing anything, once Fragbook has let go itself
     pub fn dismiss(mut self) {
         let _ = self.send("done");
+    }
+}
+
+/// Without [`Guard::dismiss`], as when a recording's start fails after it, or a panic unwinds past
+/// it, the pipe's end has it let TF2 go and delete the session. Either way its process is waited
+/// for, which would otherwise stay a zombie until Fragbook ends.
+impl Drop for Guard {
+    fn drop(&mut self) {
         drop(self.stdin.take());
         let _ = self.child.wait();
     }
@@ -163,9 +171,12 @@ mod tests {
 
         let mut guard = Guard::start(&session).unwrap();
         guard.set_pid(tf2.pid(), tf2.start_time()).unwrap();
+        let process = Path::new("/proc").join(guard.child.id().to_string());
         guard.dismiss();
         assert!(session.exists());
         assert!(is_stopped(tf2.pid()));
+        // Waited for, not a zombie
+        assert!(!process.exists());
     }
 
     /// Ended by its pipe, the guard lets TF2 go
@@ -181,8 +192,11 @@ mod tests {
 
         let mut guard = Guard::start(&session).unwrap();
         guard.set_pid(tf2.pid(), tf2.start_time()).unwrap();
+        let process = Path::new("/proc").join(guard.child.id().to_string());
         drop(guard);
+        // Done once the drop returns, which waited for it
+        assert!(!session.exists());
+        assert!(!process.exists());
         wait_until(|| !is_stopped(tf2.pid()));
-        wait_until(|| !session.exists());
     }
 }

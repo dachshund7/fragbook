@@ -147,6 +147,28 @@ impl Recording {
         if let Some(name) = &config.follow {
             write_camera_config(&config.tf_dir, name)?;
         }
+        let camera = config
+            .follow
+            .is_some()
+            .then(|| camera_config_path(&config.tf_dir));
+
+        Self::start_session(config, lock, sink, stop, on_status, expected).inspect_err(|_error| {
+            // As the recording's release would
+            if let Some(camera) = &camera {
+                let _ = fs::remove_file(camera);
+            }
+        })
+    }
+
+    /// [`Self::start_with`], from the session on
+    fn start_session(
+        config: Config,
+        lock: Lock,
+        sink: Box<dyn FrameSink>,
+        stop: StopHook,
+        on_status: OnStatus,
+        expected: u32,
+    ) -> Result<Started, Error> {
         let lead = super::lead_ticks(config.interval_per_tick);
         let follows = config.follow.is_some();
         let restore = config.settings.restore(follows);
@@ -155,16 +177,20 @@ impl Recording {
         })?;
         let demo = session.demo();
 
-        let made = (|| {
-            let guard = Guard::start(&session.path).map_err(Error::Io)?;
-            let inotify = watcher::watch(&session.path).map_err(Error::Io)?;
-            Ok((guard, inotify))
-        })();
-        let (guard, inotify) = match made {
-            Ok(made) => made,
+        let guard = match Guard::start(&session.path) {
+            Ok(guard) => guard,
             Err(error) => {
                 session::delete(&session.rename_away());
-                return Err(error);
+                return Err(Error::Io(error));
+            }
+        };
+        let inotify = match watcher::watch(&session.path) {
+            Ok(inotify) => inotify,
+            Err(error) => {
+                // First, as it would delete the session too
+                guard.dismiss();
+                session::delete(&session.rename_away());
+                return Err(Error::Io(error));
             }
         };
 
@@ -196,6 +222,8 @@ impl Recording {
             watcher: None,
             ended: false,
         };
+        // Should the thread not start, the run goes, and the guard with it, which deletes the
+        // session
         let thread = thread::Builder::new()
             .name("clip-recorder".into())
             .spawn(move || run.run(watcher))

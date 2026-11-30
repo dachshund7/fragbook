@@ -864,6 +864,9 @@ pub enum ProblemKind {
     FieldInGroup,
     /// `field::`, kept for regular expressions later
     Reserved,
+    /// Players beside groups inside each other, so many that the terms they take in would make
+    /// too large a tree (`bind::MAX_COPIED_NODES`)
+    TooComplex,
     // Hints, which change nothing
     LoneBang,
     NoFieldToCompare,
@@ -895,7 +898,8 @@ impl Problem {
             | K::UnknownType(_)
             | K::VanityUrl
             | K::FieldInGroup
-            | K::Reserved => true,
+            | K::Reserved
+            | K::TooComplex => true,
             K::LoneBang
             | K::NoFieldToCompare
             | K::DidYouMean { .. }
@@ -958,6 +962,9 @@ impl Problem {
             K::Reserved => {
                 "“::” is kept for regular expressions, which aren't supported yet".to_owned()
             }
+            K::TooComplex => "Too complex to search: each player: takes in the terms beside it, \
+                and here they have players beside them in turn too many times over"
+                .to_owned(),
             K::LoneBang => {
                 "To leave demos out, put “-” before a term, e.g. -type:stv".to_owned()
             }

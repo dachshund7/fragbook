@@ -216,7 +216,13 @@ pub(super) fn parse(text: &str) -> Query {
             break;
         }
     }
-    let root = bind::bind(and(nodes));
+    let root = bind::bind(and(nodes)).unwrap_or_else(|| {
+        // No term alone is too much, so it's the whole search's
+        let start = parser.tokens.first().map_or(0, |token| token.span.start);
+        let end = parser.tokens.last().map_or(0, |token| token.span.end);
+        parser.problem(start..end, ProblemKind::TooComplex);
+        Node::All
+    });
     let mut needs = Needs::default();
     root.add_needs(&mut needs);
     highlights.extend(parser.terms.into_iter().map(|range| Highlight {

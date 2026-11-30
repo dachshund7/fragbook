@@ -33,17 +33,79 @@
 //! it's tested on each player in turn, every term about an item (a line, a kind of kill) inside a
 //! [`Node::AnyItem`], and without groups. Of the parts of each AND and OR, those that test each
 //! player, or each item, come after those that don't, which are quicker (see [`loops_last`]).
+//!
+//! The attributes beside several identities are copied to each, so a tree of identities beside
+//! attributes that hold identities beside attributes, and so on, grows with the product of the
+//! identities at each level: `player:a player:b (class:spy OR …)` 30 levels deep would be 2³⁰
+//! copies, from 1,000 bytes. Binding gives up past [`MAX_COPIED_NODES`].
 
 use super::{
     Field, Node, Term, Test,
     parser::{and, or},
 };
 
-/// The query's tree with its terms about players bound to players
-pub(super) fn bind(root: Node) -> Node {
-    let bound = bind_node(root);
-    let node = settle(bound);
-    loops_last(any_player_for_each_attribute(node))
+/// The most nodes binding copies, far more than a search someone means to make needs: the
+/// attributes beside several identities count their nodes for each identity but one, which takes
+/// them as they are
+const MAX_COPIED_NODES: usize = 4096;
+
+/// The query's tree with its terms about players bound to players, or `None` if binding would
+/// copy more than [`MAX_COPIED_NODES`]
+pub(super) fn bind(root: Node) -> Option<Node> {
+    let mut budget = Budget {
+        left: MAX_COPIED_NODES,
+        spent: false,
+    };
+    let bound = bind_node(root, &mut budget);
+    let node = settle(bound, &mut budget);
+    (!budget.spent).then(|| loops_last(any_player_for_each_attribute(node)))
+}
+
+/// What's left of [`MAX_COPIED_NODES`]
+struct Budget {
+    left: usize,
+    /// A copy took more than was left, so the tree is wrong, and binding only ends
+    spent: bool,
+}
+
+impl Budget {
+    /// `node` for each of `takers`: copies, and `node` itself for one, or [`Node::All`] for the
+    /// others once the copies would take more than is left
+    fn share(&mut self, node: Node, takers: usize) -> Vec<Node> {
+        let Some(copies) = takers.checked_sub(1) else {
+            return Vec::new();
+        };
+        let cost = size(&node).saturating_mul(copies);
+        let mut shares = if let Some(left) = self.left.checked_sub(cost) {
+            self.left = left;
+            vec![node.clone(); copies]
+        } else {
+            self.spent = true;
+            vec![Node::All; copies]
+        };
+        shares.push(node);
+        shares
+    }
+}
+
+/// How many nodes `node` has, itself included
+fn size(node: &Node) -> usize {
+    match node {
+        Node::And(nodes) | Node::Or(nodes) => 1 + nodes.iter().map(size).sum::<usize>(),
+        Node::Not(inner)
+        | Node::Group(inner)
+        | Node::PlayerGroup(inner)
+        | Node::ItemGroup(_, inner)
+        | Node::AnyPlayer(inner)
+        | Node::AnyItem(_, inner) => 1 + size(inner),
+        Node::All
+        | Node::Word(_)
+        | Node::SteamId(_)
+        | Node::Term(_)
+        | Node::Has(_)
+        | Node::Type(_)
+        | Node::IsRecorder => 1,
+    }
 }
 
 /// A node after binding what it can, and what's left for the nodes around it
@@ -65,7 +127,7 @@ impl Bound {
     }
 }
 
-fn bind_node(node: Node) -> Bound {
+fn bind_node(node: Node, budget: &mut Budget) -> Bound {
     match node {
         Node::Term(Term {
             field: Field::Player | Field::Client,
@@ -90,23 +152,26 @@ fn bind_node(node: Node) -> Bound {
         Node::Not(inner) => {
             // A negated identity names no one, so it's settled here: the demo doesn't have that
             // player. Its loose attributes stay loose, so that `player:x -class:medic` is about x.
-            let inner = bind_node(*inner);
+            let inner = bind_node(*inner, budget);
             let loose = inner.loose;
             Bound {
-                node: Node::Not(Box::new(settle(inner))),
+                node: Node::Not(Box::new(settle(inner, budget))),
                 identity: false,
                 loose,
             }
         }
         Node::Or(nodes) => {
-            let bound: Vec<Bound> = nodes.into_iter().map(bind_node).collect();
+            let bound: Vec<Bound> = nodes
+                .into_iter()
+                .map(|node| bind_node(node, budget))
+                .collect();
             let identity = bound.iter().all(|node| node.identity);
             let loose = bound.iter().any(|node| node.loose);
             let nodes = if identity {
                 bound.into_iter().map(|node| node.node).collect()
             } else {
                 // Not one identity, so its identities name players of their own
-                bound.into_iter().map(settle).collect()
+                bound.into_iter().map(|node| settle(node, budget)).collect()
             };
             Bound {
                 node: or(nodes),
@@ -114,9 +179,9 @@ fn bind_node(node: Node) -> Bound {
                 loose,
             }
         }
-        Node::And(nodes) => bind_and(nodes),
+        Node::And(nodes) => bind_and(nodes, budget),
         // Bound on its own, rather than with the terms around it
-        Node::Group(inner) => bind_node(*inner),
+        Node::Group(inner) => bind_node(*inner, budget),
         Node::All
         | Node::Word(_)
         | Node::Term(_)
@@ -133,8 +198,11 @@ fn bind_node(node: Node) -> Bound {
 /// The terms stay in the search's order, so that the players it names first come first in the
 /// tree, which [`players_found`](super::eval::players_found) goes by: `player:x (player:y
 /// class:spy)` is about x. [`loops_last`] then puts the tests of the demo before them.
-fn bind_and(nodes: Vec<Node>) -> Bound {
-    let bound: Vec<Bound> = nodes.into_iter().map(bind_node).collect();
+fn bind_and(nodes: Vec<Node>, budget: &mut Budget) -> Bound {
+    let bound: Vec<Bound> = nodes
+        .into_iter()
+        .map(|node| bind_node(node, budget))
+        .collect();
     if !bound.iter().any(|node| node.identity) {
         // Left for the group around, or for any player at the top
         let loose = bound.iter().any(|node| node.loose);
@@ -152,18 +220,20 @@ fn bind_and(nodes: Vec<Node>) -> Bound {
     let players_named = rest
         .iter()
         .any(|node| node.identity && names_other_players(&node.node));
+    let takes = |node: &Bound| node.identity && (!players_named || names_other_players(&node.node));
+    let mut shares = budget.share(attributes, rest.iter().filter(|node| takes(node)).count());
     let nodes = rest
         .into_iter()
         .map(|node| {
             if !node.identity {
                 return node.node;
             }
-            let attributes = if players_named && !names_other_players(&node.node) {
-                Node::All
+            let attributes = if takes(&node) {
+                shares.pop().unwrap_or(Node::All)
             } else {
-                attributes.clone()
+                Node::All
             };
-            any_player(node.node, attributes)
+            any_player(node.node, attributes, budget)
         })
         .collect();
     Bound::other(and(nodes))
@@ -209,26 +279,32 @@ fn names_other_players(identity: &Node) -> bool {
 
 /// A node as it is once nothing around it can take it: an identity becomes a test of whether
 /// the demo has that player
-fn settle(bound: Bound) -> Node {
+fn settle(bound: Bound, budget: &mut Budget) -> Node {
     if bound.identity {
-        any_player(bound.node, Node::All)
+        any_player(bound.node, Node::All, budget)
     } else {
         bound.node
     }
 }
 
 /// Whether some player is the one `identity` names, and has the `attributes`
-fn any_player(identity: Node, attributes: Node) -> Node {
+fn any_player(identity: Node, attributes: Node, budget: &mut Budget) -> Node {
     // `client:` alone is a test of the header, which a demo that isn't analyzed has too
     if attributes == Node::All && is_header_only(&identity) {
         return identity;
     }
     match identity {
         // Each of the players it names, with the attributes
-        Node::Or(alternatives) => or(alternatives
-            .into_iter()
-            .map(|alternative| any_player(alternative, attributes.clone()))
-            .collect()),
+        Node::Or(alternatives) => {
+            let mut shares = budget.share(attributes, alternatives.len());
+            or(alternatives
+                .into_iter()
+                .map(|alternative| {
+                    let attributes = shares.pop().unwrap_or(Node::All);
+                    any_player(alternative, attributes, budget)
+                })
+                .collect())
+        }
         identity => Node::AnyPlayer(Box::new(and(vec![player_test(identity), attributes]))),
     }
 }
@@ -358,7 +434,7 @@ fn loops(node: &Node) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Query;
+    use super::super::{ProblemKind, Query};
 
     /// The bound tree of a query, as the tests compare it
     fn tree(query: &str) -> String {
@@ -384,6 +460,54 @@ mod tests {
             tree("player:x (player:y class:spy)"),
             tree("(player:y class:spy) player:x")
         );
+    }
+
+    /// `players` beside a group `levels` deep, each with an attribute beside the next
+    fn nested(players: &str, levels: usize) -> String {
+        format!("{players} (class:spy OR ").repeat(levels) + &")".repeat(levels)
+    }
+
+    /// Whether `query` is too complex to search, which takes no time to tell
+    fn too_complex(query: &str) -> bool {
+        let query = query.to_owned();
+        crate::tests::soon(move || {
+            let parsed = Query::parse(&query);
+            let found = parsed
+                .problems()
+                .iter()
+                .find(|problem| problem.kind == ProblemKind::TooComplex);
+            if let Some(problem) = found {
+                assert_eq!(problem.span, 0..query.trim_end().len(), "{query}");
+                assert!(parsed.has_errors());
+            }
+            found.is_some()
+        })
+    }
+
+    #[test]
+    fn test_too_complex() {
+        // 2³⁰ and 4¹⁵ copies, of about 1,000 bytes
+        assert!(too_complex(&nested("(player:a OR player:b)", 30)));
+        assert!(too_complex(&nested(
+            "player:a player:b player:c player:d",
+            15
+        )));
+        assert!(too_complex(&format!(
+            "map:x {} ",
+            nested("player:a player:b", 30)
+        )));
+        // Searches someone means to make
+        for query in [
+            nested("player:a player:b", 4),
+            nested("(player:a OR player:b OR player:c)", 3),
+            crate::tests::nested_players(60, "chat:gg", "kills:>=0"),
+            "(player:a OR player:b OR player:c) (class:spy OR class:sniper) kills:>=10 \
+                chat:(good game) -class:medic"
+                .to_owned(),
+            "player:x (player:y (class:spy OR (player:z class:medic -kill:backstab)))".to_owned(),
+        ] {
+            assert!(!too_complex(&query), "{query}");
+        }
     }
 
     #[test]

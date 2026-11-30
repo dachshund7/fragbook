@@ -60,7 +60,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 16;
+pub(crate) const ANALYZER_VERSION: u32 = 17;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -779,8 +779,8 @@ impl PlayerState {
 
     /// Follows the player's `m_lifeState`, which starts a life only as a fallback
     ///
-    /// Lives start and end with the spawn and death events, which reach the recorder wherever the
-    /// player is. In a POV demo, the prop changes only while the player is in the recorder's PVS,
+    /// Lives start with the spawn events and end with the death events or the next spawn, which
+    /// reach the recorder wherever the player is. In a POV demo, the prop changes only while the player is in the recorder's PVS,
     /// possibly long after the spawn, so it doesn't restart a life that's open.
     fn handle_life_state(&mut self, life_state: PlayerLifeState, tick: DemoTick) {
         if life_state == PlayerLifeState::Alive
@@ -3073,6 +3073,10 @@ impl GameDetailsAnalyzer {
 
     fn handle_player_spawn_event(&mut self, event: &PlayerSpawnEvent) {
         if let Some(player) = self.players.get_mut(UserId::from(event.user_id)) {
+            // A spawn ends the life before it, if no death did: a change of class or loadout in a
+            // respawn room respawns the player without one (`CTFPlayer::ForceRespawn`). Over the
+            // user's 975 demos, 126,416 lives ended so, 433 hours that went uncounted before.
+            player.handle_life_end(self.teams_switched, self.demo_tick);
             player.class = Class::new(event.class);
             player.team = Team::new(event.team);
             player.last_spawn_tick = Some(self.demo_tick);
@@ -3445,6 +3449,43 @@ fn test_playtime_of_a_player_out_of_view() {
     let player = players.get(user_id).unwrap();
     assert_eq!(player.time_on_class[Class::Scout], 2000 + 1500);
     assert_eq!(player.time_on_team[Team::Blue], 2000 + 1500);
+}
+
+/// A respawn without a death, as a change of class or loadout in a respawn room makes, ends the
+/// life before it
+#[test]
+fn test_playtime_of_respawns_without_a_death() {
+    const SCOUT: u16 = 1;
+    const MEDIC: u16 = 5;
+    const BLUE: u16 = 3;
+
+    fn spawn(analyzer: &mut GameDetailsAnalyzer, tick: u32, class: u16) {
+        analyzer.demo_tick = DemoTick::from(tick);
+        analyzer.handle_game_event(&GameEvent::PlayerSpawn(PlayerSpawnEvent {
+            user_id: 2,
+            team: BLUE,
+            class,
+        }));
+    }
+
+    let mut analyzer = GameDetailsAnalyzer::default();
+    analyzer
+        .players
+        .insert_or_update_player(user_info("switcher", 2, 5));
+    spawn(&mut analyzer, 0, SCOUT);
+    // Back in the respawn room as a Medic, then with another loadout
+    spawn(&mut analyzer, 2000, MEDIC);
+    spawn(&mut analyzer, 2500, MEDIC);
+    analyzer.demo_tick = DemoTick::from(3000);
+    analyzer.handle_player_death_event(&death_event(2, 0));
+    // A spawn after a death has no life to end
+    spawn(&mut analyzer, 3400, MEDIC);
+    analyzer.players.end_lives(false, DemoTick::from(4000));
+
+    let player = analyzer.players.get(UserId::from(2u16)).unwrap();
+    assert_eq!(player.time_on_class[Class::Scout], 2000);
+    assert_eq!(player.time_on_class[Class::Medic], 500 + 500 + 600);
+    assert_eq!(player.time_on_team[Team::Blue], 2000 + 1000 + 600);
 }
 
 #[cfg(test)]

@@ -122,6 +122,9 @@ Linux and GNOME.
   the chat doesn't announce: a server renaming a player, and a reconnect under another name
 - In POV demos, kills of players who had blast jumped out of view and landed could be marked as
   airshots
+- The time of a life that ended in a respawn rather than a death, as changing class or loadout in
+  a respawn room does, wasn't counted: the players tab could leave out a class someone played, or
+  put them on the wrong team, and `class:` miss the demo
 
 ### Removed
 

@@ -12,7 +12,7 @@ use std::{
 use tempfile::TempDir;
 
 use crate::{
-    demo::{FileStamp, analyzer::GameSummary, read_demo},
+    demo::{Demo, FileStamp, analyzer::GameSummary, read_demo},
     game_summaries::GameSummaries,
     parsed_demo_cache::ParsedDemoCache,
 };
@@ -264,6 +264,35 @@ fn test_demo_loading() {
         }]
     );
     assert_eq!(demo.tags, vec!["test"]);
+}
+
+/// A demo has the header of a copy of it, by another name, stamp and sidecar, or of more of it,
+/// and not that of another recording
+#[test]
+fn test_same_header() {
+    let demo = read_demo(TEST_DEMO).unwrap();
+
+    let mut copy = demo.clone();
+    copy.name = "copy".into();
+    copy.path = "/elsewhere/copy.dem".into();
+    copy.filesize += 1;
+    copy.stamp.file_size += 1;
+    copy.events.clear();
+    copy.tags.clear();
+    assert!(demo.same_header(&copy));
+
+    for other in [
+        |demo: &mut Demo| demo.num_ticks += 1,
+        |demo: &mut Demo| demo.playback_time += 0.015,
+        |demo: &mut Demo| demo.map_name = "cp_gullywash_f9".into(),
+        |demo: &mut Demo| demo.server_name = "127.0.0.1:27015".into(),
+        |demo: &mut Demo| demo.client_name = "Other".into(),
+        |demo: &mut Demo| demo.is_stv = true,
+    ] {
+        let mut another = demo.clone();
+        other(&mut another);
+        assert!(!demo.same_header(&another), "{another:?}");
+    }
 }
 
 /// The name of the server a POV demo was recorded on is read from its start, as its parse has it

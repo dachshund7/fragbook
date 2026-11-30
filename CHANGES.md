@@ -115,6 +115,8 @@ Linux and GNOME.
   folder list
 - Clearing the tags of a demo without a `.json` failed
 - A demo's last round, still running when the recording ended, had no tab
+- A player who left where the demo has no disconnect event for them had a round tab, all zeros,
+  for each round after
 - A `.json` half written, as when the app crashed while saving it, blocked every later change of
   the demo's tags and bookmarks; it's written in full or not at all now
 - A path too long for TF2's console, which TF2 ignored, is refused with a message

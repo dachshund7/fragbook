@@ -2,8 +2,9 @@
 //!
 //! It pings TF2 every 5 seconds, one ping at a time: TF2 answers RCON from its main thread, so a
 //! ping can wait as long as a map takes to load, and another would only queue behind it. A ping
-//! that was sent with a password that has changed since is answered for nothing: its answer is
-//! dropped, and the ping repeated at once.
+//! that was sent with a password that has changed since is answered for nothing: the new password
+//! is tried at once, as a new password is, and the answer counts only for what it says of TF2,
+//! that it refused the password the ping was sent with, or was found closed.
 //!
 //! Failed logins are few, as TF2 bans an address after 5 of them, however far apart, until it
 //! restarts, and refuses the right password from it then too (see `fragbook_core::rcon`). A new
@@ -82,10 +83,8 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongPassword => f.write_str("TF2 refused the password"),
-            Self::Blocked => f.write_str(
-                "TF2 blocks RCON from this computer after failed logins. Restart TF2, or enter \
-                 removeip 127.0.0.1 in its console.",
-            ),
+            // As the app's own commands say it
+            Self::Blocked => fmt::Display::fmt(&fragbook_core::rcon::Error::Blocked, f),
             Self::NotListening(reason) | Self::Other(reason) => f.write_str(reason),
         }
     }
@@ -393,16 +392,32 @@ impl<T: Tf2> Monitor<T> {
         }
     }
 
-    /// Pings until an answer comes for the current password
+    /// Pings with the current password. An answer that comes after the password changed counts
+    /// only for what it says of TF2 ([`Self::superseded`]): the change, which this leaves unseen,
+    /// wakes [`Self::run`] at once, which tries the new password as it tries any, not logging in
+    /// with one TF2 refused, nor before the app's own logins have been heard.
     async fn ping(&mut self) {
-        loop {
-            let password = self.password.borrow_and_update().clone();
-            let answer = self.tf2.send(PING_COMMAND, password.as_str()).await;
+        let password = self.password.borrow_and_update().clone();
+        let answer = self.tf2.send(PING_COMMAND, password.as_str()).await;
 
-            if *self.password.borrow() == password {
-                self.handle_answer(answer, password);
-                return;
+        if *self.password.borrow() == password {
+            self.handle_answer(answer, password);
+        } else {
+            self.superseded(&answer, password);
+        }
+    }
+
+    /// What the answer to a ping with `password`, which has changed since, says of TF2 all the
+    /// same: that it refused `password`, which isn't tried again while it runs, or that it was
+    /// found closed. The status and the pause wait for the current password's answer.
+    fn superseded(&mut self, answer: &Result<String, Failure>, password: Password) {
+        match answer {
+            Err(Failure::WrongPassword) => {
+                self.forget_earlier_refusals();
+                self.refuse(password);
             }
+            Err(failure) => self.note_closed(failure),
+            Ok(_answer) => {}
         }
     }
 
@@ -416,9 +431,12 @@ impl<T: Tf2> Monitor<T> {
                 self.ping().await;
             }
             // Refused still, which the status says, as the last ping may have been another
-            // password's that TF2 took
+            // password's that TF2 took. Unless the password changed meanwhile to one TF2 didn't
+            // refuse, which is tried at once.
             Ok(()) => {
-                self.set_status(RconStatus::Failed(Failure::WrongPassword.to_string()));
+                if self.refused.contains(&self.password.borrow()) {
+                    self.set_status(RconStatus::Failed(Failure::WrongPassword.to_string()));
+                }
                 self.running();
             }
             Err(failure) => self.not_answered(&failure),
@@ -456,10 +474,16 @@ impl<T: Tf2> Monitor<T> {
 
     /// TF2 didn't answer, for `failure`, which finds it closed only where nothing listens
     fn not_answered(&mut self, failure: &Failure) {
+        self.note_closed(failure);
+        self.failed(failure.to_string());
+    }
+
+    /// Notes that TF2 was found closed if `failure` is that nothing listens, so that a TF2
+    /// listening after it is another, which may take the passwords refused before
+    fn note_closed(&mut self, failure: &Failure) {
         if matches!(failure, Failure::NotListening(_)) {
             self.closed_since = !self.refused.is_empty();
         }
-        self.failed(failure.to_string());
     }
 
     /// TF2 didn't answer, for `reason`: after a few times in a row, it counts as closed
@@ -511,13 +535,16 @@ mod tests {
     /// An answer after a delay
     type Answer = (Duration, Result<String, Failure>);
 
-    /// A TF2 that answers each ping after a delay, and each check of whether it listens, as
+    /// What a check of whether TF2 listens finds, after a delay
+    type Check = (Duration, Result<(), Failure>);
+
+    /// A TF2 that answers each ping, and each check of whether it listens, after a delay, as
     /// scripted, and records when it was pinged with which password, and when checked
     #[derive(Clone, Default)]
     struct FakeTf2 {
         answers: Arc<Mutex<VecDeque<Answer>>>,
         pings: Arc<Mutex<Vec<(Duration, String)>>>,
-        listening: Arc<Mutex<VecDeque<Result<(), Failure>>>>,
+        listening: Arc<Mutex<VecDeque<Check>>>,
         checks: Arc<Mutex<Vec<Duration>>>,
         start: Arc<Mutex<Option<Instant>>>,
     }
@@ -545,15 +572,30 @@ mod tests {
 
         /// The answer to the next check of whether TF2 listens
         fn listen(&self, listening: bool) {
-            self.check_finds(if listening {
-                Ok(())
-            } else {
-                Err(Failure::NotListening("Connection refused".into()))
-            });
+            self.listen_after(0, listening);
+        }
+
+        /// [`Self::listen`], after a delay
+        fn listen_after(&self, after_ms: u64, listening: bool) {
+            self.check_finds_after(
+                after_ms,
+                if listening {
+                    Ok(())
+                } else {
+                    Err(Failure::NotListening("Connection refused".into()))
+                },
+            );
         }
 
         fn check_finds(&self, found: Result<(), Failure>) {
-            self.listening.lock().unwrap().push_back(found);
+            self.check_finds_after(0, found);
+        }
+
+        fn check_finds_after(&self, after_ms: u64, found: Result<(), Failure>) {
+            self.listening
+                .lock()
+                .unwrap()
+                .push_back((Duration::from_millis(after_ms), found));
         }
 
         fn since_start(&self) -> Duration {
@@ -600,13 +642,14 @@ mod tests {
         fn is_listening(&self) -> impl Future<Output = Result<(), Failure>> + Send {
             self.checks.lock().unwrap().push(self.since_start());
             // As for pings, unscripted ones find TF2 closed
-            std::future::ready(
-                self.listening
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or_else(|| Err(Failure::NotListening("Connection refused".into()))),
-            )
+            let (delay, found) = self.listening.lock().unwrap().pop_front().unwrap_or((
+                Duration::ZERO,
+                Err(Failure::NotListening("Connection refused".into())),
+            ));
+            async move {
+                sleep(delay).await;
+                found
+            }
         }
     }
 
@@ -941,6 +984,139 @@ mod tests {
                     fixture.status(),
                     RconStatus::Failed(Failure::WrongPassword.to_string())
                 );
+            },
+        );
+    }
+
+    /// A password TF2 refused is refused still when switched back to while the ping of another
+    /// waits, whose answer then counts for nothing
+    #[test]
+    fn test_a_refused_password_switched_back_to_while_a_ping_waits() {
+        run(
+            |tf2| {
+                tf2.fail(0, Failure::WrongPassword);
+                tf2.answer(3000, OK);
+                tf2.listen(true);
+            },
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 1000).await;
+                fixture.set_password("new");
+                // While its ping, from 2000 on, waits
+                at_ms(start, 2500).await;
+                fixture.set_password("old");
+
+                at_ms(start, 5100).await;
+                assert_eq!(
+                    fixture.tf2.pings(),
+                    [(0, "old".into()), (2000, "new".into())]
+                );
+                assert_eq!(fixture.tf2.checks(), [5000]);
+                assert_eq!(
+                    fixture.status(),
+                    RconStatus::Failed(Failure::WrongPassword.to_string())
+                );
+            },
+        );
+    }
+
+    /// A password that TF2 refused once it had changed is refused all the same
+    #[test]
+    fn test_a_refusal_of_a_password_changed_since_counts() {
+        run(
+            |tf2| {
+                tf2.fail(3000, Failure::WrongPassword);
+                tf2.answer(0, OK);
+                tf2.listen(true);
+            },
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 100).await;
+                fixture.set_password("new");
+                at_ms(start, 3100).await;
+                assert_eq!(fixture.status(), RconStatus::Connected);
+
+                fixture.set_password("old");
+                at_ms(start, 4200).await;
+                assert_eq!(
+                    fixture.tf2.pings(),
+                    [(0, "old".into()), (3000, "new".into())]
+                );
+                assert_eq!(fixture.tf2.checks(), [4100]);
+                assert_eq!(
+                    fixture.status(),
+                    RconStatus::Failed(Failure::WrongPassword.to_string())
+                );
+            },
+        );
+    }
+
+    /// A new password that a command of the app's got refused while a ping waited isn't tried
+    /// once the ping answers
+    #[test]
+    fn test_a_login_of_the_app_refused_while_a_ping_waits() {
+        run(
+            |tf2| {
+                tf2.answer(3000, OK);
+                tf2.listen(true);
+            },
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 100).await;
+                fixture.set_password("new");
+                at_ms(start, 1500).await;
+                fixture.receivers.logins.tell(
+                    Password::from("new"),
+                    &Err::<(), _>(rcon::Error::WrongPassword),
+                );
+
+                at_ms(start, 3100).await;
+                assert_eq!(fixture.tf2.pings(), [(0, "old".into())]);
+                assert_eq!(fixture.tf2.checks(), [3000]);
+                assert_eq!(
+                    fixture.status(),
+                    RconStatus::Failed(Failure::WrongPassword.to_string())
+                );
+            },
+        );
+    }
+
+    /// A check of whether TF2 listens that finds the password changed meanwhile, to one TF2
+    /// didn't refuse, doesn't say it's refused
+    #[test]
+    fn test_a_password_changed_while_a_check_waits() {
+        run(
+            |tf2| {
+                tf2.fail(0, Failure::WrongPassword);
+                tf2.answer(0, OK);
+                tf2.listen_after(3000, true);
+                tf2.answer(1000, OK);
+            },
+            async |fixture| {
+                let start = Instant::now();
+                at_ms(start, 1000).await;
+                fixture.set_password("new");
+                at_ms(start, 2100).await;
+                assert_eq!(fixture.status(), RconStatus::Connected);
+                // Checked from 3100 to 6100, and "new" again while it waits
+                fixture.set_password("old");
+                at_ms(start, 3200).await;
+                fixture.set_password("new");
+
+                // While "new" is pinged again
+                at_ms(start, 6500).await;
+                assert_eq!(fixture.status(), RconStatus::Connected);
+                at_ms(start, 7200).await;
+                assert_eq!(
+                    fixture.tf2.pings(),
+                    [
+                        (0, "old".into()),
+                        (2000, "new".into()),
+                        (6100, "new".into())
+                    ]
+                );
+                assert_eq!(fixture.tf2.checks(), [3100]);
+                assert_eq!(fixture.status(), RconStatus::Connected);
             },
         );
     }

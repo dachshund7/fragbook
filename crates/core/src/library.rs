@@ -643,6 +643,10 @@ fn demo_rows(connection: &Connection, version: &str) -> rusqlite::Result<Vec<Dem
                 },
                 num_ticks: row.get(9)?,
                 is_stv: row.get(10)?,
+                stamp: FileStamp {
+                    modified_time: db::time_of(mtime),
+                    file_size: u64::try_from(size).unwrap_or_default(),
+                },
             },
             folder: row.get(1)?,
             fingerprint: row

@@ -17,7 +17,8 @@ use tokio::sync::{Mutex, watch};
 use crate::{
     background_analysis::{BackgroundAnalysis, Progress},
     demo::{
-        Demo, DemoEvent, Error, SortKey, analyzer::GameSummary, error::Result, read_fingerprint,
+        Demo, DemoEvent, Error, FileStamp, SortKey, analyzer::GameSummary, error::Result,
+        read_fingerprint,
     },
     demo_cache::DemoMetadataCache,
     game_summaries::GameSummaries,
@@ -179,23 +180,26 @@ impl Backend {
             .await
     }
 
-    /// The summary of the demo at `demo_path`, from the parsed-demo cache or a parse
+    /// The summary of the demo at `demo_path`, from the parsed-demo cache or a parse, with the
+    /// stamp of the file it's of, which may not be the file's now: a load already in progress may
+    /// have read the file before it changed
     ///
     /// # Errors
     /// If the demo can't be read or parsed
-    pub async fn get_demo_details(&self, demo_path: &str) -> Result<Arc<GameSummary>> {
+    pub async fn get_demo_details(&self, demo_path: &str) -> Result<(Arc<GameSummary>, FileStamp)> {
         let path = PathBuf::from(demo_path);
-        let (summary, stamp) = self.game_summaries.get(path.clone()).await?;
-        // Without waiting for it to be written, so that the details don't wait for the library
-        if let Some(stamp) = stamp {
+        let loaded = self.game_summaries.get(path.clone()).await?;
+        // Without waiting for it to be written, so that the details don't wait for the library.
+        // Whoever made a load this waited for gives it to the library themselves.
+        if !loaded.waited {
             drop(self.library.set_parsed(
                 &path,
-                stamp,
-                Arc::clone(&summary),
+                loaded.stamp,
+                Arc::clone(&loaded.summary),
                 ParsedDemoCache::version(),
             ));
         }
-        Ok(summary)
+        Ok((loaded.summary, loaded.stamp))
     }
 
     /// Lists the library's `folders` and brings the library up to date with them, then queues

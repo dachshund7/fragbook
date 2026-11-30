@@ -662,10 +662,7 @@ impl App {
 
         self.broadcast(now, effects, |_id, page, _context| match page {
             Page::Library(library) => library.tick(now),
-            Page::Details(details) => {
-                details.tick(now);
-                Vec::new()
-            }
+            Page::Details(details) => details.tick(now),
             Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
         });
     }

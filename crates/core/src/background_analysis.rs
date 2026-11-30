@@ -26,16 +26,12 @@ use std::{
 };
 
 use crate::{
-    demo::{Error, FileStamp},
+    demo::{Error, FileStamp, settles_at},
     game_summaries::{Claim, GameSummaries, Owner},
     library::Library,
     parsed_demo_cache::ParsedDemoCache,
     thread_priority,
 };
-
-/// How long after its last change a demo is left alone. TF2 may still be recording it, and writes
-/// the header last.
-const MIN_AGE: Duration = Duration::from_mins(1);
 
 /// How often progress is reported at most
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
@@ -44,7 +40,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Progress {
     /// Demos queued or being analyzed. Demos found in the cache count as done once checked, and
-    /// demos waiting until they're [`MIN_AGE`] old don't count, so that a demo being recorded
+    /// demos waiting until they're [`MIN_AGE`](crate::demo::MIN_AGE) old don't count, so that a demo being recorded
     /// doesn't keep the count above 0.
     pub left: usize,
 }
@@ -102,7 +98,7 @@ struct State {
 struct Queued {
     path: PathBuf,
     modified: SystemTime,
-    /// Before this, the demo was modified less than [`MIN_AGE`] ago
+    /// Before this, the demo was modified less than [`MIN_AGE`](crate::demo::MIN_AGE) ago
     not_before: Option<Instant>,
 }
 
@@ -232,20 +228,6 @@ fn worker_count() -> usize {
     (thread::available_parallelism().map_or(1, NonZero::get) / 4).clamp(1, 2)
 }
 
-/// When a demo modified at `modified` is old enough to be analyzed, if it isn't yet
-fn not_before(modified: SystemTime, now: SystemTime, now_instant: Instant) -> Option<Instant> {
-    // A modification time in the future comes from a skewed clock, not from TF2 writing the demo
-    // now. Waiting for it to pass could take hours, so the demo is analyzed at once.
-    let Ok(age) = now.duration_since(modified) else {
-        return None;
-    };
-
-    MIN_AGE
-        .checked_sub(age)
-        .filter(|remaining| !remaining.is_zero())
-        .map(|remaining| now_instant + remaining)
-}
-
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         // Every critical section leaves the state consistent, so a panic in one doesn't matter
@@ -373,7 +355,7 @@ impl Shared {
             }
         };
 
-        if let Some(not_before) = not_before(stamp.modified_time, SystemTime::now(), Instant::now())
+        if let Some(not_before) = settles_at(stamp.modified_time, SystemTime::now(), Instant::now())
         {
             return Analyzed::TooNew(not_before);
         }
@@ -467,7 +449,7 @@ impl State {
             .map(|(path, modified)| Queued {
                 path,
                 modified,
-                not_before: not_before(modified, now, now_instant),
+                not_before: settles_at(modified, now, now_instant),
             })
             .collect();
         if new.is_empty() {
@@ -545,7 +527,7 @@ mod tests {
 
     use super::{Analyzed, BackgroundAnalysis, Next, Progress, State};
     use crate::{
-        demo::{Error, FileStamp, read_demo_details},
+        demo::{Error, FileStamp, read_demo_details, settles_at},
         game_summaries::Claim,
         library::Library,
         parsed_demo_cache::ParsedDemoCache,
@@ -901,8 +883,8 @@ mod tests {
     fn test_a_demo_from_the_future_is_analyzed_now() {
         let now = SystemTime::now();
 
-        assert_eq!(super::not_before(now + OLD, now, Instant::now()), None);
-        assert!(super::not_before(now - Duration::from_secs(1), now, Instant::now()).is_some());
+        assert_eq!(settles_at(now + OLD, now, Instant::now()), None);
+        assert!(settles_at(now - Duration::from_secs(1), now, Instant::now()).is_some());
     }
 
     #[test]

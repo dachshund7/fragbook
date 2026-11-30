@@ -4,7 +4,7 @@ use std::{
     io::{ErrorKind, Read},
     panic,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bitbuffer::BitRead;
@@ -115,6 +115,9 @@ pub struct Demo {
     pub playback_time: f32,
     pub num_ticks: u32,
     pub is_stv: bool,
+    /// The stamp the file had as it was read, which tells another file at the path, or more of
+    /// this one, from this one
+    pub stamp: FileStamp,
 }
 
 impl Demo {
@@ -146,11 +149,27 @@ impl Demo {
             playback_time: header.duration,
             num_ticks: header.ticks,
             is_stv,
+            stamp: FileStamp::of(metadata),
         }
     }
 
     pub(crate) fn json_path(&self) -> PathBuf {
         Path::new(&self.path).with_extension("json")
+    }
+
+    /// Whether `other` has this demo's header, as more of the same recording does: a file being
+    /// written under its header, as a copy, keeps it throughout, where two recordings differ in
+    /// it, by their length at least. TF2 writes the header last, so a demo it's recording has
+    /// none to read. The name, the path, the stamp and the sidecar's events and tags aren't the
+    /// header's.
+    #[must_use]
+    pub fn same_header(&self, other: &Self) -> bool {
+        self.server_name == other.server_name
+            && self.client_name == other.client_name
+            && self.map_name == other.map_name
+            && self.playback_time.to_bits() == other.playback_time.to_bits()
+            && self.num_ticks == other.num_ticks
+            && self.is_stv == other.is_stv
     }
 }
 
@@ -422,20 +441,48 @@ pub(crate) fn write_events_and_tags(
 }
 
 /// A demo file's modification time and size, which tell whether a parsed-demo cache entry still
-/// describes it
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct FileStamp {
+/// describes it, and whether a demo's header and its summary are of the same file
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
     pub modified_time: SystemTime,
     pub file_size: u64,
 }
 
 impl FileStamp {
-    pub fn of(metadata: &fs::Metadata) -> Self {
+    pub(crate) fn of(metadata: &fs::Metadata) -> Self {
         Self {
             modified_time: metadata.modified().unwrap_or(UNIX_EPOCH),
             file_size: metadata.len(),
         }
     }
+
+    /// Whether this may be a later stamp of a file being written that was at `earlier`, which only
+    /// gets longer, and newer
+    #[must_use]
+    pub fn may_follow(&self, earlier: Self) -> bool {
+        self.file_size >= earlier.file_size && self.modified_time >= earlier.modified_time
+    }
+}
+
+/// How long after its last change a demo is left alone. TF2 may still be recording it, and writes
+/// the header last.
+pub const MIN_AGE: Duration = Duration::from_mins(1);
+
+/// When a demo modified at `modified` will have been left alone for [`MIN_AGE`], as an [`Instant`]
+/// that `now` is `now_instant`, if it hasn't been yet
+///
+/// A modification time in the future comes from a skewed clock, not from TF2 writing the demo
+/// now. Waiting for it to pass could take hours, so the demo counts as left alone.
+#[must_use]
+pub fn settles_at(modified: SystemTime, now: SystemTime, now_instant: Instant) -> Option<Instant> {
+    let Ok(age) = now.duration_since(modified) else {
+        return None;
+    };
+
+    MIN_AGE
+        .checked_sub(age)
+        .filter(|remaining| !remaining.is_zero())
+        .map(|remaining| now_instant + remaining)
 }
 
 /// Parses the demo at `path`, and returns its summary with the stamp of the file as it was read

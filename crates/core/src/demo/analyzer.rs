@@ -60,7 +60,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 18;
+pub(crate) const ANALYZER_VERSION: u32 = 19;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -2149,6 +2149,8 @@ impl GameDetailsAnalyzer {
             })
             .collect();
 
+        // The slots the resource showed connected, and now doesn't: their player left
+        let mut left = Vec::new();
         // Apply user ID changes first, so the other values in this update
         // are attributed to the slot's new occupant.
         for &(field, slot, value) in &props {
@@ -2159,7 +2161,10 @@ impl GameDetailsAnalyzer {
                     }
                 }
                 ResourceProp::Connected => {
-                    self.resource_connected.insert(slot, value != 0);
+                    let was_connected = self.resource_connected.insert(slot, value != 0);
+                    if value == 0 && was_connected == Some(true) {
+                        left.push(slot);
+                    }
                 }
                 _ => {}
             }
@@ -2188,9 +2193,13 @@ impl GameDetailsAnalyzer {
             match field {
                 // Where the demo has no `player_disconnect` for the player: the life they were in
                 // ends as they leave, rather than at the round's end, or at their next spawn
-                // after a reconnect, which would count the time they were gone
-                ResourceProp::Connected if value == 0 => {
+                // after a reconnect, which would count the time they were gone, and they take
+                // part in no round after. Only once the resource has shown them connected: a slot
+                // it never sent a user ID for goes by the player info's occupant
+                // (`resource_user_id`), who may still be connecting, as in the first update.
+                ResourceProp::Connected if left.contains(&slot) => {
                     player.handle_life_end(self.teams_switched, tick);
+                    player.connected = false;
                     player.forget_charge();
                 }
                 ResourceProp::UserId | ResourceProp::Connected => {}
@@ -4336,6 +4345,58 @@ fn test_a_medic_leaving_is_no_uber() {
 
     let summary = analyzer.into_output(&ParserState::new(24, |_| true, false));
     assert_eq!(uber_ticks(&summary), [2000]);
+}
+
+/// A player the player resource shows leaving, where the demo has no `player_disconnect` for
+/// them, takes part in no round after it. One whose slot it shows unconnected without having
+/// shown them connected, as for one still connecting as the demo begins, stays, as does one it
+/// shows unconnected again, as a full update does.
+#[test]
+fn test_a_player_the_resource_shows_leaving_is_in_no_later_round() {
+    let tick = DemoTick::from;
+    let mut analyzer = analyzer_with_players(&[2, 3, 4]);
+    resource_fields(
+        &mut analyzer,
+        &[2, 3, 4],
+        &[("m_bConnected", ResourceProp::Connected)],
+    );
+    // Player 4 is still connecting: the resource hasn't shown them, nor sent a user ID for
+    // their slot
+    analyzer.resource_connected.remove(&EntityId::from(4u32));
+
+    update_resource(
+        &mut analyzer,
+        500,
+        &[("m_bConnected", 2, 0), ("m_bConnected", 4, 0)],
+    );
+    analyzer.demo_tick = tick(1000);
+    analyzer.handle_round_end();
+    update_resource(
+        &mut analyzer,
+        1500,
+        &[("m_bConnected", 2, 0), ("m_bConnected", 4, 0)],
+    );
+    analyzer.demo_tick = tick(2000);
+    analyzer.handle_round_end();
+
+    let (players, _aliases) = std::mem::take(&mut analyzer.players).finish(
+        false,
+        tick(2500),
+        StatSources::default(),
+        Some(2),
+    );
+    let rounds = |user_id: u16| {
+        let player = players
+            .iter()
+            .find(|player| player.user_id == UserId::from(user_id))
+            .unwrap();
+        let mut rounds: Vec<_> = player.round_scoreboards.keys().copied().collect();
+        rounds.sort_unstable();
+        rounds
+    };
+    assert_eq!(rounds(2), [0]);
+    assert_eq!(rounds(3), [0, 1, 2]);
+    assert_eq!(rounds(4), [0, 1, 2]);
 }
 
 /// A player who leaves without a `player_disconnect` ends their life as the player resource says

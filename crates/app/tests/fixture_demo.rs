@@ -41,7 +41,7 @@ fn load() -> (Arc<Demo>, Arc<GameSummary>) {
         .build()
         .unwrap();
     let demo = runtime.block_on(backend.get_demo(path.to_owned())).unwrap();
-    let summary = runtime.block_on(backend.get_demo_details(path)).unwrap();
+    let (summary, _stamp) = runtime.block_on(backend.get_demo_details(path)).unwrap();
     (demo, summary)
 }
 

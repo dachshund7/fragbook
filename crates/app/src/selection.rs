@@ -175,9 +175,9 @@ impl Totals {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::UNIX_EPOCH};
 
-    use fragbook_core::demo::Demo;
+    use fragbook_core::demo::{Demo, FileStamp};
 
     use super::{Selection, Totals};
     use crate::list::ListedDemo;
@@ -196,6 +196,10 @@ pub(crate) mod tests {
             playback_time: 0.0,
             num_ticks: 0,
             is_stv: false,
+            stamp: FileStamp {
+                modified_time: UNIX_EPOCH,
+                file_size: filesize,
+            },
         })
     }
 

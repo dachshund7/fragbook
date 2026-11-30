@@ -31,8 +31,9 @@ use crate::{
     parsed_demo_cache::ParsedDemoCache,
 };
 
-/// What loading a demo produced: its summary, or the error as the app shows it
-pub type Outcome = std::result::Result<Arc<GameSummary>, String>;
+/// What loading a demo produced: its summary with the stamp of the file it's of, or the error as
+/// the app shows it
+pub type Outcome = std::result::Result<(Arc<GameSummary>, FileStamp), String>;
 
 type OutcomeReceiver = watch::Receiver<Option<Outcome>>;
 
@@ -67,6 +68,17 @@ pub enum Claim {
     Owner(Owner),
     /// Someone else is loading the demo
     Wait(Waiter),
+}
+
+/// A summary [`GameSummaries::get`] gave
+pub struct Loaded {
+    pub summary: Arc<GameSummary>,
+    /// The stamp of the file it's of, which may not be the file's now: a load already in progress
+    /// may have read the file before it changed
+    pub stamp: FileStamp,
+    /// Whether it's of a load someone else made, who has the stamp themselves, rather than this
+    /// caller's
+    pub waited: bool,
 }
 
 pub struct Waiter {
@@ -142,12 +154,8 @@ impl GameSummaries {
     }
 
     /// The summary of the demo at `path`: from the cache, from a load already in progress, or from
-    /// a parse on the blocking pool. With the stamp of the file it's of if this caller loaded it,
-    /// rather than whoever it waited for, who has the stamp themselves.
-    pub async fn get(
-        self: &Arc<Self>,
-        path: PathBuf,
-    ) -> Result<(Arc<GameSummary>, Option<FileStamp>)> {
+    /// a parse on the blocking pool
+    pub async fn get(self: &Arc<Self>, path: PathBuf) -> Result<Loaded> {
         self.get_with_takeover_delay(path, TAKEOVER_DELAY).await
     }
 
@@ -155,7 +163,7 @@ impl GameSummaries {
         self: &Arc<Self>,
         path: PathBuf,
         takeover_delay: Duration,
-    ) -> Result<(Arc<GameSummary>, Option<FileStamp>)> {
+    ) -> Result<Loaded> {
         loop {
             match self.claim(&path) {
                 Claim::Owner(owner) => {
@@ -166,7 +174,11 @@ impl GameSummaries {
                     let (summary, stamp) =
                         tokio::task::spawn_blocking(move || owner.load_or_parse(&|| false))
                             .await??;
-                    return Ok((summary, Some(stamp)));
+                    return Ok(Loaded {
+                        summary,
+                        stamp,
+                        waited: false,
+                    });
                 }
                 Claim::Wait(mut waiter) => {
                     let outcome = tokio::time::timeout(takeover_delay, waiter.outcome()).await;
@@ -180,7 +192,13 @@ impl GameSummaries {
                     };
 
                     match outcome {
-                        Some(Ok(summary)) => return Ok((summary, None)),
+                        Some(Ok((summary, stamp))) => {
+                            return Ok(Loaded {
+                                summary,
+                                stamp,
+                                waited: true,
+                            });
+                        }
                         Some(Err(error)) => return Err(Error::Shared(error)),
                         // The owner gave up without a result: claim the demo again
                         None => {}
@@ -232,7 +250,7 @@ impl Owner {
             Ok(Some((summary, stamp))) => {
                 log::trace!("cache hit for {display_path}");
 
-                return Ok((self.publish(summary), stamp));
+                return Ok((self.publish(summary, stamp), stamp));
             }
             Ok(None) => log::trace!("cache miss for {display_path}"),
             Err(error) => log::warn!("could not read demo cache entry for {display_path}: {error}"),
@@ -245,7 +263,7 @@ impl Owner {
                     log::error!("Could not insert cache entry: {error}");
                 }
 
-                Ok((self.publish(summary), stamp))
+                Ok((self.publish(summary, stamp), stamp))
             }
             Err(Error::Canceled) => Err(Error::Canceled),
             Err(error) => {
@@ -258,10 +276,11 @@ impl Owner {
         }
     }
 
-    fn publish(&self, summary: GameSummary) -> Arc<GameSummary> {
+    fn publish(&self, summary: GameSummary, stamp: FileStamp) -> Arc<GameSummary> {
         let summary = Arc::new(summary);
 
-        self.sender.send_replace(Some(Ok(Arc::clone(&summary))));
+        self.sender
+            .send_replace(Some(Ok((Arc::clone(&summary), stamp))));
 
         summary
     }
@@ -288,9 +307,13 @@ mod tests {
 
     use super::{Claim, Owner};
     use crate::{
-        demo::analyzer::GameSummary,
+        demo::{FileStamp, analyzer::GameSummary},
         tests::{SummariesFixture as Fixture, runtime},
     };
+
+    fn stamp_of(path: &Path) -> FileStamp {
+        FileStamp::of(&std::fs::metadata(path).unwrap())
+    }
 
     impl Fixture {
         fn owner(&self, path: &Path) -> Owner {
@@ -324,7 +347,7 @@ mod tests {
         );
 
         let outcome = waiter.receiver.borrow().clone();
-        assert_eq!(*outcome.unwrap().unwrap(), GameSummary::default());
+        assert_eq!(*outcome.unwrap().unwrap().0, GameSummary::default());
 
         // The claim ended
         drop(fixture.owner(&path));
@@ -336,7 +359,7 @@ mod tests {
         let path = fixture.cached_demo("a.dem");
 
         let owner = fixture.owner(&path);
-        owner.publish(GameSummary::default());
+        owner.publish(GameSummary::default(), stamp_of(&path));
         let mut waiter = fixture.waiter(&path);
         drop(owner);
 
@@ -415,12 +438,13 @@ mod tests {
             assert!(poll.is_pending());
         }
 
-        owner.load_or_parse(&|| false).unwrap();
+        let (_summary, stamp) = owner.load_or_parse(&|| false).unwrap();
 
-        let (summary, stamp) = runtime.block_on(get).unwrap();
-        assert_eq!(*summary, GameSummary::default());
-        // The worker loaded it, and has the stamp itself
-        assert_eq!(stamp, None);
+        let loaded = runtime.block_on(get).unwrap();
+        assert_eq!(*loaded.summary, GameSummary::default());
+        // With the stamp of the file the owner's load is of, which has it itself
+        assert_eq!(loaded.stamp, stamp);
+        assert!(loaded.waited);
     }
 
     /// A request that waits too long for a background parse takes it over: the parse stops, and

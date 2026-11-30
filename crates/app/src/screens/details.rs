@@ -15,19 +15,32 @@
 //! anything; tag and bookmark edits reload the header data, and a rename or delete changes the
 //! page itself: a renamed demo keeps its page under the new path, a deleted one closes it.
 //!
+//! The header data is read again after every scan, and the parse and the play stats (which go by
+//! the content) load again once the file is another than the one the parse read, by its stamp.
+//! At once where it's another recording, by its header, as when TF2 has recorded another of the
+//! name; where the header is the same, the file is more of the recording, as a copy still being
+//! written, and if it only grew within the last [`MIN_AGE`](fragbook_core::demo::MIN_AGE), the
+//! page keeps what it shows until the file has been left alone that long, so that a file being
+//! written isn't parsed at every scan.
+//!
 //! A tag or bookmark change is an edit (a tag on or off, a bookmark added, replaced or deleted),
 //! which the backend makes to the sidecar as it is then, so that what TF2 or another window
 //! changed meanwhile stays. One runs at a time, and the next waits until the demo has been read
 //! again after it, which shows what it did, or what the file holds if it failed: an edit or
 //! delete fails if its event is gone from the file.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    mem,
+    sync::Arc,
+    time::{Instant, SystemTime},
+};
 
 use fragbook_core::{
     backend::unix_now,
     demo::{
-        Demo, DemoEvent,
+        Demo, DemoEvent, FileStamp,
         analyzer::{GameSummary, Highlight, PlayerSummary, UserId},
+        settles_at,
     },
     library::{Listing, ParsedPlayers, found_highlights, found_players},
     plays::{PlayMethod, PlayStats},
@@ -342,6 +355,22 @@ pub enum DetailsDialog {
     },
 }
 
+/// What the page knows of the file a parse is of
+#[derive(Debug, Default)]
+struct Analyzed {
+    /// Its stamp: the parse's own, or for one that failed, the header's read nearest it. `None`
+    /// for one that failed where the header couldn't be read either, which any file read after is
+    /// another than.
+    stamp: Option<FileStamp>,
+    /// The header read at that stamp, if one was, which tells another recording from more of the
+    /// same one
+    header: Option<Arc<Demo>>,
+    /// Whether the parse arrived before the first header read, which it's taken to be of: the two
+    /// are read at the same time, so they find the file as it is, but where something writes it
+    /// in that moment
+    before_header: bool,
+}
+
 /// Where a tag or bookmark change is
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Write {
@@ -424,6 +453,13 @@ pub struct Details {
     tag_search: String,
     write: Write,
     dialog: Option<DetailsDialog>,
+    /// The file the last parse that arrived is of, which the play stats loaded with it are of too.
+    /// A header that fails to read doesn't change it, so that the next one read is compared with
+    /// the file the parse read.
+    analyzed: Analyzed,
+    /// When to read the header again, to see whether the file, another than the one the parse
+    /// read, has been left alone long enough to parse it again
+    settle: Option<Instant>,
 }
 
 impl Details {
@@ -458,6 +494,8 @@ impl Details {
             tag_search: String::new(),
             write: Write::Idle,
             dialog: None,
+            analyzed: Analyzed::default(),
+            settle: None,
         };
         let commands = details.load_all();
 
@@ -598,7 +636,7 @@ impl Details {
 
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.play.next_change()
+        self.play.next_change().into_iter().chain(self.settle).min()
     }
 
     fn loaded_demo(&self) -> Option<&Arc<Demo>> {
@@ -824,37 +862,10 @@ impl Details {
     pub fn reply(&mut self, reply: Reply, now: Instant) -> Vec<Command> {
         match reply {
             Reply::Demo { generation, result } if self.demo.is_current(generation) => {
-                if let Err(error) = &result {
-                    log::error!("Could not read {}: {error}", self.path);
-                }
-                // The headers' cache answers with the same demo while its files are as they were,
-                // as after most scans
-                let unchanged = matches!(
-                    (self.loaded_demo(), &result),
-                    (Some(shown), Ok(read)) if Arc::ptr_eq(shown, read)
-                );
-                // Another recording, as TF2 finishing the one it made or making another of the
-                // name: the parse and the plays (which go by the content) are another demo's
-                let rerecorded = matches!(
-                    (self.loaded_demo(), &result),
-                    (Some(shown), Ok(read))
-                        if (shown.filesize, shown.birthtime) != (read.filesize, read.birthtime)
-                );
-                self.demo.value = Some(result);
-                // Read after the change, so the next one starts from what's on disk
-                if self.write == Write::Reloading {
-                    self.write = Write::Idle;
-                }
-                if rerecorded {
-                    return self.load_analysis();
-                }
-                // The search may look at the header, as `client:me chat:gg` does
-                if self.search.is_some() && !unchanged {
-                    self.find();
-                }
+                return self.header_read(result, now);
             }
             Reply::Details { generation, result } if self.summary.is_current(generation) => {
-                self.parsed(result);
+                return self.parsed(result);
             }
             Reply::KnownTags(known) => self.tag_picker.set_known_tags(known),
             Reply::TagsSet { path, result } if path == self.path => {
@@ -961,15 +972,117 @@ impl Details {
         self.load_plays()
     }
 
-    pub fn tick(&mut self, now: Instant) {
+    pub fn tick(&mut self, now: Instant) -> Vec<Command> {
         self.play.tick(now);
+        if self.settle.is_some_and(|settle| now >= settle) {
+            self.settle = None;
+            return self.load_demo();
+        }
+        Vec::new()
     }
 
-    /// The parse arrived, or failed
-    fn parsed(&mut self, result: Result<Arc<GameSummary>, String>) {
+    /// The header data arrived, or failed
+    fn header_read(&mut self, result: Result<Arc<Demo>, String>, now: Instant) -> Vec<Command> {
         if let Err(error) = &result {
-            log::error!("Could not analyze {}: {error}", self.path);
+            log::error!("Could not read {}: {error}", self.path);
         }
+        // The headers' cache answers with the same demo while its files are as they were, as after
+        // most scans
+        let unchanged = matches!(
+            (self.loaded_demo(), &result),
+            (Some(shown), Ok(read)) if Arc::ptr_eq(shown, read)
+        );
+        // The play stats of a file that couldn't be read before may have failed with it, where the
+        // parse, of the file as it is now, didn't
+        let plays_failed_unread = matches!(self.demo.get(), Some(Err(_unread)))
+            && matches!(self.plays.get(), Some(Err(_failed)));
+        let read = result.as_ref().ok().map(Arc::clone);
+        self.demo.value = Some(result);
+        // Read after the change, so the next one starts from what's on disk
+        if self.write == Write::Reloading {
+            self.write = Write::Idle;
+        }
+        let Some(read) = read else {
+            // A parse that arrived before it keeps its own stamp, or is of a file that couldn't
+            // be read
+            self.analyzed.before_header = false;
+            return Vec::new();
+        };
+        if self.analysis_outdated(&read, now) {
+            return self.another_recording();
+        }
+        // The search may look at the header, as `client:me chat:gg` does
+        if self.search.is_some() && !unchanged {
+            self.find();
+        }
+        if plays_failed_unread {
+            return self.load_plays();
+        }
+        Vec::new()
+    }
+
+    /// Whether the parse and the play stats are of another file than `read`, which isn't one still
+    /// being written: more of the same recording, by its header, that only grew since the parse,
+    /// within the last [`MIN_AGE`](fragbook_core::demo::MIN_AGE). The header is read again once
+    /// it has been left alone that long, and what shows stays meanwhile, the players picked too.
+    fn analysis_outdated(&mut self, read: &Arc<Demo>, now: Instant) -> bool {
+        self.settle = None;
+        // A parse still loading is compared with the header once it arrives
+        if self.summary.get().is_none() {
+            return false;
+        }
+        let analyzed = &mut self.analyzed;
+        // A parse that failed is of this file, as one that didn't is if it read it
+        if mem::take(&mut analyzed.before_header) {
+            analyzed.stamp.get_or_insert(read.stamp);
+        }
+        let Some(stamp) = analyzed.stamp else {
+            // Failed where the file couldn't be read
+            return true;
+        };
+        if stamp == read.stamp {
+            analyzed.header = Some(Arc::clone(read));
+            return false;
+        }
+        if analyzed
+            .header
+            .as_ref()
+            .is_some_and(|header| !header.same_header(read))
+        {
+            return true;
+        }
+        // More of the same recording, or of one whose header wasn't read at the parse's stamp
+        match settles_at(read.stamp.modified_time, SystemTime::now(), now) {
+            Some(settles) if read.stamp.may_follow(stamp) => {
+                self.settle = Some(settles);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// The parse arrived with the stamp of the file it read, or failed
+    fn parsed(&mut self, result: Result<(Arc<GameSummary>, FileStamp), String>) -> Vec<Command> {
+        let shown = self.loaded_demo().map(Arc::clone);
+        let (result, stamp) = match result {
+            Ok((summary, stamp)) => (Ok(summary), Some(stamp)),
+            Err(error) => {
+                log::error!("Could not analyze {}: {error}", self.path);
+                (Err(error), shown.as_ref().map(|demo| demo.stamp))
+            }
+        };
+        // The header read at its stamp: the one shown, or the one the last parse was known to be
+        // of, as when this one waited for a parse in progress that read the file before it changed
+        let header = [shown.as_ref(), self.analyzed.header.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|header| Some(header.stamp) == stamp)
+            .map(Arc::clone);
+        self.analyzed = Analyzed {
+            stamp,
+            header,
+            before_header: self.demo.get().is_none(),
+        };
         self.parsed_players = self
             .search
             .as_ref()
@@ -981,6 +1094,13 @@ impl Details {
         );
         self.summary.value = Some(result);
         self.find();
+        // Of another file than the header shown: one TF2 recorded more of before the parse read
+        // it, or after, as a parse in progress that this one waited for may have read it before
+        // the header. Reading the header again tells which, and whether to parse again.
+        if shown.is_some_and(|shown| Some(shown.stamp) != stamp) {
+            return self.load_demo();
+        }
+        Vec::new()
     }
 
     fn load_all(&mut self) -> Vec<Command> {
@@ -993,6 +1113,7 @@ impl Details {
     /// Loads the parse and the play stats anew, showing them as loading meanwhile
     fn load_analysis(&mut self) -> Vec<Command> {
         self.summary.value = None;
+        self.plays.value = None;
         self.parsed_players = None;
         self.search_texts = Vec::new();
         self.find();
@@ -1002,6 +1123,19 @@ impl Details {
         commands
     }
 
+    /// The file at the path is another recording than the one shown: its parse and plays load
+    /// anew, and what was picked of the old one's players goes, as its players are others, and so
+    /// does a clip dialog, whose ticks and players to follow were the old parse's, unless its
+    /// recording is starting
+    fn another_recording(&mut self) -> Vec<Command> {
+        self.player = None;
+        self.filter.players.clear();
+        if matches!(&self.dialog, Some(DetailsDialog::Clip(dialog)) if !dialog.starting) {
+            self.dialog = None;
+        }
+        self.load_analysis()
+    }
+
     fn load_summary(&mut self) -> Command {
         Command::Request(Request::Details {
             generation: self.summary.start(),
@@ -1009,15 +1143,19 @@ impl Details {
         })
     }
 
-    /// The demo was renamed: what loads from it still is asked for again by its new path, as the
-    /// file may have gone from the old one before its load opened it, as when the parse it waits
-    /// for, background analysis's, is taken over and begins anew
+    /// The demo was renamed: what loads from it still, or failed, is asked for again by its new
+    /// path, showing as loading meanwhile. The file may have gone from the old one before its load
+    /// opened it, as when the parse it waits for, background analysis's, is taken over and begins
+    /// anew, and that failure come before the rename's reply. A load that failed otherwise fails
+    /// again, at little cost, as renames are few.
     fn renamed(&mut self) -> Vec<Command> {
         let mut commands = self.load_demo();
-        if self.summary.get().is_none() {
+        if self.summary.loaded().is_none() {
+            self.summary.value = None;
             commands.push(self.load_summary());
         }
-        if self.plays.get().is_none() {
+        if self.plays.loaded().is_none() {
+            self.plays.value = None;
             commands.extend(self.load_plays());
         }
 
@@ -1417,12 +1555,15 @@ impl Details {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Instant};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
 
     use fragbook_core::{
         demo::{
-            Demo, DemoEvent, DemoEventType,
-            analyzer::{GameSummary, PlayerSummary},
+            Demo, DemoEvent, DemoEventType, FileStamp,
+            analyzer::{GameSummary, PlayerSummary, UserId},
         },
         plays::{PlayMethod, PlayStats},
     };
@@ -1471,6 +1612,107 @@ mod tests {
         demo.events = events;
         demo.num_ticks = 1000;
         Arc::new(demo)
+    }
+
+    /// A parse whose recorder is `recorder`, of the players `players`
+    fn with_players(recorder: u16, players: &[u16]) -> GameSummary {
+        GameSummary {
+            local_user_id: recorder.into(),
+            players: players
+                .iter()
+                .map(|&user_id| PlayerSummary {
+                    user_id: user_id.into(),
+                    ..PlayerSummary::default()
+                })
+                .collect(),
+            ..GameSummary::default()
+        }
+    }
+
+    /// The generation of the parse among `commands`, wherever it is
+    fn parse_generation_of(commands: &[Command]) -> u64 {
+        commands
+            .iter()
+            .find_map(|command| match command {
+                Command::Request(Request::Details { generation, .. }) => Some(*generation),
+                _ => None,
+            })
+            .expect("a parse")
+    }
+
+    /// Whether `commands` load the parse and the play stats again, and nothing else
+    fn analyzes_again(commands: &[Command]) -> bool {
+        matches!(
+            commands,
+            [
+                Command::Request(Request::Details { .. }),
+                Command::Request(Request::PlayStats { .. })
+            ]
+        )
+    }
+
+    /// A page with `demo`'s header data, its parse `summary` and its play stats loaded
+    fn analyzed(demo: Arc<Demo>, summary: GameSummary) -> Details {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        let stamp = demo.stamp;
+        details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Ok(demo),
+            },
+            now,
+        );
+        details.reply(
+            Reply::Details {
+                generation: parse_generation(&commands),
+                result: Ok((Arc::new(summary), stamp)),
+            },
+            now,
+        );
+        details.reply(
+            Reply::PlayStats {
+                generation: 1,
+                result: Ok(PlayStats::default()),
+            },
+            now,
+        );
+        details
+    }
+
+    /// The match demo as it's written, as a copy: `size` bytes under its header, written to just
+    /// now
+    fn recording(size: u64) -> Arc<Demo> {
+        let mut demo = Arc::unwrap_or_clone(match_demo(Vec::new()));
+        demo.filesize = size;
+        demo.stamp = FileStamp {
+            modified_time: SystemTime::now(),
+            file_size: size,
+        };
+        Arc::new(demo)
+    }
+
+    /// Has the page read its demo again, as a scan does, and fail to, as when the file is gone
+    fn read_fails(details: &mut Details) -> Vec<Command> {
+        let commands = details.demos_changed();
+        details.reply(
+            Reply::Demo {
+                generation: generation_of(&commands),
+                result: Err("No such file or directory".into()),
+            },
+            Instant::now(),
+        )
+    }
+
+    /// A parse of the file [`match_demo`] was read from that found `summary`
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the result of a reply, which the tests pass as it is"
+    )]
+    fn parse(
+        summary: impl Into<Arc<GameSummary>>,
+    ) -> Result<(Arc<GameSummary>, FileStamp), String> {
+        Ok((summary.into(), match_demo(Vec::new()).stamp))
     }
 
     fn loaded(events: Vec<DemoEvent>) -> Details {
@@ -1908,7 +2150,14 @@ mod tests {
         details.reply(
             Reply::Details {
                 generation: parse_generation(&commands),
-                result: Ok(Arc::new(GameSummary::default())),
+                result: parse(GameSummary::default()),
+            },
+            now,
+        );
+        details.reply(
+            Reply::PlayStats {
+                generation: 1,
+                result: Ok(PlayStats::default()),
             },
             now,
         );
@@ -1924,14 +2173,132 @@ mod tests {
         assert_eq!(reloads, []);
         assert!(details.summary().is_some());
 
-        // TF2 recorded more of it
+        // TF2 recorded more of it, and has finished
+        let reloads = rerecord(&mut details);
+        assert!(matches!(
+            reloads.as_slice(),
+            [
+                Command::Request(Request::Details { .. }),
+                Command::Request(Request::PlayStats { .. })
+            ]
+        ));
+        assert!(details.summary().is_none());
+        assert!(details.plays().is_none());
+    }
+
+    /// Another recording at the path, longer than the match demo, written at `modified`
+    fn another_recording(modified: SystemTime) -> Arc<Demo> {
+        let mut other = Arc::unwrap_or_clone(match_demo(Vec::new()));
+        other.num_ticks += 500;
+        other.filesize += 1000;
+        other.stamp = FileStamp {
+            modified_time: modified,
+            file_size: other.filesize,
+        };
+        Arc::new(other)
+    }
+
+    /// Another recording at the path, written long ago
+    fn other_recording() -> Arc<Demo> {
+        another_recording(UNIX_EPOCH)
+    }
+
+    /// Has the page read its demo again, as a scan does, and find `demo` at the path, and returns
+    /// what that asks for
+    fn read_again(details: &mut Details, demo: Arc<Demo>, now: Instant) -> Vec<Command> {
         let commands = details.demos_changed();
-        let mut longer = Arc::unwrap_or_clone(match_demo(Vec::new()));
-        longer.filesize += 1000;
+        details.reply(
+            Reply::Demo {
+                generation: generation_of(&commands),
+                result: Ok(demo),
+            },
+            now,
+        )
+    }
+
+    /// Has the page read its demo again, as a scan does, and find another recording at the path,
+    /// and returns what that asks for
+    fn rerecord(details: &mut Details) -> Vec<Command> {
+        read_again(details, other_recording(), Instant::now())
+    }
+
+    /// Another recording's players are others: the one picked, and those the timeline shows, go,
+    /// and the new parse's recorder shows
+    #[test]
+    fn test_another_recording_drops_the_players_picked() {
+        let now = Instant::now();
+        let summary = with_players;
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Ok(match_demo(Vec::new())),
+            },
+            now,
+        );
+        details.reply(
+            Reply::Details {
+                generation: parse_generation(&commands),
+                result: parse(summary(3, &[2, 3])),
+            },
+            now,
+        );
+        assert_eq!(details.player(), Some(3_u16.into()));
+        details.update(Msg::Player(2_u16.into()), &context(), now);
+        details.update(Msg::TimelinePlayers(vec![2_u16.into()]), &context(), now);
+
+        let commands = rerecord(&mut details);
+        assert_eq!(details.player(), None);
+        assert_eq!(details.filter().players, Vec::<UserId>::new());
+
+        let [Command::Request(Request::Details { generation, .. }), ..] = commands.as_slice()
+        else {
+            panic!("no parse: {commands:?}");
+        };
+        details.reply(
+            Reply::Details {
+                generation: *generation,
+                result: Ok((Arc::new(summary(5, &[5, 6])), other_recording().stamp)),
+            },
+            now,
+        );
+        assert_eq!(details.player(), Some(5_u16.into()));
+    }
+
+    /// A demo whose header data couldn't be read, as one TF2 had only begun, is analyzed again
+    /// once it can be, if its parse or plays failed with it
+    #[test]
+    fn test_a_demo_read_at_last_is_analyzed_again() {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        let unread = || "failed to fill whole buffer".to_owned();
+        details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Err(unread()),
+            },
+            now,
+        );
+        details.reply(
+            Reply::Details {
+                generation: parse_generation(&commands),
+                result: Err(unread()),
+            },
+            now,
+        );
+        details.reply(
+            Reply::PlayStats {
+                generation: 1,
+                result: Err(unread()),
+            },
+            now,
+        );
+
+        let commands = details.demos_changed();
         let reloads = details.reply(
             Reply::Demo {
                 generation: generation_of(&commands),
-                result: Ok(Arc::new(longer)),
+                result: Ok(match_demo(Vec::new())),
             },
             now,
         );
@@ -1943,6 +2310,259 @@ mod tests {
             ]
         ));
         assert!(details.summary().is_none());
+        assert!(details.plays().is_none());
+    }
+
+    /// A header that couldn't be read in between doesn't make another recording at the path pass
+    /// for the one the parse read: the next one read is compared with the parse's file
+    #[test]
+    fn test_another_recording_after_a_failed_read_is_analyzed_again() {
+        let now = Instant::now();
+        let mut details = analyzed(match_demo(Vec::new()), GameSummary::default());
+
+        assert_eq!(read_fails(&mut details), []);
+        // The same file again, as on a drive mounted again: read anew, it's another `Demo`
+        let same = Arc::new(Arc::unwrap_or_clone(match_demo(Vec::new())));
+        assert_eq!(read_again(&mut details, same, now), []);
+        assert!(details.summary().is_some());
+
+        assert_eq!(read_fails(&mut details), []);
+        assert!(analyzes_again(&read_again(
+            &mut details,
+            other_recording(),
+            now
+        )));
+        assert!(details.summary().is_none());
+    }
+
+    /// Play stats that failed while the file couldn't be read load again once it can be, where
+    /// the parse, of the file as it is, stays
+    #[test]
+    fn test_plays_that_failed_with_the_header_load_again() {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        let unread = || "Permission denied".to_owned();
+        details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Err(unread()),
+            },
+            now,
+        );
+        details.reply(
+            Reply::Details {
+                generation: parse_generation(&commands),
+                result: parse(GameSummary::default()),
+            },
+            now,
+        );
+        details.reply(
+            Reply::PlayStats {
+                generation: 1,
+                result: Err(unread()),
+            },
+            now,
+        );
+
+        let reloads = read_again(&mut details, match_demo(Vec::new()), now);
+        assert!(matches!(
+            reloads.as_slice(),
+            [Command::Request(Request::PlayStats { .. })]
+        ));
+        assert!(details.summary().is_some());
+    }
+
+    /// A parse of the file as it was before the header was read, as a parse in progress that the
+    /// page's waited for gives, has the header read again, then the file parsed as it is now: at
+    /// once, though it was written just now, as the page knows the header the parse read
+    #[test]
+    fn test_a_parse_of_the_file_before_it_changed_is_made_again() {
+        let now = Instant::now();
+        let mut details = analyzed(match_demo(Vec::new()), GameSummary::default());
+        let other = another_recording(SystemTime::now());
+        let reloads = read_again(&mut details, Arc::clone(&other), now);
+        assert!(analyzes_again(&reloads));
+
+        let rereads = details.reply(
+            Reply::Details {
+                generation: parse_generation_of(&reloads),
+                result: parse(GameSummary::default()),
+            },
+            now,
+        );
+        assert!(matches!(
+            rereads.as_slice(),
+            [Command::Request(Request::Demo { .. })]
+        ));
+        let reloads = details.reply(
+            Reply::Demo {
+                generation: generation_of(&rereads),
+                result: Ok(Arc::clone(&other)),
+            },
+            now,
+        );
+        assert!(analyzes_again(&reloads));
+
+        let parsed = details.reply(
+            Reply::Details {
+                generation: parse_generation_of(&reloads),
+                result: Ok((Arc::new(GameSummary::default()), other.stamp)),
+            },
+            now,
+        );
+        assert_eq!(parsed, []);
+        assert_eq!(details.next_deadline(), None);
+    }
+
+    /// Another recording at the path, as one TF2 recorded over the demo, which it leaves without
+    /// a header to read until it's done, is parsed at once, though it's longer and was written
+    /// just now
+    #[test]
+    fn test_a_demo_recorded_over_is_analyzed_once_done() {
+        let now = Instant::now();
+        let mut details = analyzed(match_demo(Vec::new()), with_players(3, &[2, 3]));
+        details.update(Msg::Player(2_u16.into()), &context(), now);
+
+        assert_eq!(read_fails(&mut details), []);
+        let reloads = read_again(&mut details, another_recording(SystemTime::now()), now);
+        assert!(analyzes_again(&reloads));
+        assert_eq!(details.player(), None);
+        assert_eq!(details.next_deadline(), None);
+    }
+
+    /// A parse that failed before the header arrived is taken to be of the file the header finds,
+    /// rather than made again once it arrives, until the file changes
+    #[test]
+    fn test_a_parse_that_failed_before_the_header_is_of_its_file() {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        details.reply(
+            Reply::Details {
+                generation: parse_generation(&commands),
+                result: Err("damaged".into()),
+            },
+            now,
+        );
+        let read = details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Ok(match_demo(Vec::new())),
+            },
+            now,
+        );
+        assert_eq!(read, []);
+        assert_eq!(read_again(&mut details, match_demo(Vec::new()), now), []);
+
+        assert!(analyzes_again(&rerecord(&mut details)));
+    }
+
+    /// ... but one where the header couldn't be read either is of no file the page knows, so it's
+    /// made again once one can be
+    #[test]
+    fn test_a_parse_that_failed_before_an_unread_header_is_made_again() {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        let unread = || "failed to fill whole buffer".to_owned();
+        details.reply(
+            Reply::Details {
+                generation: parse_generation(&commands),
+                result: Err(unread()),
+            },
+            now,
+        );
+        details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Err(unread()),
+            },
+            now,
+        );
+
+        assert!(analyzes_again(&read_again(
+            &mut details,
+            match_demo(Vec::new()),
+            now
+        )));
+    }
+
+    /// A parse that read more of a demo than the header shown, as TF2 records it, reads the header
+    /// again, and goes on showing while the file only grows
+    #[test]
+    fn test_a_parse_of_more_than_the_header_shows_reads_it_again() {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Ok(recording(1000)),
+            },
+            now,
+        );
+        let rereads = details.reply(
+            Reply::Details {
+                generation: parse_generation(&commands),
+                result: Ok((Arc::new(GameSummary::default()), recording(2000).stamp)),
+            },
+            now,
+        );
+        assert!(matches!(
+            rereads.as_slice(),
+            [Command::Request(Request::Demo { .. })]
+        ));
+        let read = details.reply(
+            Reply::Demo {
+                generation: generation_of(&rereads),
+                result: Ok(recording(3000)),
+            },
+            now,
+        );
+        assert_eq!(read, []);
+        assert!(details.summary().is_some());
+    }
+
+    /// A demo still being written, as a copy, isn't parsed at every scan: while it only grows under
+    /// the same header, and was written to within the last minute, the page keeps what it shows,
+    /// the players picked too, and reads the header again once the file has been left alone that
+    /// long
+    #[test]
+    fn test_a_demo_being_written_is_analyzed_once_it_settles() {
+        let now = Instant::now();
+        let mut details = analyzed(recording(1000), with_players(3, &[2, 3]));
+        details.update(Msg::Player(2_u16.into()), &context(), now);
+        details.update(Msg::TimelinePlayers(vec![2_u16.into()]), &context(), now);
+        assert_eq!(details.next_deadline(), None);
+
+        for size in [2000, 3000] {
+            assert_eq!(read_again(&mut details, recording(size), now), []);
+        }
+        assert!(details.summary().is_some_and(Result::is_ok));
+        assert!(details.plays().is_some());
+        assert_eq!(details.player(), Some(2_u16.into()));
+        assert_eq!(details.filter().players, [UserId::from(2_u16)]);
+
+        let settles = details.next_deadline().expect("a deadline");
+        assert!(settles > now + Duration::from_secs(55), "{settles:?}");
+        let before = settles.checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(details.tick(before), []);
+        assert!(matches!(
+            details.tick(settles).as_slice(),
+            [Command::Request(Request::Demo { .. })]
+        ));
+        assert_eq!(details.next_deadline(), None);
+    }
+
+    /// ... but one that got shorter is written anew: its parse and play stats load at once
+    #[test]
+    fn test_a_demo_written_anew_is_analyzed_at_once() {
+        let now = Instant::now();
+        let mut details = analyzed(recording(5000), GameSummary::default());
+
+        assert!(analyzes_again(&read_again(
+            &mut details,
+            recording(1000),
+            now
+        )));
+        assert_eq!(details.next_deadline(), None);
     }
 
     #[test]
@@ -2092,6 +2712,7 @@ mod tests {
         )
     }
 
+    /// The page stays, by the new path, with what it loaded
     #[test]
     fn test_a_rename_keeps_the_page() {
         let mut details = loaded(Vec::new());
@@ -2099,7 +2720,7 @@ mod tests {
         details.reply(
             Reply::Details {
                 generation: 1,
-                result: Err("not a demo".into()),
+                result: parse(GameSummary::default()),
             },
             now,
         );
@@ -2164,6 +2785,52 @@ mod tests {
                 result: Err(gone()),
             },
             now,
+        );
+        assert!(details.summary().is_none());
+        assert!(details.plays().is_none());
+    }
+
+    /// ... and so is what failed, showing as loading meanwhile: the load may have opened the old
+    /// path once the file had gone from it, and failed before the rename's reply came
+    #[test]
+    fn test_a_rename_reloads_what_failed() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+        let gone = || "No such file or directory".to_owned();
+        details.reply(
+            Reply::Details {
+                generation: 1,
+                result: Err(gone()),
+            },
+            now,
+        );
+        details.reply(
+            Reply::PlayStats {
+                generation: 1,
+                result: Err(gone()),
+            },
+            now,
+        );
+
+        let commands = rename(&mut details);
+
+        let path = String::from("/demos/final.dem");
+        assert_eq!(
+            commands,
+            [
+                Command::Request(Request::Demo {
+                    generation: 2,
+                    path: path.clone()
+                }),
+                Command::Request(Request::Details {
+                    generation: 2,
+                    path: path.clone()
+                }),
+                Command::Request(Request::PlayStats {
+                    generation: 2,
+                    path
+                }),
+            ]
         );
         assert!(details.summary().is_none());
         assert!(details.plays().is_none());
@@ -2257,7 +2924,7 @@ mod tests {
         details.reply(
             Reply::Details {
                 generation: parse_generation(&commands),
-                result: Ok(Arc::new(summary)),
+                result: parse(summary),
             },
             now,
         );
@@ -2322,7 +2989,7 @@ mod tests {
                 },
                 Reply::Details {
                     generation: parse_generation(&commands),
-                    result: Ok(Arc::new(GameSummary::default())),
+                    result: parse(GameSummary::default()),
                 },
             ] {
                 details.reply(reply, now);
@@ -2342,10 +3009,7 @@ mod tests {
 
         let now = Instant::now();
         let failures: [(Result<_, String>, Result<_, String>); 2] = [
-            (
-                Err("unreadable".into()),
-                Ok(Arc::new(GameSummary::default())),
-            ),
+            (Err("unreadable".into()), parse(GameSummary::default())),
             (Ok(match_demo(Vec::new())), Err("damaged".into())),
         ];
         for (demo, summary) in failures {
@@ -2415,7 +3079,7 @@ mod tests {
             details.reply(
                 Reply::Details {
                     generation: parse_generation(&commands),
-                    result: Ok(Arc::clone(&summary)),
+                    result: parse(Arc::clone(&summary)),
                 },
                 now,
             );
@@ -2487,7 +3151,7 @@ mod tests {
         details.reply(
             Reply::Details {
                 generation: parse_generation(&commands),
-                result: Ok(Arc::new(summary)),
+                result: parse(summary),
             },
             now,
         );
@@ -2528,7 +3192,9 @@ mod tests {
             analyzer::{GameSummary, HighlightEvent},
         };
 
-        use super::{Details, DetailsDialog, Msg, PATH, bookmark, loaded, parse_generation};
+        use super::{
+            Details, DetailsDialog, Msg, PATH, bookmark, loaded, parse, parse_generation, rerecord,
+        };
         use crate::{
             clip::{ClipResolution, ClipState, ClipStatus},
             rcon_monitor::RconStatus,
@@ -2573,7 +3239,7 @@ mod tests {
             details.reply(
                 Reply::Details {
                     generation,
-                    result: Ok(Arc::new(summary)),
+                    result: parse(summary),
                 },
                 Instant::now(),
             );
@@ -2755,6 +3421,24 @@ mod tests {
                 assert_eq!(details.reply(Reply::ClipStarted(reply), now), []);
                 assert!(details.dialog().is_none());
             }
+        }
+
+        /// Another recording at the path closes the dialog, whose ticks and players to follow
+        /// were the old parse's, but for one whose recording is starting
+        #[test]
+        fn test_another_recording_closes_the_dialog() {
+            let now = Instant::now();
+            let context = connected();
+            let mut details = parsed();
+            details.update(Msg::RecordClip(None), &context, now);
+            rerecord(&mut details);
+            assert!(details.dialog().is_none());
+
+            let mut details = parsed();
+            details.update(Msg::RecordClip(None), &context, now);
+            details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now);
+            rerecord(&mut details);
+            assert!(clip_dialog(&details).starting());
         }
 
         /// The dialog opens at the size last picked, and remembers each one picked, which the

@@ -987,7 +987,10 @@ fn test_what_the_players_did_and_said() {
 mod found_highlights {
     //! What the details view's timeline shows of a search: the highlights it found
 
-    use std::collections::HashMap;
+    use std::{
+        collections::HashMap,
+        time::{Duration, UNIX_EPOCH},
+    };
 
     use super::super::{
         Folder, Listing, ParsedPlayers, found_highlights, found_players,
@@ -995,7 +998,7 @@ mod found_highlights {
     };
     use crate::{
         demo::{
-            Demo,
+            Demo, FileStamp,
             analyzer::{GameSummary, Highlight, HighlightEvent, PlayerSummary, UserId},
         },
         search::Query,
@@ -1061,6 +1064,10 @@ mod found_highlights {
             playback_time: 600.0,
             num_ticks: 40_000,
             is_stv: false,
+            stamp: FileStamp {
+                modified_time: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                file_size: 1000,
+            },
         }
     }
 

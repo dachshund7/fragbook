@@ -70,8 +70,12 @@ struct Budget {
 
 impl Budget {
     /// `node` for each of `takers`: copies, and `node` itself for one, or [`Node::All`] for the
-    /// others once the copies would take more than is left
+    /// others once the copies would take more than is left. [`Node::All`], no attributes at all,
+    /// costs nothing, however many identities take it.
     fn share(&mut self, node: Node, takers: usize) -> Vec<Node> {
+        if node == Node::All {
+            return vec![Node::All; takers];
+        }
         let copies = match takers {
             0 => return Vec::new(),
             1 => return vec![node],
@@ -510,6 +514,10 @@ mod tests {
         ] {
             assert!(!too_complex(&query), "{query}");
         }
+        // Players without attributes, however many, as they copy nothing
+        let players: Vec<_> = (0..5000).map(|n| format!("player:p{n}")).collect();
+        assert!(!too_complex(&players.join(" OR ")), "OR");
+        assert!(!too_complex(&players.join(" ")), "AND");
     }
 
     #[test]

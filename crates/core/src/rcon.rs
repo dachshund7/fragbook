@@ -10,8 +10,10 @@
 use std::{io, time::Duration};
 
 /// Where TF2 listens for RCON with the launch options the RCON setup page gives
-/// (`-usercon … +hostport 27969`)
-const ADDRESS: &str = "localhost:27969";
+/// (`-usercon … +hostport 27969`), over IPv4 only. Not `localhost`, which is `::1` too: a
+/// connection fails with the error of the last address it tried, and where IPv6 is off, that's
+/// `::1`'s `AddrNotAvailable` after 127.0.0.1's refusal, which alone tells that TF2 is closed.
+const ADDRESS: &str = "127.0.0.1:27969";
 
 /// How long TF2 gets to answer a command. It serves RCON from its main thread, so a map or demo
 /// it's loading delays the answer for as long as the load takes; this only stops a game that
@@ -27,8 +29,11 @@ pub enum Error {
     #[error("TF2 refused the password")]
     WrongPassword,
     /// TF2 took the connection but closed it before answering the login, as it does from an
-    /// address it banned after failed logins
-    #[error("TF2 closed the connection before answering the login")]
+    /// address it banned after failed logins. The message says how to lift the ban.
+    #[error(
+        "TF2 blocks RCON from this computer after failed logins. Restart TF2, or enter removeip \
+         127.0.0.1 in its console."
+    )]
     Blocked,
     /// TF2 isn't listening, or closed the connection
     #[error(transparent)]

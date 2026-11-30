@@ -10,7 +10,7 @@
 use std::{fmt, sync::Arc};
 
 use fragbook_core::{
-    demo::{Demo, analyzer::GameSummary},
+    demo::{Demo, FileStamp, analyzer::GameSummary},
     plays::{PlayMethod, PlayStats},
     search::Query,
 };
@@ -160,9 +160,10 @@ pub enum Reply {
         generation: u64,
         result: Result<Arc<Demo>, String>,
     },
+    /// The parse, with the stamp of the file it's of
     Details {
         generation: u64,
-        result: Result<Arc<GameSummary>, String>,
+        result: Result<(Arc<GameSummary>, FileStamp), String>,
     },
     KnownTags(Vec<String>),
     TagsSet {
@@ -470,9 +471,9 @@ impl Request {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::UNIX_EPOCH};
 
-    use fragbook_core::demo::analyzer::GameSummary;
+    use fragbook_core::demo::{FileStamp, analyzer::GameSummary};
 
     use super::Reply;
     use crate::{
@@ -497,7 +498,13 @@ mod tests {
         );
         let details = Reply::Details {
             generation: 1,
-            result: Ok(Arc::new(GameSummary::default())),
+            result: Ok((
+                Arc::new(GameSummary::default()),
+                FileStamp {
+                    modified_time: UNIX_EPOCH,
+                    file_size: 0,
+                },
+            )),
         };
         assert_eq!(
             format!("{details:?}"),

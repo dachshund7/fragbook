@@ -27,7 +27,7 @@ use crate::{
     images::{Images, ThemedTexture},
     pickers,
     players_tab::{Players, PlayersTab},
-    rendering::Rendering,
+    rendering::{Rendering, set_tooltip},
     timeline_tab::{Timeline, TimelineTab},
 };
 
@@ -451,11 +451,7 @@ impl DetailsView {
             imp.clip_label.set_label(&text);
         }
         imp.clip_hint.set_visible(status.hint().is_some());
-        // Setting a tooltip queries the pointer, a round trip to the X server, and every message
-        // renders
-        if imp.clip_hint.tooltip_text().as_deref() != status.hint() {
-            imp.clip_hint.set_tooltip_text(status.hint());
-        }
+        set_tooltip(&*imp.clip_hint, status.hint());
     }
 
     fn set_actions_enabled(&self, names: &[&str], enabled: bool) {
@@ -602,7 +598,7 @@ impl DetailsView {
         if self.played_value.label() != text {
             self.played_value.set_label(&text);
         }
-        self.played_value.set_tooltip_text(tooltip);
+        set_tooltip(&self.played_value, tooltip);
     }
 
     fn render_play(&self, details: &Details, context: &Context) {
@@ -626,8 +622,7 @@ impl DetailsView {
         });
         imp.play
             .set_sensitive(button.is_enabled(preferred, connected));
-        imp.play
-            .set_tooltip_text(preferred.unavailable_reason(rcon));
+        set_tooltip(&*imp.play, preferred.unavailable_reason(rcon));
         // Gray while the option can't run, as DemoMan's, rather than a faded blue; the menu
         // beside it stays blue, as its option can
         if preferred.is_available(connected) {

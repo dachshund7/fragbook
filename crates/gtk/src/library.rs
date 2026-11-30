@@ -48,6 +48,7 @@ use crate::{
     header::HeaderEnd,
     images::Images,
     pickers::PickerButton,
+    rendering::set_tooltip,
     search::{self, Search},
 };
 
@@ -800,7 +801,7 @@ impl LibraryView {
         let unanalyzed = list.unanalyzed_text(context);
         imp.unanalyzed
             .set_label(unanalyzed.as_deref().unwrap_or_default());
-        imp.unanalyzed.set_tooltip_text(unanalyzed.as_deref());
+        set_tooltip(&*imp.unanalyzed, unanalyzed.as_deref());
         imp.unanalyzed.set_visible(unanalyzed.is_some());
 
         if list.selection().all_selected() {

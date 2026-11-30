@@ -250,8 +250,10 @@ impl Watcher {
                 return Err(Error::SizeChanged);
             }
         } else {
-            // Room for the frames that wait and the one TF2 writes, now that their size is known
-            if free_space(&self.session).is_some_and(|free| free < u64::from(STOP_AT + 2) * len) {
+            // Room for the frames that wait and the one TF2 writes, now that their size is known:
+            // the header's, as the file may not be whole yet
+            let needed = u64::from(STOP_AT + 2) * header.file_len();
+            if free_space(&self.session).is_some_and(|free| free < needed) {
                 return Err(Error::NoRoom);
             }
             state.header = Some(header);

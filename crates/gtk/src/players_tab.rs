@@ -81,8 +81,9 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 
-/// What the tab shows: a parse, a player and a scoreboard
-type Shown = (*const GameSummary, Option<UserId>, ScoreboardTab);
+/// What the tab shows: a parse, a player and a scoreboard. The parse is held, not only its
+/// address, which a parse loaded again could have once this one was freed.
+type Shown = (Arc<GameSummary>, Option<UserId>, ScoreboardTab);
 
 pub struct Players {
     tab: PlayersTab,
@@ -142,12 +143,17 @@ impl Players {
         images: &Images,
         send: &Rc<dyn Fn(Msg)>,
     ) {
-        let shown = (Arc::as_ptr(summary), details.player(), details.scoreboard());
-        if self.shown == Some(shown) {
-            return;
-        }
-        let summary_changed = self.shown.is_none_or(|(pointer, ..)| pointer != shown.0);
-        self.shown = Some(shown);
+        let (player, scoreboard) = (details.player(), details.scoreboard());
+        let summary_changed = match &self.shown {
+            Some((shown, shown_player, shown_scoreboard)) if Arc::ptr_eq(shown, summary) => {
+                if (*shown_player, *shown_scoreboard) == (player, scoreboard) {
+                    return;
+                }
+                false
+            }
+            _ => true,
+        };
+        self.shown = Some((Arc::clone(summary), player, scoreboard));
 
         if summary.players.is_empty() {
             self.stack.set_visible_child(&self.empty);

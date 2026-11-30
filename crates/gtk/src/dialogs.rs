@@ -339,7 +339,8 @@ pub struct TagEachView {
     content: gtk::Box,
     send: Rc<dyn Fn(dialogs::Msg)>,
     shown: Option<TagOptions>,
-    failures_shown: bool,
+    /// Apply's handler, until the failures show and the button closes the dialog
+    confirm: Option<gtk::glib::SignalHandlerId>,
 }
 
 impl TagEachView {
@@ -380,7 +381,7 @@ impl TagEachView {
             .use_underline(true)
             .css_classes(["suggested-action"])
             .build();
-        apply.connect_clicked({
+        let confirm = apply.connect_clicked({
             let send = Rc::clone(send);
             move |_button| send(dialogs::Msg::Confirm)
         });
@@ -409,7 +410,7 @@ impl TagEachView {
             content,
             send: Rc::clone(send),
             shown: None,
-            failures_shown: false,
+            confirm: Some(confirm),
         }
     }
 
@@ -417,18 +418,20 @@ impl TagEachView {
         self.apply.set_sensitive(!busy);
 
         if let Some((heading, failures)) = tag.failures() {
-            if !self.failures_shown {
+            if let Some(confirm) = self.confirm.take() {
                 while let Some(child) = self.content.first_child() {
                     self.content.remove(&child);
                 }
                 show_failures(&self.dialog, &self.content, &heading, failures);
-                self.apply.set_label("_Close");
-                self.apply.set_sensitive(true);
+                // Only closing, rather than also sending a Confirm, which the model ignores now
+                self.apply.disconnect(confirm);
                 self.apply.connect_clicked({
                     let send = Rc::clone(&self.send);
                     move |_button| send(dialogs::Msg::Close)
                 });
-                self.failures_shown = true;
+                self.apply.set_label("_Close");
+                self.apply.remove_css_class("suggested-action");
+                self.apply.set_sensitive(true);
             }
             return;
         }

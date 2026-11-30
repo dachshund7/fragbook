@@ -476,10 +476,10 @@ mod tests {
         assert!(!json_path(&path).exists());
     }
 
-    /// A linked JSON file goes as a link, even one that leads nowhere, and a folder named as one is
-    /// no JSON file
+    /// A linked JSON file goes as a link, even one that leads nowhere
+    #[cfg(unix)]
     #[test]
-    fn test_delete_takes_links_but_not_folders() {
+    fn test_delete_takes_links() {
         let dir = tempfile::tempdir().unwrap();
         let mut cache = DemoMetadataCache::new();
         let target = dir.path().join("target.json");
@@ -495,7 +495,13 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("nowhere.json"), json_path(&dangling)).unwrap();
         cache.delete(&dangling, false).unwrap();
         assert!(fs::symlink_metadata(json_path(&dangling)).is_err());
+    }
 
+    /// A folder named as a demo's JSON file is no JSON file
+    #[test]
+    fn test_delete_leaves_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = DemoMetadataCache::new();
         let folder = demo(&dir, "folder.dem");
         fs::create_dir(json_path(&folder)).unwrap();
         cache.delete(&folder, false).unwrap();

@@ -60,7 +60,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 17;
+pub(crate) const ANALYZER_VERSION: u32 = 18;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -1155,6 +1155,9 @@ impl Players {
             player.user_id = user_id;
             player.entity_id = entity_id;
             player.life_state = PlayerLifeState::Death;
+            // A life the leaving didn't end, as neither a `player_disconnect` nor the player
+            // resource said so, isn't counted on through the time they were gone
+            player.last_spawn_tick = None;
             player.connected = true;
             player.present_this_round = true;
             // The server counts the new connection's stats from 0
@@ -2183,8 +2186,13 @@ impl GameDetailsAnalyzer {
             };
 
             match field {
-                // Where the demo has no `player_disconnect` for the player
-                ResourceProp::Connected if value == 0 => player.forget_charge(),
+                // Where the demo has no `player_disconnect` for the player: the life they were in
+                // ends as they leave, rather than at the round's end, or at their next spawn
+                // after a reconnect, which would count the time they were gone
+                ResourceProp::Connected if value == 0 => {
+                    player.handle_life_end(self.teams_switched, tick);
+                    player.forget_charge();
+                }
                 ResourceProp::UserId | ResourceProp::Connected => {}
                 // In percent. Only servers in tournament mode send it, matchmaking included
                 // (`CTFPlayerResource::UpdatePlayerData`), and 0 everywhere else. So it's taken
@@ -4234,53 +4242,74 @@ fn test_resource_ubers() {
     );
 }
 
+/// Has `analyzer` read the player resource's `fields` of `slots`, as `(table, field)`
+#[cfg(test)]
+fn resource_fields(
+    analyzer: &mut GameDetailsAnalyzer,
+    slots: &[u32],
+    fields: &[(&str, ResourceProp)],
+) {
+    for &slot in slots {
+        for &(table, field) in fields {
+            analyzer
+                .resource_props
+                .insert(resource_prop(table, slot), (field, EntityId::from(slot)));
+        }
+    }
+}
+
+#[cfg(test)]
+fn resource_prop(table: &str, slot: u32) -> SendPropIdentifier {
+    SendPropIdentifier::new(table, &format!("{slot:03}"))
+}
+
+/// An update of the player resource at `tick`, of the values `(table, slot, value)`, whose
+/// fields [`resource_fields`] registered
+#[cfg(test)]
+fn update_resource(analyzer: &mut GameDetailsAnalyzer, tick: u32, props: &[(&str, u32, i64)]) {
+    use tf_demo_parser::demo::message::packetentities::BaselineIndex;
+
+    analyzer.demo_tick = DemoTick::from(tick);
+    let props = props
+        .iter()
+        .map(|&(table, slot, value)| SendProp {
+            index: 0,
+            identifier: resource_prop(table, slot),
+            value: SendPropValue::Integer(value),
+        })
+        .collect();
+    analyzer.handle_player_resource(
+        &PacketEntity {
+            server_class: ClassId::from(0),
+            entity_index: EntityId::from(40u32),
+            props,
+            in_pvs: true,
+            update_type: UpdateType::Delta,
+            serial_number: 0,
+            delay: None,
+            delta: None,
+            baseline_index: BaselineIndex::default(),
+        },
+        &ParserState::new(24, |_| true, false),
+    );
+}
+
 /// A medic leaving is no uber: the player resource keeps their slot until someone takes it, and
 /// their charge falls to 0 there, which would read as a Vaccinator's last chunk, whether the update
 /// saying they left comes with it or their disconnect before it
 #[test]
 fn test_a_medic_leaving_is_no_uber() {
-    use tf_demo_parser::demo::message::packetentities::BaselineIndex;
-
     let mut analyzer = analyzer_with_players(&[2, 3, 4]);
-    let identifier = |table: &str, slot: u32| SendPropIdentifier::new(table, &format!("{slot:03}"));
-    for slot in [2, 3, 4] {
-        for (table, field) in [
+    resource_fields(
+        &mut analyzer,
+        &[2, 3, 4],
+        &[
             ("m_iChargeLevel", ResourceProp::ChargeLevel),
             ("m_bConnected", ResourceProp::Connected),
-        ] {
-            analyzer
-                .resource_props
-                .insert(identifier(table, slot), (field, EntityId::from(slot)));
-        }
-    }
-    let parser_state = ParserState::new(24, |_| true, false);
-    let update = |analyzer: &mut GameDetailsAnalyzer, tick: u32, props: &[(&str, u32, i64)]| {
-        analyzer.demo_tick = DemoTick::from(tick);
-        let props = props
-            .iter()
-            .map(|&(table, slot, value)| SendProp {
-                index: 0,
-                identifier: identifier(table, slot),
-                value: SendPropValue::Integer(value),
-            })
-            .collect();
-        analyzer.handle_player_resource(
-            &PacketEntity {
-                server_class: ClassId::from(0),
-                entity_index: EntityId::from(40u32),
-                props,
-                in_pvs: true,
-                update_type: UpdateType::Delta,
-                serial_number: 0,
-                delay: None,
-                delta: None,
-                baseline_index: BaselineIndex::default(),
-            },
-            &parser_state,
-        );
-    };
+        ],
+    );
 
-    update(
+    update_resource(
         &mut analyzer,
         1000,
         &[
@@ -4290,7 +4319,7 @@ fn test_a_medic_leaving_is_no_uber() {
         ],
     );
     // Medic 2 leaves as medic 4 deploys a chunk
-    update(
+    update_resource(
         &mut analyzer,
         2000,
         &[
@@ -4303,10 +4332,62 @@ fn test_a_medic_leaving_is_no_uber() {
     analyzer
         .players
         .player_leave(false, UserId::from(3u16), DemoTick::from(3000));
-    update(&mut analyzer, 3005, &[("m_iChargeLevel", 3, 0)]);
+    update_resource(&mut analyzer, 3005, &[("m_iChargeLevel", 3, 0)]);
 
-    let summary = analyzer.into_output(&parser_state);
+    let summary = analyzer.into_output(&ParserState::new(24, |_| true, false));
     assert_eq!(uber_ticks(&summary), [2000]);
+}
+
+/// A player who leaves without a `player_disconnect` ends their life as the player resource says
+/// they left, and one who connects again doesn't carry a life on through the time they were gone
+#[test]
+fn test_playtime_of_a_reconnect_without_a_disconnect() {
+    const SCOUT: u16 = 1;
+    const BLUE: u16 = 3;
+
+    fn spawn(analyzer: &mut GameDetailsAnalyzer, tick: u32, user_id: u16) {
+        analyzer.demo_tick = DemoTick::from(tick);
+        analyzer.handle_game_event(&GameEvent::PlayerSpawn(PlayerSpawnEvent {
+            user_id,
+            team: BLUE,
+            class: SCOUT,
+        }));
+    }
+    /// User `user_id` of the account of user 2, in slot 2
+    fn connect(analyzer: &mut GameDetailsAnalyzer, user_id: u16) {
+        let mut info = user_info("leaver", user_id, 2);
+        info.player_info.steam_id = "[U:1:2]".into();
+        analyzer.players.insert_or_update_player(info);
+    }
+
+    let mut analyzer = analyzer_with_players(&[2]);
+    resource_fields(
+        &mut analyzer,
+        &[2],
+        &[
+            ("m_iUserID", ResourceProp::UserId),
+            ("m_bConnected", ResourceProp::Connected),
+        ],
+    );
+    update_resource(&mut analyzer, 0, &[("m_iUserID", 2, 2)]);
+    spawn(&mut analyzer, 0, 2);
+    // Gone at 1000, back at 1200, spawned at 1500
+    update_resource(&mut analyzer, 1000, &[("m_bConnected", 2, 0)]);
+    connect(&mut analyzer, 7);
+    update_resource(
+        &mut analyzer,
+        1200,
+        &[("m_iUserID", 2, 7), ("m_bConnected", 2, 1)],
+    );
+    spawn(&mut analyzer, 1500, 7);
+    // Gone again and back, of which nothing said they left
+    connect(&mut analyzer, 8);
+    spawn(&mut analyzer, 3000, 8);
+    analyzer.players.end_lives(false, DemoTick::from(3500));
+
+    let player = analyzer.players.get(UserId::from(8u16)).unwrap();
+    assert_eq!(player.time_on_class[Class::Scout], 1000 + 500);
+    assert_eq!(player.time_on_team[Team::Blue], 1000 + 500);
 }
 
 /// The ticks of the ubers in the summary's highlights

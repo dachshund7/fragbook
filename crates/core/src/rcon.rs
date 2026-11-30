@@ -33,8 +33,22 @@ pub enum Error {
     /// TF2 isn't listening, or closed the connection
     #[error(transparent)]
     Rcon(::rcon::Error),
-    #[error("TF2 didn't answer within {} s", TIMEOUT.as_secs())]
-    Timeout,
+    /// TF2 didn't answer within this long
+    #[error("TF2 didn't answer within {} s", .0.as_secs())]
+    Timeout(Duration),
+}
+
+impl Error {
+    /// Whether nothing listens for RCON, as when TF2 is closed: the connection was refused. On
+    /// this machine that comes at once, so a connection that times out or fails otherwise says
+    /// nothing of whether TF2 runs.
+    #[must_use]
+    pub fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Rcon(::rcon::Error::Io(error)) if error.kind() == io::ErrorKind::ConnectionRefused
+        )
+    }
 }
 
 /// Sends `command` to TF2 on a new connection, logged in with `password`, and returns TF2's
@@ -55,19 +69,19 @@ pub async fn send_command(command: &str, password: &str) -> Result<String, Error
 
     tokio::time::timeout(TIMEOUT, send)
         .await
-        .map_err(|_elapsed| Error::Timeout)?
+        .map_err(|_elapsed| Error::Timeout(TIMEOUT))?
 }
 
 /// Connects to TF2's RCON without logging in, and closes the connection: whether TF2 is
 /// running with RCON open
 ///
 /// # Errors
-/// Why it isn't, as when nothing listens
+/// Why it isn't, as when nothing listens ([`Error::is_refused`]), or why that couldn't be told
 pub async fn is_listening() -> Result<(), Error> {
     match tokio::time::timeout(LISTENING_TIMEOUT, tokio::net::TcpStream::connect(ADDRESS)).await {
         Ok(Ok(_connection)) => Ok(()),
         Ok(Err(error)) => Err(Error::Rcon(::rcon::Error::Io(error))),
-        Err(_elapsed) => Err(Error::Timeout),
+        Err(_elapsed) => Err(Error::Timeout(LISTENING_TIMEOUT)),
     }
 }
 
@@ -93,7 +107,7 @@ fn login_error(error: ::rcon::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::{io, time::Duration};
 
     use super::{Error, login_error};
 
@@ -113,5 +127,24 @@ mod tests {
             login_error(io_error(io::ErrorKind::ConnectionRefused)),
             Error::Rcon(_)
         ));
+    }
+
+    /// Only a refused connection says nothing listens
+    #[test]
+    fn test_refused() {
+        let io_error = |kind| Error::Rcon(::rcon::Error::Io(io::Error::from(kind)));
+
+        assert!(io_error(io::ErrorKind::ConnectionRefused).is_refused());
+        assert!(!io_error(io::ErrorKind::TimedOut).is_refused());
+        assert!(!Error::Timeout(Duration::from_secs(5)).is_refused());
+        assert!(!Error::WrongPassword.is_refused());
+    }
+
+    #[test]
+    fn test_a_timeout_says_how_long() {
+        assert_eq!(
+            Error::Timeout(Duration::from_secs(5)).to_string(),
+            "TF2 didn't answer within 5 s"
+        );
     }
 }

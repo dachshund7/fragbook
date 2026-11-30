@@ -132,8 +132,9 @@ Linux and GNOME.
   20 seconds in, until TF2 restarted, even once the password was right, and for every other
   tool using RCON too. The launch options Set Up RCON gives now exempt your computer
   (`+sv_rcon_whitelist_address 127.0.0.1`): copy them into TF2's again. With the launch options
-  set up before, Fragbook tries a password TF2 refused once, and again when it changes or TF2
-  restarts, and when TF2 has blocked it, it says how to lift that
+  set up before, Fragbook tries a password TF2 refused once, and again when TF2 restarts, or once
+  Set Up RCON's Test gets in with it, as after setting it in TF2's console, and when TF2 has
+  blocked it, it says how to lift that
 
 ### Removed
 

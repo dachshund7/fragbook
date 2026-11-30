@@ -487,7 +487,8 @@ impl App {
             Page::Library(library) => library.scanned(now),
             // A scan follows the files' changes, whoever made them, as TF2 adding a bookmark or
             // another window a tag: the details read their demo again, which the cache of the
-            // headers answers at once while its files are as they were
+            // headers answers at once while its files are as they were, and its parse and plays
+            // once it's another recording
             Page::Details(details) => details.demos_changed(),
             Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
         });
@@ -712,7 +713,8 @@ pub(crate) fn settings_not_saved(error: &str) -> UiEffect {
 /// The path of the demo the app was opened with, as the library has it and TF2 can play it: a
 /// relative one, as from a terminal, goes by the directory the app started in, where TF2 would
 /// look in its own, and its `.` and `..` are taken out, as the library's paths have none, unless
-/// that names another file, as `link/..` does where `link` is a linked folder
+/// that names another file, as `link/..` does where `link` is a linked folder. A path the
+/// directory makes that isn't Unicode is left as it was given.
 fn opened_path(file: String) -> String {
     let Ok(absolute) = std::path::absolute(&file) else {
         return file;
@@ -728,20 +730,24 @@ fn opened_path(file: String) -> String {
             component => normal.push(component),
         }
     }
-    let same_file = || {
-        matches!(
-            (fs::canonicalize(&normal), fs::canonicalize(&absolute)),
-            (Ok(normal), Ok(absolute)) if normal == absolute
-        )
+    // The same name in the same folder, which is what a rename, a delete and the sidecar go by:
+    // the files alone would be the same where the simpler path is a link to the one opened
+    let same_entry = || match (normal.parent(), absolute.parent()) {
+        (Some(normal_folder), Some(folder)) if normal.file_name() == absolute.file_name() => {
+            matches!(
+                (fs::canonicalize(normal_folder), fs::canonicalize(folder)),
+                (Ok(normal_folder), Ok(folder)) if normal_folder == folder
+            )
+        }
+        _ => false,
     };
 
-    if normal != absolute && same_file() {
+    let path = if normal != absolute && same_entry() {
         normal
     } else {
         absolute
-    }
-    .to_string_lossy()
-    .into_owned()
+    };
+    path.into_os_string().into_string().unwrap_or(file)
 }
 
 #[cfg(test)]
@@ -869,10 +875,32 @@ pub(crate) mod tests {
         assert_eq!(super::opened_path(opened.clone()), opened);
     }
 
+    /// Even where the path without them links to the file opened: a delete would take the link,
+    /// and the tags would be the link's sidecar's
+    #[cfg(unix)]
+    #[test]
+    fn test_a_file_keeps_dots_where_a_link_leads_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("deep/er")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("deep/er"), dir.path().join("link")).unwrap();
+        std::fs::write(dir.path().join("deep/a.dem"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("deep/a.dem"), dir.path().join("a.dem"))
+            .unwrap();
+
+        let opened = dir
+            .path()
+            .join("link/../a.dem")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(super::opened_path(opened.clone()), opened);
+    }
+
     #[test]
     fn test_a_scan_has_the_details_read_their_demo_again() {
         let now = Instant::now();
-        let (mut app, _effects) = App::new(context(), Some("/demos/a.dem".into()), None, now);
+        let demo = crate::tests::absolute("/demos/a.dem");
+        let (mut app, _effects) = App::new(context(), Some(demo.clone()), None, now);
         let details = match app.pages() {
             [_, (id, Page::Details(_))] => *id,
             _ => panic!("no details"),
@@ -884,7 +912,7 @@ pub(crate) mod tests {
             Effect::Request {
                 target: Target::Page(id),
                 request: Request::Demo { path, .. },
-            } if *id == details && path == "/demos/a.dem"
+            } if *id == details && *path == demo
         )));
     }
 

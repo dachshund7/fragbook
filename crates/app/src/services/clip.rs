@@ -1127,7 +1127,9 @@ mod linux {
                 }
             }
 
-            fn is_listening(&self) -> impl Future<Output = Result<(), String>> + Send {
+            fn is_listening(
+                &self,
+            ) -> impl Future<Output = Result<(), crate::rcon_monitor::Failure>> + Send {
                 std::future::ready(Ok(()))
             }
         }

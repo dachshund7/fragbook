@@ -833,10 +833,20 @@ impl Details {
                     (self.loaded_demo(), &result),
                     (Some(shown), Ok(read)) if Arc::ptr_eq(shown, read)
                 );
+                // Another recording, as TF2 finishing the one it made or making another of the
+                // name: the parse and the plays (which go by the content) are another demo's
+                let rerecorded = matches!(
+                    (self.loaded_demo(), &result),
+                    (Some(shown), Ok(read))
+                        if (shown.filesize, shown.birthtime) != (read.filesize, read.birthtime)
+                );
                 self.demo.value = Some(result);
                 // Read after the change, so the next one starts from what's on disk
                 if self.write == Write::Reloading {
                     self.write = Write::Idle;
+                }
+                if rerecorded {
+                    return self.load_analysis();
                 }
                 // The search may look at the header, as `client:me chat:gg` does
                 if self.search.is_some() && !unchanged {
@@ -975,10 +985,18 @@ impl Details {
 
     fn load_all(&mut self) -> Vec<Command> {
         let mut commands = self.load_demo();
+        commands.extend(self.load_analysis());
+
+        commands
+    }
+
+    /// Loads the parse and the play stats anew, showing them as loading meanwhile
+    fn load_analysis(&mut self) -> Vec<Command> {
         self.summary.value = None;
         self.parsed_players = None;
         self.search_texts = Vec::new();
-        commands.push(self.load_summary());
+        self.find();
+        let mut commands = vec![self.load_summary()];
         commands.extend(self.load_plays());
 
         commands
@@ -1872,6 +1890,59 @@ mod tests {
             details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now),
             []
         );
+    }
+
+    /// A scan that finds another recording at the path loads its parse and plays again, where one
+    /// that finds the file as it was reads only the header data
+    #[test]
+    fn test_a_rerecorded_demo_is_analyzed_again() {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Ok(match_demo(Vec::new())),
+            },
+            now,
+        );
+        details.reply(
+            Reply::Details {
+                generation: parse_generation(&commands),
+                result: Ok(Arc::new(GameSummary::default())),
+            },
+            now,
+        );
+
+        let commands = details.demos_changed();
+        let reloads = details.reply(
+            Reply::Demo {
+                generation: generation_of(&commands),
+                result: Ok(match_demo(Vec::new())),
+            },
+            now,
+        );
+        assert_eq!(reloads, []);
+        assert!(details.summary().is_some());
+
+        // TF2 recorded more of it
+        let commands = details.demos_changed();
+        let mut longer = Arc::unwrap_or_clone(match_demo(Vec::new()));
+        longer.filesize += 1000;
+        let reloads = details.reply(
+            Reply::Demo {
+                generation: generation_of(&commands),
+                result: Ok(Arc::new(longer)),
+            },
+            now,
+        );
+        assert!(matches!(
+            reloads.as_slice(),
+            [
+                Command::Request(Request::Details { .. }),
+                Command::Request(Request::PlayStats { .. })
+            ]
+        ));
+        assert!(details.summary().is_none());
     }
 
     #[test]

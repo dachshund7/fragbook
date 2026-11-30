@@ -45,7 +45,8 @@ static KILL_VALUES: LazyLock<Vec<(&'static str, String)>> = LazyLock::new(|| {
     // Beside the images in `crates/assets`, as `capture_points.json` is
     let icons = include_str!("../../assets/kill_icons.tsv")
         .lines()
-        .filter(|line| !line.starts_with('#'))
+        // As the assets' build script reads it
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(|line| line.split('\t').next());
     let mut values: Vec<(&'static str, String)> = Vec::new();
     for value in ["drop", "airshot"]
@@ -447,6 +448,16 @@ mod tests {
 
     use super::{KnownValues, MAX_SUGGESTIONS, Suggestion, begun, suggest};
     use crate::{tests::random_text, text};
+
+    /// Whatever lines `kill_icons.tsv` gains, as a blank one
+    #[test]
+    fn test_no_kill_value_is_empty() {
+        assert!(
+            super::KILL_VALUES
+                .iter()
+                .all(|(value, name)| !value.is_empty() && !name.is_empty())
+        );
+    }
 
     fn known() -> KnownValues {
         KnownValues::new(

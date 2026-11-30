@@ -14,6 +14,7 @@ use std::{
 };
 
 use super::{Error, proc};
+use crate::disk_cache::MAX_FILE_NAME;
 
 /// The link under `tf/` that `startmovie`'s prefix goes through
 pub const LINK_NAME: &str = "fragbook-clips";
@@ -286,14 +287,17 @@ pub fn temporary(output_dir: &Path, extension: &str) -> PathBuf {
     ))
 }
 
-/// The name of a clip of `stem` from `start`, the `n`th by that name
+/// The name of a clip of `stem` from `start`, the `n`th by that name, with `stem` cut short where
+/// the name would be longer than a file's can be, as a demo's can be as long itself
 #[must_use]
 pub fn output_name(stem: &str, start: u32, n: u32) -> String {
-    if n <= 1 {
-        format!("{stem}-{start}.mp4")
+    let suffix = if n <= 1 {
+        format!("-{start}.mp4")
     } else {
-        format!("{stem}-{start} ({n}).mp4")
-    }
+        format!("-{start} ({n}).mp4")
+    };
+    let end = stem.floor_char_boundary(MAX_FILE_NAME.saturating_sub(suffix.len()));
+    format!("{}{suffix}", stem.get(..end).unwrap_or_default())
 }
 
 /// Gives `temporary` the first name for a clip of `stem` from `start` that no file in `dir` has,
@@ -504,6 +508,31 @@ mod tests {
             "old"
         );
         assert!(!temporary.exists());
+    }
+
+    /// A clip of a demo whose name is as long as a name can be is named, with the demo's name cut
+    /// short, at a character's end
+    #[test]
+    fn test_place_with_a_long_name() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first name has room for 240 bytes of it, which ends inside the "é"
+        let stem = format!("{}é{}", "a".repeat(239), "b".repeat(14));
+        assert_eq!(stem.len(), 255);
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            let temporary = temporary(dir.path(), "mp4");
+            fs::write(&temporary, "clip").unwrap();
+            let placed = place(&temporary, dir.path(), &stem, 4_000_000_000).unwrap();
+            names.push(placed.file_name().unwrap().to_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            names,
+            [
+                format!("{}-4000000000.mp4", "a".repeat(239)),
+                format!("{}-4000000000 (2).mp4", "a".repeat(236)),
+            ]
+        );
+        assert!(names.iter().all(|name| name.len() <= MAX_FILE_NAME));
     }
 
     /// Nothing is made where nothing was recorded

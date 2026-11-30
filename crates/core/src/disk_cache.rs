@@ -97,7 +97,7 @@ fn write_atomically_with(path: &Path, bytes: &[u8], options: &OpenOptions) -> io
 
 /// The longest file name most file systems allow, in bytes (ext4, Btrfs, APFS) or UTF-16 units
 /// (NTFS), which are never more than the name's bytes in UTF-8
-const MAX_FILE_NAME: usize = 255;
+pub(crate) const MAX_FILE_NAME: usize = 255;
 
 /// A path next to `path` that no other write or rename uses, in this process or another
 ///

@@ -96,19 +96,38 @@ pub fn show_error(label: &gtk::Label, error: Option<&str>) {
     label.set_visible(error.is_some());
 }
 
-/// The list of a batch's failures
+/// Adds the list of a batch's failures to `container`, in `dialog`, which takes its content's
+/// height again: a dialog keeps the height it opened with, and grows past it only to its
+/// content's minimum, which left the list's scrolled window a line high
+fn show_failures(
+    dialog: &impl IsA<adw::Dialog>,
+    container: &gtk::Box,
+    heading: &str,
+    failures: &[Failure],
+) {
+    container.append(&failure_list(heading, failures));
+    dialog.set_content_height(-1);
+}
+
+/// The list of a batch's failures under its heading, which scrolls past a few, as a batch can
+/// fail for every demo of a folder, and the dialog has to fit the window
 fn failure_list(heading: &str, failures: &[Failure]) -> gtk::Box {
-    let list = gtk::Box::builder()
+    let shown = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(4)
         .build();
-    list.append(
+    shown.append(
         &gtk::Label::builder()
             .label(heading)
             .xalign(0.0)
             .css_classes(["error"])
             .build(),
     );
+
+    let list = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .build();
     for failure in failures {
         list.append(
             &gtk::Label::builder()
@@ -119,8 +138,16 @@ fn failure_list(heading: &str, failures: &[Failure]) -> gtk::Box {
                 .build(),
         );
     }
+    shown.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&list)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(200)
+            .build(),
+    );
 
-    list
+    shown
 }
 
 /// A dialog on demos, as shown
@@ -224,8 +251,8 @@ pub fn render_demo_dialog(
             if let Some((heading, failures)) = delete.failures()
                 && !*failures_shown
             {
-                dialog.extra().append(&failure_list(&heading, failures));
                 dialog.only_close();
+                show_failures(dialog, &dialog.extra(), &heading, failures);
                 *failures_shown = true;
             }
         }
@@ -394,7 +421,7 @@ impl TagEachView {
                 while let Some(child) = self.content.first_child() {
                     self.content.remove(&child);
                 }
-                self.content.append(&failure_list(&heading, failures));
+                show_failures(&self.dialog, &self.content, &heading, failures);
                 self.apply.set_label("_Close");
                 self.apply.set_sensitive(true);
                 self.apply.connect_clicked({

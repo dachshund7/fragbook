@@ -47,10 +47,14 @@ mod imp {
     impl ObjectImpl for HeaderEnd {
         fn constructed(&self) {
             self.parent_constructed();
-            // The button runs an action of the window, which the popover doesn't close for
-            let popover = self.rcon_popover.get();
-            self.set_up
-                .connect_clicked(move |_button| popover.popdown());
+            // The button runs an action of the window, which the popover doesn't close for.
+            // Weak, as the popover holds the button, and the button the handler.
+            let popover = self.rcon_popover.downgrade();
+            self.set_up.connect_clicked(move |_button| {
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
+            });
             self.obj().render(&RconStatus::Unknown);
         }
     }

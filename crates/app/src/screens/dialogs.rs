@@ -45,7 +45,10 @@ pub enum Done {
     Renamed {
         new_path: String,
     },
-    Deleted,
+    Deleted {
+        /// What to tell the user when the demo's sidecar couldn't be deleted
+        sidecar_kept: Option<String>,
+    },
     /// A batch ran, and changed some of its demos at least
     Batch,
 }
@@ -187,15 +190,22 @@ impl Dialog {
                     }
                 }
             }
-            (Self::Delete(delete), Reply::Deleted { path, result })
-                if delete.deleting && *path == delete.path =>
-            {
+            (
+                Self::Delete(delete),
+                Reply::Deleted {
+                    path,
+                    result,
+                    sidecar_kept,
+                },
+            ) if delete.deleting && *path == delete.path => {
                 delete.deleting = false;
                 match result {
                     Ok(()) => Outcome {
                         request: None,
                         close: true,
-                        done: Some(Done::Deleted),
+                        done: Some(Done::Deleted {
+                            sidecar_kept: sidecar_kept.clone(),
+                        }),
                     },
                     Err(error) => {
                         delete.error = Some(format!("Could not delete the demo: {error}"));
@@ -568,6 +578,7 @@ pub(crate) mod tests {
         let failed = Reply::Deleted {
             path: "/demos/match.dem".into(),
             result: Err("denied".into()),
+            sidecar_kept: None,
         };
         assert_eq!(dialog.reply(&failed), Outcome::stay());
         let Dialog::Delete(delete) = &dialog else {
@@ -582,6 +593,33 @@ pub(crate) mod tests {
                 trash: true,
             })
         );
+    }
+
+    #[test]
+    fn test_a_delete_that_kept_the_sidecar_is_done() {
+        let mut demo = Arc::unwrap_or_clone(demo("match", 1, &[]));
+        demo.path = "/demos/match.dem".into();
+        let mut dialog = Dialog::delete(&demo);
+        dialog.update(Msg::Confirm, true);
+
+        // The demo is gone: the page goes, saying why the sidecar stayed
+        let told = "The demo is deleted, but match.json couldn't be: denied";
+        let reply = Reply::Deleted {
+            path: "/demos/match.dem".into(),
+            result: Ok(()),
+            sidecar_kept: Some(told.into()),
+        };
+        assert_eq!(
+            dialog.reply(&reply),
+            Outcome {
+                request: None,
+                close: true,
+                done: Some(Done::Deleted {
+                    sidecar_kept: Some(told.into()),
+                }),
+            }
+        );
+        assert!(reply.changed_demos());
     }
 
     #[test]

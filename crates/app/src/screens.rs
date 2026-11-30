@@ -25,7 +25,11 @@ pub mod library;
 pub mod rcon_pages;
 pub mod search_syntax;
 
-use std::time::{Duration, Instant};
+use std::{
+    fs,
+    path::{Component, PathBuf},
+    time::{Duration, Instant},
+};
 
 use fragbook_core::{Progress, library::Listing};
 
@@ -257,8 +261,9 @@ pub struct App {
 
 impl App {
     /// The app as it starts, scanning its folders: the library, under the details of `file` if
-    /// the app was opened with a demo, a relative path going by the current directory. On a first launch, it asks whether to import DemoMan's settings if `first_launch`
-    /// found some, or else ends the first launch at once.
+    /// the app was opened with a demo, a relative path going by the current directory. On a
+    /// first launch, it asks whether to import DemoMan's settings if `first_launch` found some,
+    /// or else ends the first launch at once.
     #[must_use]
     pub fn new(
         context: Context,
@@ -285,11 +290,10 @@ impl App {
         app.scan(&mut effects);
         app.push(Route::Library, now, &mut effects);
         if let Some(file) = file {
-            // As the library has it, and TF2 can play it: a relative path, as from a terminal,
-            // goes by the directory the app started in, where TF2 would look in its own
-            let path =
-                std::path::absolute(&file).map_or(file, |path| path.to_string_lossy().into_owned());
-            let route = Route::Details { path, search: None };
+            let route = Route::Details {
+                path: opened_path(file),
+                search: None,
+            };
             app.push(route, now, &mut effects);
         }
         match first_launch {
@@ -481,7 +485,11 @@ impl App {
     fn scanned(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.broadcast(now, effects, |_id, page, _context| match page {
             Page::Library(library) => library.scanned(now),
-            _ => Vec::new(),
+            // A scan follows the files' changes, whoever made them, as TF2 adding a bookmark or
+            // another window a tag: the details read their demo again, which the cache of the
+            // headers answers at once while its files are as they were
+            Page::Details(details) => details.demos_changed(),
+            Page::RconSetup(_) | Page::RconConsole(_) => Vec::new(),
         });
     }
 
@@ -701,6 +709,41 @@ pub(crate) fn settings_not_saved(error: &str) -> UiEffect {
     UiEffect::Notify(format!("Could not save the settings: {error}"))
 }
 
+/// The path of the demo the app was opened with, as the library has it and TF2 can play it: a
+/// relative one, as from a terminal, goes by the directory the app started in, where TF2 would
+/// look in its own, and its `.` and `..` are taken out, as the library's paths have none, unless
+/// that names another file, as `link/..` does where `link` is a linked folder
+fn opened_path(file: String) -> String {
+    let Ok(absolute) = std::path::absolute(&file) else {
+        return file;
+    };
+    let mut normal = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            // Of the root, the root
+            Component::ParentDir => {
+                normal.pop();
+            }
+            component => normal.push(component),
+        }
+    }
+    let same_file = || {
+        matches!(
+            (fs::canonicalize(&normal), fs::canonicalize(&absolute)),
+            (Ok(normal), Ok(absolute)) if normal == absolute
+        )
+    };
+
+    if normal != absolute && same_file() {
+        normal
+    } else {
+        absolute
+    }
+    .to_string_lossy()
+    .into_owned()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::time::Instant;
@@ -793,6 +836,56 @@ pub(crate) mod tests {
         };
         let expected = std::env::current_dir().unwrap().join("a.dem");
         assert_eq!(details.path(), expected.to_string_lossy());
+    }
+
+    /// The library's path, without `..`, so that a clip recording from it goes by the same
+    #[test]
+    fn test_a_file_opens_without_dots() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.dem"), b"").unwrap();
+
+        let opened = dir.path().join("sub/./../a.dem");
+        let path = super::opened_path(opened.to_str().unwrap().to_owned());
+        assert_eq!(path, dir.path().join("a.dem").to_str().unwrap());
+    }
+
+    /// Unless that names another file: `..` after a linked folder goes up from where it links
+    #[cfg(unix)]
+    #[test]
+    fn test_a_file_keeps_dots_after_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("deep/er")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("deep/er"), dir.path().join("link")).unwrap();
+        std::fs::write(dir.path().join("a.dem"), b"").unwrap();
+        std::fs::write(dir.path().join("deep/a.dem"), b"").unwrap();
+
+        let opened = dir
+            .path()
+            .join("link/../a.dem")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(super::opened_path(opened.clone()), opened);
+    }
+
+    #[test]
+    fn test_a_scan_has_the_details_read_their_demo_again() {
+        let now = Instant::now();
+        let (mut app, _effects) = App::new(context(), Some("/demos/a.dem".into()), None, now);
+        let details = match app.pages() {
+            [_, (id, Page::Details(_))] => *id,
+            _ => panic!("no details"),
+        };
+
+        let effects = app.update(Msg::Reply(Target::App, Reply::Scanned(Ok(()))), now);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Request {
+                target: Target::Page(id),
+                request: Request::Demo { path, .. },
+            } if *id == details && path == "/demos/a.dem"
+        )));
     }
 
     #[test]

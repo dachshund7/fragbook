@@ -29,7 +29,7 @@ pub enum Error {
     NotTf2,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("parsing failed")]
+    #[error("parsing failed: {0}")]
     DemoParsing(#[from] tf_demo_parser::ParseError),
     #[error("JSON (de-)serialization failed: {0}")]
     SerdeJson(#[from] serde_json::Error),
@@ -71,5 +71,19 @@ impl From<disk_cache::Error> for Error {
             disk_cache::Error::Serde(postcard_error) => Self::from(postcard_error),
             disk_cache::Error::InvalidFilename(_) => Self::BadFilename,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn test_parse_errors_say_why() {
+        let error = Error::from(tf_demo_parser::ParseError::InvalidPacketType(9));
+        assert_eq!(
+            error.to_string(),
+            "parsing failed: Packet identifier is invalid: 9"
+        );
     }
 }

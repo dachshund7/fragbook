@@ -904,7 +904,9 @@ impl Details {
                             self.path = new_path;
                             self.renamed()
                         }
-                        Some(Done::Deleted) => vec![Command::Close],
+                        Some(Done::Deleted { sidecar_kept }) => std::iter::once(Command::Close)
+                            .chain(sidecar_kept.map(|told| Command::Ui(UiEffect::Notify(told))))
+                            .collect(),
                         Some(Done::Batch) | None => Vec::new(),
                     };
                 }
@@ -2101,11 +2103,36 @@ mod tests {
             Reply::Deleted {
                 path: PATH.into(),
                 result: Ok(()),
+                sidecar_kept: None,
             },
             now,
         );
 
         assert_eq!(commands, [Command::Close]);
+    }
+
+    #[test]
+    fn test_a_delete_that_kept_the_sidecar_closes_the_page_too() {
+        let mut details = loaded(Vec::new());
+        let now = Instant::now();
+
+        details.update(Msg::Delete, &context(), now);
+        details.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
+        let told = "The demo is deleted, but match.json couldn't be: denied";
+        let commands = details.reply(
+            Reply::Deleted {
+                path: PATH.into(),
+                result: Ok(()),
+                sidecar_kept: Some(told.into()),
+            },
+            now,
+        );
+
+        assert!(details.dialog().is_none());
+        assert_eq!(
+            commands,
+            [Command::Close, Command::Ui(UiEffect::Notify(told.into()))]
+        );
     }
 
     #[test]

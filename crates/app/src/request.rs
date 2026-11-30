@@ -178,9 +178,12 @@ pub enum Reply {
         new_path: String,
         result: Result<(), String>,
     },
+    /// `result` is whether the demo was deleted
     Deleted {
         path: String,
         result: Result<(), String>,
+        /// What to tell the user when the demo was deleted but its sidecar couldn't be
+        sidecar_kept: Option<String>,
     },
     /// The demos a [`Request::EditTagsOfEach`] or [`Request::DeleteEach`] failed for
     Batch(Vec<Failure>),
@@ -295,10 +298,15 @@ impl fmt::Debug for Reply {
                 .field("new_path", new_path)
                 .field("result", result)
                 .finish(),
-            Self::Deleted { path, result } => f
+            Self::Deleted {
+                path,
+                result,
+                sidecar_kept,
+            } => f
                 .debug_struct("Deleted")
                 .field("path", path)
                 .field("result", result)
+                .field("sidecar_kept", sidecar_kept)
                 .finish(),
             Self::Batch(failures) => f
                 .debug_tuple("Batch")
@@ -424,6 +432,7 @@ impl Request {
             Self::Delete { path, .. } => Reply::Deleted {
                 path,
                 result: Err(error),
+                sidecar_kept: None,
             },
             Self::EditTagsOfEach { paths, .. } | Self::DeleteEach { paths, .. } => Reply::Batch(
                 paths

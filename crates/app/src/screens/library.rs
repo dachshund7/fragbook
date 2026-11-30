@@ -17,7 +17,7 @@ use fragbook_core::{demo::Demo, library::Listing};
 
 use super::{
     Command, Context, Route, UiEffect,
-    dialogs::{self, Dialog, Outcome},
+    dialogs::{self, Dialog, Done, Outcome},
 };
 use crate::{
     autocomplete::{self, KnownValues, Suggestion},
@@ -744,6 +744,12 @@ impl Library {
             outcome.request.into_iter().map(Command::Request).collect();
         if outcome.close {
             self.dialog = None;
+        }
+        if let Some(Done::Deleted {
+            sidecar_kept: Some(told),
+        }) = &outcome.done
+        {
+            commands.push(Command::Ui(UiEffect::Notify(told.clone())));
         }
         if outcome.done.is_some() {
             commands.extend(self.load(now));
@@ -1482,6 +1488,32 @@ mod tests {
         assert!(matches!(
             &commands[..],
             [Command::Request(Request::Search { .. })]
+        ));
+    }
+
+    #[test]
+    fn test_a_delete_that_kept_the_sidecar_says_so() {
+        let now = Instant::now();
+        let mut library = loaded(&["a"], now);
+
+        library.update(Msg::Delete("/demos/a.dem".into()), &context(), now);
+        library.update(Msg::Dialog(dialogs::Msg::Confirm), &context(), now);
+        let told = "The demo is deleted, but a.json couldn't be: denied";
+        let commands = library.reply(
+            Reply::Deleted {
+                path: "/demos/a.dem".into(),
+                result: Ok(()),
+                sidecar_kept: Some(told.into()),
+            },
+            now,
+        );
+        assert!(library.dialog().is_none());
+        assert!(matches!(
+            &commands[..],
+            [
+                Command::Ui(UiEffect::Notify(shown)),
+                Command::Request(Request::Search { .. }),
+            ] if shown == told
         ));
     }
 }

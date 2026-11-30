@@ -98,7 +98,8 @@ Linux and GNOME.
   when the filters leave nothing, Reset Filters shows everything again
 - Demos parse about twice as fast; POV demos take half the time they did
 - Tag and bookmark changes are made to the demo's `.json` as it is when they're saved, so that
-  bookmarks TF2 or another window added in the meantime stay
+  bookmarks TF2 or another window added in the meantime stay, and a demo's page shows those
+  changes as they're made
 - A play over RCON is recorded only once TF2 says it started the demo
 - The settings, which hold the RCON password, can be read by your account only
 

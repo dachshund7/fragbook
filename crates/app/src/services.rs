@@ -508,6 +508,7 @@ impl Services {
                 self.spawn(std::future::ready(Reply::Deleted {
                     path,
                     result: refused(),
+                    sidecar_kept: None,
                 }))
             }
             Request::DeleteEach { paths, trash }
@@ -533,8 +534,22 @@ impl Services {
     }
 
     /// Whether a clip records from the demo at `path`, which TF2 plays through a link to it
+    ///
+    /// By the file, not only the path: a recording started from a page opened by another path to
+    /// the demo, as one with `..` or through a linked folder, wouldn't otherwise stop the
+    /// library's rename or delete of it.
     fn records_from(&self, path: &str) -> bool {
-        self.clips.status().borrow().is_recording(path)
+        let (running, recorded) = {
+            let status = self.clips.status();
+            let status = status.borrow();
+            (status.state.is_running(), status.demo.clone())
+        };
+        running
+            && (recorded == path
+                || matches!(
+                    (std::fs::canonicalize(&recorded), std::fs::canonicalize(path)),
+                    (Ok(recorded), Ok(path)) if recorded == path
+                ))
     }
 }
 
@@ -586,10 +601,7 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
             path,
             new_path,
         },
-        Request::Delete { path, trash } => Reply::Deleted {
-            result: backend.delete_demo(&path, trash).await.map_err(message),
-            path,
-        },
+        Request::Delete { path, trash } => delete(&backend, path, trash).await,
         Request::EditTagsOfEach { paths, changes } => Reply::Batch(
             each(
                 &backend,
@@ -645,6 +657,25 @@ async fn run(backend: Arc<Backend>, request: Request) -> Reply {
         | Request::Settings(_)
         | Request::RecordClip(_)
         | Request::CancelClip) => request.failed("not a backend request"),
+    }
+}
+
+/// Deletes the demo at `path`, or moves it to the trash. One that's gone though its sidecar isn't
+/// counts as deleted, with why the sidecar stayed for the pages to say.
+async fn delete(backend: &Backend, path: String, trash: bool) -> Reply {
+    let (result, sidecar_kept) = match backend.delete_demo(&path, trash).await {
+        Ok(()) => (Ok(()), None),
+        Err(Error::JsonNotDeleted(name, error)) => {
+            log::error!("Deleted {path}, but not {name}: {error}");
+            let told = format!("The demo is deleted, but {name} couldn't be: {error}");
+            (Ok(()), Some(told))
+        }
+        Err(error) => (Err(error.to_string()), None),
+    };
+    Reply::Deleted {
+        path,
+        result,
+        sidecar_kept,
     }
 }
 
@@ -957,6 +988,19 @@ mod tests {
         );
         assert!(Path::new(&recorded).exists());
         assert!(!Path::new(&other).exists());
+
+        // By another path to the same file, as one with `..` from a terminal
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let roundabout = dir.path().join("sub/../a.dem").to_str().unwrap().to_owned();
+        let reply = run(Request::Delete {
+            path: roundabout,
+            trash: false,
+        });
+        assert!(
+            matches!(&reply, Reply::Deleted { result, .. } if *result == refused),
+            "{reply:?}"
+        );
+        assert!(Path::new(&recorded).exists());
 
         // Once the recording has ended
         publish(ClipState::Canceled);

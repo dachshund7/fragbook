@@ -140,10 +140,8 @@ impl Recording {
         if watcher::free_space(&config.root).is_some_and(|free| free < least) {
             return Err(Error::NoRoom);
         }
-        if let Some(name) = &config.follow
-            && !super::can_follow(name)
-        {
-            return Err(Error::CantFollow(name.clone()));
+        if let Some(problem) = config.follow.as_deref().and_then(super::follow_problem) {
+            return Err(Error::CantFollow(problem));
         }
         session::link(&config.tf_dir, &config.root)?;
         if let Some(name) = &config.follow {

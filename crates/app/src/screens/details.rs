@@ -311,9 +311,7 @@ impl ClipCheck {
     /// Why the clip can't follow the player picked, if it can't
     #[must_use]
     pub fn follow_error(&self) -> Option<&'static str> {
-        let name = self.follow.as_deref()?;
-        (!clip::can_follow(name))
-            .then_some("TF2 can't be told to follow a name with a quote or a semicolon")
+        clip::follow_problem(self.follow.as_deref()?)
     }
 
     /// How long the clip is, once its fields are right
@@ -728,13 +726,13 @@ impl Details {
         match msg {
             Msg::RecordClip(from) => self.open_clip_dialog(from, context),
             Msg::ClipStart(start) => {
-                if let Some(dialog) = self.clip_dialog_mut() {
+                if let Some(dialog) = self.editable_clip_dialog() {
                     dialog.start = start;
                     dialog.error = None;
                 }
             }
             Msg::ClipEnd(end) => {
-                if let Some(dialog) = self.clip_dialog_mut() {
+                if let Some(dialog) = self.editable_clip_dialog() {
                     dialog.end = end;
                     dialog.error = None;
                 }
@@ -743,7 +741,7 @@ impl Details {
             // the settings', which a pick made before the last one's change came back would
             // find unchanged.
             Msg::ClipResolution(resolution) => {
-                if let Some(dialog) = self.clip_dialog_mut()
+                if let Some(dialog) = self.editable_clip_dialog()
                     && resolution != dialog.resolution
                 {
                     dialog.resolution = resolution;
@@ -755,7 +753,7 @@ impl Details {
             }
             Msg::ClipFollow(follow) => {
                 let stv = self.loaded_summary().is_some_and(|summary| summary.is_stv);
-                if let Some(dialog) = self.clip_dialog_mut()
+                if let Some(dialog) = self.editable_clip_dialog()
                     && stv
                 {
                     dialog.follow = follow;
@@ -1166,6 +1164,13 @@ impl Details {
         }
     }
 
+    /// The clip dialog, unless its recording starts: the request has its fields as they were,
+    /// so an edit meanwhile would be lost as the dialog closes, and a resolution picked saved
+    /// though the recording doesn't have it
+    fn editable_clip_dialog(&mut self) -> Option<&mut ClipDialog> {
+        self.clip_dialog_mut().filter(|dialog| !dialog.starting)
+    }
+
     fn open_clip_dialog(&mut self, from: Option<ClipFrom>, context: &Context) {
         if self.dialog.is_some() || !self.can_record_clip(context) {
             return;
@@ -1175,18 +1180,22 @@ impl Details {
         };
         let last_tick = u32::from(summary.last_tick);
         // A SourceTV demo's camera goes wherever SourceTV's did, so a clip follows the player
-        // it's about: the highlight's first (a kill's killer), by the ID the Follow choices
-        // have, which is another for one who reconnected since, else the one picked
+        // it's about: the highlight's first that the Follow choices offer (a kill's killer, or
+        // its victim for a death by the world), by the ID they have, which is another for one who
+        // reconnected since, else the one picked. Never a spectator, which the choices don't
+        // offer: the dialog would show SourceTV's camera, and follow them.
         let follow = if summary.is_stv {
+            let followable = |user_id: &UserId| clip::is_followable(summary, *user_id);
             let from_highlight = match from {
                 Some(ClipFrom::Highlight(index)) => summary.highlights.get(index).and_then(|h| {
                     timeline::involved_players(&h.event)
-                        .first()
+                        .into_iter()
                         .map(|player| timeline::player_of(player.user_id, &summary.aliases))
+                        .find(followable)
                 }),
                 _ => None,
             };
-            from_highlight.or(self.player)
+            from_highlight.or(self.player.filter(followable))
         } else {
             None
         };
@@ -2463,6 +2472,17 @@ mod tests {
                 details.update(Msg::Dialog(dialogs::Msg::Confirm), &context, now),
                 []
             );
+            // Nor edited meanwhile: the request has the fields as they were
+            details.update(Msg::ClipEnd("2500".into()), &context, now);
+            assert_eq!(
+                details.update(Msg::ClipResolution(ClipResolution::P720), &context, now),
+                []
+            );
+            let dialog = clip_dialog(&details);
+            assert_eq!(
+                (dialog.end(), dialog.resolution()),
+                ("2400", ClipResolution::Window)
+            );
 
             // Refused: the dialog says why
             details.reply(Reply::ClipStarted(Err("TF2 wasn't found".into())), now);
@@ -2755,6 +2775,51 @@ mod tests {
                 crate::clip::name_at(&summary, 1_u16.into(), 999).as_deref(),
                 Some("Old Name")
             );
+        }
+
+        /// A SourceTV clip follows only a player the Follow choices offer: not a spectator, nor
+        /// the world, which a kill by it names first, but its victim then. Else the player picked,
+        /// if they're one, or else SourceTV's camera.
+        #[test]
+        fn test_a_sourcetv_clip_follows_no_spectator() {
+            let now = Instant::now();
+            let context = connected();
+            let summary = || {
+                let mut summary = stv_summary(1);
+                summary.highlights.extend([
+                    HighlightEvent {
+                        tick: 4000_u32.into(),
+                        event: chat(3, "spectator", "gg"),
+                    },
+                    // Fall damage, say
+                    HighlightEvent {
+                        tick: 5000_u32.into(),
+                        event: kill(0, 2),
+                    },
+                ]);
+                summary
+            };
+            // With the player picked on the players tab
+            let follows = |picked: u16, index: usize| {
+                let mut details = with_summary(Vec::new(), summary());
+                details.update(Msg::Player(picked.into()), &context, now);
+                details.update(
+                    Msg::RecordClip(Some(ClipFrom::Highlight(index))),
+                    &context,
+                    now,
+                );
+                clip_dialog(&details).follow().map(u16::from)
+            };
+            assert_eq!(follows(2, 2), Some(2));
+            assert_eq!(follows(3, 2), None);
+            assert_eq!(follows(3, 3), Some(2));
+            assert_eq!(follows(3, 1), Some(1));
+            // As the choices have them
+            let summary = summary();
+            for user_id in [0_u16, 3] {
+                assert!(!crate::clip::is_followable(&summary, user_id.into()));
+            }
+            assert!(crate::clip::is_followable(&summary, 2_u16.into()));
         }
 
         /// A POV demo shows its recorder's view, and follows no one

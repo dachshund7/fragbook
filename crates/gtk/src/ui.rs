@@ -431,7 +431,6 @@ impl Ui {
 /// Makes the message an action sends
 type MakeMsg = fn() -> Msg;
 
-/// The `win.*` actions of the main menu, the library page and the settings
 /// Opens the folder of the file at `path`, `what` it is, showing it there
 fn show_in_folder(window: &Window, path: &str, what: &'static str) {
     gtk::FileLauncher::new(Some(&gio::File::for_path(path))).open_containing_folder(
@@ -445,6 +444,7 @@ fn show_in_folder(window: &Window, path: &str, what: &'static str) {
     );
 }
 
+/// The `win.*` actions of the main menu, the library page and the settings
 fn add_window_actions(window: &Window, sender: &Sender<Msg>) {
     let about = gio::SimpleAction::new("about", None);
     about.connect_activate({

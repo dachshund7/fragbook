@@ -28,6 +28,10 @@ use crate::{
 
 /// Where the recordings go
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "made for the services, but only Linux records")
+)]
 pub(crate) struct ClipDirs {
     /// The folder in RAM, which `tf/fragbook-clips` links to
     pub root: PathBuf,
@@ -100,12 +104,30 @@ mod linux {
     /// Why a start stopped as it was canceled
     const LET_GO: &str = "The clip was canceled";
 
+    /// Why a start stopped as Fragbook quits
+    const QUITTING: &str = "Fragbook is quitting";
+
+    /// Why a start is to stop, if it is: Fragbook quits, or a cancel `abandoned` it
+    fn stopped(slot: &Slot, abandoned: &AtomicBool) -> Option<&'static str> {
+        if slot.quitting.load(Ordering::SeqCst) {
+            Some(QUITTING)
+        } else if abandoned.load(Ordering::SeqCst) {
+            Some(LET_GO)
+        } else {
+            None
+        }
+    }
+
     struct Slot {
         /// The recording that runs or ran last, with its generation
         recording: Mutex<Option<(u64, Recording)>>,
         /// Whether the start under way was abandoned, set by a cancel that comes before its
         /// recording is in the slot, which it looks at between its steps (`Starting`)
         starting: Mutex<Option<Arc<AtomicBool>>>,
+        /// Held by [`start`] while it makes a recording ready on the blocking pool, and lets go of
+        /// one it doesn't put in the slot, which a quit waits for: Fragbook would otherwise end
+        /// before that recording had let TF2 go
+        making: Mutex<()>,
         quitting: AtomicBool,
         generation: AtomicU64,
         status: watch::Sender<ClipStatus>,
@@ -227,12 +249,12 @@ mod linux {
             })
         }
 
-        /// Stops the start if it was abandoned
+        /// Stops the start if it was abandoned, or Fragbook quits: the start would otherwise
+        /// go on sending TF2 its commands, such as a `disconnect`, until the runtime shuts down
         fn go_on(&self) -> Result<(), String> {
-            if self.abandoned.load(Ordering::SeqCst) {
-                Err(LET_GO.into())
-            } else {
-                Ok(())
+            match stopped(&self.slot, &self.abandoned) {
+                Some(stopped) => Err(stopped.into()),
+                None => Ok(()),
             }
         }
     }
@@ -278,6 +300,7 @@ mod linux {
             let slot = Arc::new(Slot {
                 recording: Mutex::default(),
                 starting: Mutex::default(),
+                making: Mutex::default(),
                 quitting: AtomicBool::new(false),
                 generation: AtomicU64::new(0),
                 status: sender,
@@ -370,7 +393,13 @@ mod linux {
                         return;
                     }
                     let connected = rcon.borrow_and_update().is_connected();
-                    if connected && !slot.is_running() && slot.note_path().is_ok_and(Path::exists) {
+                    if !connected || slot.is_running() {
+                        continue;
+                    }
+                    let Ok(note) = slot.note_path().map(Path::to_owned) else {
+                        continue;
+                    };
+                    if blocking(move || note.exists()).await == Ok(true) {
                         restore(&slot, &password()).await;
                     }
                 }
@@ -378,9 +407,17 @@ mod linux {
         }
 
         /// At quit: cancels the recording, and waits until TF2 is let go, which sends the end
-        /// commands with a short timeout
+        /// commands with a short timeout. A start making its recording ready meanwhile is waited
+        /// for: it puts the recording in the slot, which this then lets go, or, seeing the quit,
+        /// lets it go itself.
         pub(crate) fn quit(&self) {
             self.slot.quitting.store(true, Ordering::SeqCst);
+            drop(
+                self.slot
+                    .making
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
             // Taken out first, as its status callback mustn't wait on the slot as it ends
             let recording = self.slot.recording().take();
             drop(recording);
@@ -405,11 +442,17 @@ mod linux {
         let tf_dir = tf_dir(&slot).await?;
         starting.go_on()?;
 
-        // Held from here on, by the recording once it starts
-        let lock = slot.lock().await.map_err(|error| match error {
-            clip::Error::Busy => BUSY.to_owned(),
-            error => error.to_string(),
-        })?;
+        // Held from here on, by the recording once it starts. Taken once this instance's restore
+        // of a note, or a play's look at whether one runs, which take it a moment, is done, as
+        // either would have it refused as another recording's.
+        let lock = {
+            let _sending = slot.sending.lock().await;
+            starting.go_on()?;
+            slot.lock().await.map_err(|error| match error {
+                clip::Error::Busy => BUSY.to_owned(),
+                error => error.to_string(),
+            })?
+        };
         starting.go_on()?;
         let settings = read_tf2(&slot, &note_path, &password, &starting).await?;
         starting.go_on()?;
@@ -484,6 +527,16 @@ mod linux {
             Ok(answer) => fail(play::refusal(&answer), true),
             Err(error) => fail(error, false),
         }
+    }
+
+    /// What `work` comes to, on the blocking pool, as file I/O mustn't hold up the runtime's
+    /// threads
+    async fn blocking<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// TF2's `tf` folder
@@ -642,19 +695,15 @@ mod linux {
     impl Made {
         /// Why the recording isn't to be put in the slot, if it isn't
         fn stopped(&self, slot: &Slot) -> Option<&'static str> {
-            if slot.quitting.load(Ordering::SeqCst) {
-                Some("Fragbook is quitting")
-            } else if self.abandoned.load(Ordering::SeqCst) {
-                Some(LET_GO)
-            } else {
-                None
-            }
+            stopped(slot, &self.abandoned)
         }
     }
 
     /// Writes the note and makes the recording ready, holding `lock`, in the slot: on the
     /// blocking pool. Returns the link TF2 is to play.
     fn start(slot: &Arc<Slot>, config: Config, lock: Lock, made: &Made) -> Result<PathBuf, String> {
+        // Taken before the quit is looked at, which a quit sets before it waits for this
+        let _making = slot.making.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(stopped) = made.stopped(slot) {
             return Err(stopped.into());
         }
@@ -841,20 +890,20 @@ mod linux {
     /// If TF2 didn't take them ([`Unapplied::Refused`]), or couldn't be asked or told, or the
     /// note couldn't be read
     async fn apply_note(slot: &Slot, path: &Path, password: &str) -> Result<(), Unapplied> {
-        let note = {
-            let path = path.to_owned();
-            tokio::task::spawn_blocking(move || Note::load(&path))
-                .await
-                .map_err(|error| error.to_string())?
-        };
+        let owned = path.to_owned();
+        let note = blocking(move || Note::load(&owned)).await?;
         let note = match note {
             Ok(Some(note)) => note,
             Ok(None) => return Ok(()),
             // Not one this version can read: what it held can't be put back, but is kept
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                let aside = Note::set_aside(path).map_err(|aside_error| {
-                    format!("Could not set {} aside: {aside_error}", path.display())
-                })?;
+                let owned = path.to_owned();
+                let aside =
+                    blocking(move || Note::set_aside(&owned))
+                        .await?
+                        .map_err(|aside_error| {
+                            format!("Could not set {} aside: {aside_error}", path.display())
+                        })?;
                 log::warn!(
                     "Set {} aside as {}, which can't be read: {error}",
                     path.display(),
@@ -882,7 +931,8 @@ mod linux {
                 }));
             }
         }
-        match fs::remove_file(path) {
+        let owned = path.to_owned();
+        match blocking(move || fs::remove_file(owned)).await? {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(Unapplied::Failed(format!(
@@ -1136,16 +1186,20 @@ mod linux {
                 self.record_at(ClipResolution::Window)
             }
 
-            /// A recording at `resolution`
-            fn record_at(&self, resolution: ClipResolution) -> Result<(), String> {
-                let request = ClipRequest {
+            fn request(&self, resolution: ClipResolution) -> ClipRequest {
+                ClipRequest {
                     path: self.dir.path().join("a.dem").to_string_lossy().into_owned(),
                     start: 400,
                     end: 700,
                     interval_per_tick: TickInterval(0.015),
                     follow: None,
                     resolution,
-                };
+                }
+            }
+
+            /// A recording at `resolution`
+            fn record_at(&self, resolution: ClipResolution) -> Result<(), String> {
+                let request = self.request(resolution);
                 match self
                     .runtime
                     .block_on(self.clips.record(request, "password".into()))
@@ -1607,6 +1661,61 @@ mod linux {
             );
             assert!(as_the_user_had_it(&fixture.tf2), "{sent:?}");
             assert!(!fixture.note().exists());
+        }
+
+        /// A quit while a start makes its recording ready, on the blocking pool, waits for it: the
+        /// start lets that recording go rather than put it in the slot, which lets TF2 go and
+        /// deletes the note, before Fragbook ends
+        #[test]
+        fn test_a_quit_as_the_recording_is_made() {
+            let fixture = Fixture::recording(FakeTf2::new("0", "0", "0.5"));
+            let (making, made) = std::sync::mpsc::channel();
+            *fixture.making.lock().unwrap() = Some(Arc::new(move || {
+                let _ = making.send(());
+                // As a slow one would, so that the quit comes meanwhile
+                std::thread::sleep(Duration::from_millis(300));
+            }));
+            let request = fixture.request(ClipResolution::Window);
+            let reply = fixture
+                .runtime
+                .spawn(fixture.clips.record(request, "password".into()));
+            made.recv_timeout(Duration::from_secs(30)).unwrap();
+            fixture.clips.quit();
+            assert_eq!(fixture.clips.status().borrow().state, ClipState::Canceled);
+            assert!(!fixture.note().exists());
+            assert!(matches!(
+                fixture.runtime.block_on(reply).unwrap(),
+                Reply::ClipStarted(Err(error)) if error == "Fragbook is quitting"
+            ));
+        }
+
+        /// A start while this instance puts back a note left over, which holds the clips' lock
+        /// until TF2 has answered, waits for it, rather than take it for another recording's
+        #[test]
+        fn test_a_start_as_a_note_is_put_back() {
+            let fixture = Fixture::new(FakeTf2::new("60", "0", "0.5"));
+            LEFT.save(&fixture.note()).unwrap();
+            let (restoring, restored) = std::sync::mpsc::channel();
+            let first = AtomicBool::new(true);
+            *fixture.tf2.hook.lock().unwrap() = Some(Arc::new(move |_command: &str| {
+                if first.swap(false, Ordering::SeqCst) {
+                    let _ = restoring.send(());
+                    // Longer than a start would wait for the lock, as for a map that loads
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }));
+            let slot = Arc::clone(&fixture.clips.slot);
+            let restoring = fixture
+                .runtime
+                .spawn(async move { restore(&slot, "password").await });
+            restored.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(fixture.record(), Err("ffmpeg isn't installed".into()));
+            fixture.runtime.block_on(restoring).unwrap();
+            // Put back before the start read them as the user's
+            assert_eq!(
+                fixture.seen.lock().unwrap()[0].0.settings.host_framerate,
+                0.0
+            );
         }
 
         /// A note this version can't read is set aside, apart from one set aside before, and the

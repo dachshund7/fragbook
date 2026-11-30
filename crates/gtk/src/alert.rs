@@ -98,7 +98,11 @@ impl Alert {
     }
 
     pub fn set_confirm_label(&self, label: &str) {
-        self.imp().confirm.set_label(label);
+        let confirm = &self.imp().confirm;
+        // Each render sets it
+        if confirm.label().as_deref() != Some(label) {
+            confirm.set_label(label);
+        }
     }
 
     pub fn set_confirm_enabled(&self, enabled: bool) {

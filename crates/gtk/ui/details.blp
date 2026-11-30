@@ -225,11 +225,12 @@ template $FragbookDetailsPage: Adw.NavigationPage {
                 }
 
                 // Beside the play button, rather than under it, so that the page's height stays
-                // the same while a clip records
+                // the same while a clip records. The narrow layout has no room beside it, so
+                // there it takes the play button's place (`DetailsPage::lay_out_play_row`).
                 Gtk.Box {
                   spacing: 12;
 
-                  Gtk.Box {
+                  Gtk.Box play_buttons {
                     halign: start;
 
                     styles [

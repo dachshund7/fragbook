@@ -57,6 +57,8 @@ mod imp {
         #[template_child]
         pub info_column: gtk::TemplateChild<gtk::Box>,
         #[template_child]
+        pub play_buttons: gtk::TemplateChild<gtk::Box>,
+        #[template_child]
         pub narrow_actions: gtk::TemplateChild<gtk::Box>,
         #[template_child]
         pub narrow_tags_button: gtk::TemplateChild<gtk::MenuButton>,
@@ -100,6 +102,10 @@ mod imp {
         pub bookmark_list: gtk::TemplateChild<gtk::ListBox>,
         #[template_child]
         pub timeline_stack: gtk::TemplateChild<gtk::Stack>,
+        /// Whether the page has its narrow layout
+        pub narrow: std::cell::Cell<bool>,
+        /// Whether the progress of a clip of the demo shows
+        pub clip_shown: std::cell::Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -127,6 +133,19 @@ glib::wrapper! {
     pub struct DetailsPage(ObjectSubclass<imp::DetailsPage>)
         @extends adw::NavigationPage, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl DetailsPage {
+    /// Shows the play buttons, but in the narrow layout while a clip of the demo records, whose
+    /// progress takes their place: beside them, it and its Cancel button needed 343 pixels, more
+    /// than the page has, and the progress shrank to "…", and under them, the timeline 26 more
+    /// than the window's least height. RCON can't play and no other clip can be recorded
+    /// meanwhile, and the page keeps its height.
+    fn lay_out_play_row(&self) {
+        let imp = self.imp();
+        imp.play_buttons
+            .set_visible(!(imp.narrow.get() && imp.clip_shown.get()));
+    }
 }
 
 /// The tab names of the view stack
@@ -205,6 +224,8 @@ struct ClipView {
     alert: Alert,
     start: adw::EntryRow,
     end: adw::EntryRow,
+    /// The Resolution row, and the Follow row of a SourceTV demo
+    options: gtk::ListBox,
     start_error: gtk::Label,
     end_error: gtk::Label,
     length: gtk::Label,
@@ -422,6 +443,8 @@ impl DetailsView {
             .then(|| status.progress_text())
             .flatten();
         imp.clip_progress.set_visible(text.is_some());
+        imp.clip_shown.set(text.is_some());
+        self.page.lay_out_play_row();
         if let Some(text) = text
             && imp.clip_label.label() != text
         {
@@ -898,6 +921,7 @@ impl DetailsView {
             alert,
             start,
             end,
+            options,
             start_error,
             end_error,
             length,
@@ -950,6 +974,18 @@ fn render_clip_dialog(
     view.length.set_visible(!length.is_empty());
     view.alert
         .set_confirm_enabled(check.can_record() && unavailable.is_none());
+    // The request has the fields as they were while the recording starts, which may take TF2 a
+    // few seconds
+    let starting = dialog.starting();
+    for row in [
+        view.start.upcast_ref::<gtk::Widget>(),
+        view.end.upcast_ref(),
+        view.options.upcast_ref(),
+    ] {
+        row.set_sensitive(!starting);
+    }
+    view.alert
+        .set_confirm_label(if starting { "Starting…" } else { "_Record" });
     view.alert.set_canceling(dialog.canceling());
 }
 
@@ -972,8 +1008,9 @@ fn render_bookmark(view: &BookmarkView, dialog: &BookmarkDialog, num_ticks: u32,
 const NARROW_PAGE: &str = "max-width: 720sp";
 
 /// Gives the page its narrow layout below [`NARROW_PAGE`]: no thumbnail, which would leave the
-/// tabs no height, the header bar's actions on the demo below the play button, where they fit,
-/// the tabs' narrow switcher, and the tabs' own narrow layouts
+/// tabs no height, the header bar's actions on the demo below the play button, where they fit, a
+/// clip's progress in the play button's place, the tabs' narrow switcher, and the tabs' own
+/// narrow layouts
 fn add_breakpoint(page: &DetailsPage, players: &PlayersTab, timeline: &TimelineTab) {
     let imp = page.imp();
     let follow = {
@@ -992,6 +1029,8 @@ fn add_breakpoint(page: &DetailsPage, players: &PlayersTab, timeline: &TimelineT
                 return;
             };
             let imp = page.imp();
+            imp.narrow.set(narrow);
+            page.lay_out_play_row();
             let (from, to) = if narrow {
                 (&imp.tags_button, &imp.narrow_tags_button)
             } else {
@@ -1016,6 +1055,7 @@ fn add_breakpoint(page: &DetailsPage, players: &PlayersTab, timeline: &TimelineT
         breakpoint.add_setter(widget, "visible", Some(&hidden));
     }
     breakpoint.add_setter(&*imp.narrow_actions, "visible", Some(&true.to_value()));
+
     // The play button lines up with the thumbnail's bottom in the wide layout, and has nothing
     // to line up with here
     breakpoint.add_setter(&*imp.info_column, "spacing", Some(&12.to_value()));

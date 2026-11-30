@@ -60,7 +60,7 @@ use weapon_class::WeaponClass;
 
 /// Version of the analysis. Bump it whenever the analyzer's output changes for the same demo,
 /// so that results cached by an older version are discarded.
-pub(crate) const ANALYZER_VERSION: u32 = 15;
+pub(crate) const ANALYZER_VERSION: u32 = 16;
 
 /// The least time a class must be played for to count as played, in seconds: some demos have
 /// classes played for less. The players tab and the search's `class:` both go by it.
@@ -69,6 +69,29 @@ pub const MIN_CLASS_SECONDS: f64 = 1.0;
 /// The most names kept of a player, so that one renaming every second can't make the summary
 /// huge
 const MAX_NAMES: usize = 16;
+
+/// The most names kept of a player that the chat or the player info has shown and the other not
+/// yet ([`PlayerState::unannounced`], [`PlayerState::unshown`]): one gets a line a few ticks after
+/// the other, so a few are plenty
+const PENDING_NAMES: usize = 4;
+
+/// Takes `name` out of `pending`, with the names before it, which the other source showed
+/// without this one: whether it was there
+fn take_pending(pending: &mut Vec<String>, name: &str) -> bool {
+    let Some(index) = pending.iter().position(|pending| pending == name) else {
+        return false;
+    };
+    pending.drain(..=index);
+    true
+}
+
+/// Adds `name` to `pending`, dropping the oldest past [`PENDING_NAMES`]
+fn add_pending(pending: &mut Vec<String>, name: String) {
+    if pending.len() >= PENDING_NAMES {
+        pending.remove(0);
+    }
+    pending.push(name);
+}
 
 /// A tick of `interval_per_tick` seconds as the decimal it stands for: `0.015` for `0.015f32`,
 /// which is `0.01499999966…`, and would put 4000 ticks at 59.99 seconds. JSON passed the shortest
@@ -653,9 +676,13 @@ pub(crate) struct PlayerState {
     name: String,
     /// The names before `name`, each once
     earlier_names: Vec<String>,
-    /// The name the player's last [`Highlight::NameChange`] gave them, so that a change both the
-    /// chat and the player info show is one
-    announced_name: Option<String>,
+    /// The names the player info gave the player that the chat hasn't announced yet, oldest
+    /// first, so that a change both show is one: in POV demos the chat's line comes a few ticks
+    /// after, by when the player info may show another change
+    unannounced: Vec<String>,
+    /// The names the chat announced that the player info hasn't shown yet, as in SourceTV demos,
+    /// where the line comes first
+    unshown: Vec<String>,
     steam_id: u64,
     user_id: UserId,
     entity_id: EntityId,
@@ -852,10 +879,10 @@ impl PlayerState {
         let player = self.snapshot();
         let old = self.name.clone();
         self.rename(name);
-        if self.announced_name.as_ref() == Some(&self.name) {
+        if take_pending(&mut self.unshown, &self.name) {
             return None;
         }
-        self.announced_name = Some(self.name.clone());
+        add_pending(&mut self.unannounced, self.name.clone());
         Some(Highlight::NameChange {
             player,
             old,
@@ -1158,10 +1185,10 @@ impl Players {
         let Some(player) = self.get_by_entity_id_mut(entity_id) else {
             return true;
         };
-        if player.announced_name.as_deref() == Some(name) {
+        if take_pending(&mut player.unannounced, name) {
             return false;
         }
-        player.announced_name = Some(name.to_owned());
+        add_pending(&mut player.unshown, name.to_owned());
         true
     }
 }
@@ -3757,6 +3784,11 @@ fn test_name_changes_from_the_player_info() {
     // As POV demos have it
     analyzer.update_player(info("c", 2));
     analyzer.handle_usermessage(&say("b", "c"));
+    // Two before either line comes, as a plugin's rename right after the player's own
+    analyzer.update_player(info("x", 2));
+    analyzer.update_player(info("y", 2));
+    analyzer.handle_usermessage(&say("c", "x"));
+    analyzer.handle_usermessage(&say("x", "y"));
     // A plugin's, without a line
     analyzer.update_player(info("d", 2));
     // A reconnect
@@ -3782,7 +3814,9 @@ fn test_name_changes_from_the_player_info() {
         [
             (2, "a", "b"),
             (2, "b", "c"),
-            (2, "c", "d"),
+            (2, "c", "x"),
+            (2, "x", "y"),
+            (2, "y", "d"),
             (2, "d", "e"),
             (3, "e", "b")
         ]
@@ -3796,7 +3830,7 @@ fn test_name_changes_from_the_player_info() {
     let [player] = &players[..] else {
         panic!("{players:?}");
     };
-    assert_eq!(player.names, ["a", "b", "c", "d", "e"]);
+    assert_eq!(player.names, ["a", "b", "c", "x", "y", "d", "e"]);
     assert_eq!(
         aliases,
         HashMap::from([(UserId::from(2u16), UserId::from(3u16))])

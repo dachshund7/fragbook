@@ -6,11 +6,11 @@
 //! closed meanwhile doesn't lose how it ended: the app tells of the end itself.
 
 pub use fragbook_core::clip::{
-    FPS, MAX_FRAMES, can_follow, earliest_start, expected_frames as frames,
+    FPS, MAX_FRAMES, can_follow, earliest_start, expected_frames as frames, follow_problem,
 };
 use fragbook_core::{
     clip::{clip_seconds, seconds_to_ticks},
-    demo::analyzer::{GameSummary, Highlight, UserId},
+    demo::analyzer::{GameSummary, Highlight, PlayerSummary, UserId},
 };
 
 use crate::timeline;
@@ -128,9 +128,13 @@ pub fn validate(
     });
     match (start, end) {
         (Ok(start), Ok(end)) => {
+            let frames = frames(start, end, interval_per_tick);
             let error = if end <= start {
                 Some("The clip must end after it starts")
-            } else if frames(start, end, interval_per_tick) > MAX_FRAMES {
+            } else if frames == 0 {
+                // A tick of a demo of more than 120 ticks a second, as the recording refuses
+                Some("The clip must be at least a frame long")
+            } else if frames > MAX_FRAMES {
                 Some("The clip can be at most 2 minutes 46 seconds long")
             } else {
                 None
@@ -175,6 +179,21 @@ pub fn name_at(summary: &GameSummary, user_id: UserId, tick: u32) -> Option<Stri
     Some(name)
 }
 
+/// Whether a SourceTV clip can follow `player`: one who was on a team, not a spectator
+fn can_be_followed(player: &PlayerSummary) -> bool {
+    player.time_on_team.iter().any(|&ticks| ticks > 0)
+}
+
+/// Whether [`follow_choices`] offers the player `user_id`: not a spectator, nor the world or the
+/// console, which a highlight can name
+#[must_use]
+pub fn is_followable(summary: &GameSummary, user_id: UserId) -> bool {
+    summary
+        .players
+        .iter()
+        .any(|player| player.user_id == user_id && can_be_followed(player))
+}
+
 /// What a SourceTV clip can follow, as its dialog offers them: SourceTV's camera (none), then the
 /// players who were on a team, sorted by name
 #[must_use]
@@ -182,7 +201,7 @@ pub fn follow_choices(summary: &GameSummary) -> Vec<(String, Option<UserId>)> {
     let players = summary
         .players
         .iter()
-        .filter(|player| player.time_on_team.iter().any(|&ticks| ticks > 0));
+        .filter(|player| can_be_followed(player));
     std::iter::once(("SourceTV's camera".to_owned(), None))
         .chain(
             timeline::choices(players)
@@ -437,6 +456,12 @@ mod tests {
         assert_eq!(
             validate("9107", "9107", 9107, 0.015).unwrap_err().start,
             Some("The demo ends before this")
+        );
+        // A tick is a frame at 66.67 ticks a second, and none at 200
+        assert_eq!(validate("300", "301", 9107, 0.015), Ok((300, 301)));
+        assert_eq!(
+            validate("800", "801", 20_000, 0.005).unwrap_err().end,
+            Some("The clip must be at least a frame long")
         );
         assert_eq!(length_text(312, 845, 0.015), "8.0 s");
     }

@@ -21,6 +21,16 @@ fn test_can_follow() {
     assert!(!can_follow("say \"hi\""));
     assert!(!can_follow("a\nb"));
     assert!(!can_follow(" "));
+    // Each says why
+    assert_eq!(
+        follow_problem("\u{3000}"),
+        Some("TF2 can't be told to follow a blank name")
+    );
+    assert_eq!(
+        follow_problem("x; quit"),
+        Some("TF2 can't be told to follow a name with a quote, a semicolon or a line break")
+    );
+    assert_eq!(follow_problem("Sherlock"), None);
 }
 
 #[test]

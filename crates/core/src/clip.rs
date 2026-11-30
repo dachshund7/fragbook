@@ -10,8 +10,8 @@
 //! nothing in the clip. At the end, the video and the sound go in an MP4 in the output folder.
 //!
 //! However a recording ends, TF2 is let go: continued, its movie stopped, and its settings put
-//! back. If Fragbook dies, the guard (`guard`) does that, and the next start's [`clean_up`] is
-//! the backstop.
+//! back. If Fragbook dies, the guard (`guard`) does that, and the next start's `clean_up` is the
+//! backstop.
 
 #[cfg(target_os = "linux")]
 pub mod audio;
@@ -65,13 +65,27 @@ pub const MAX_FRAMES: u32 = 9_999;
 /// How far before the clip the demo skips to, so that the game has caught up by the start
 const LEAD: Duration = Duration::from_secs(2);
 
-/// Whether TF2's camera can be pointed at the player named `name`: `spec_player` takes only a
-/// name (or its start; not a user ID, nor an entity index, in a demo), in quotes, which a `"`
-/// would end and a line break split. Nor a `;`, which may end the command even in quotes, and
-/// would run the rest of the name as one.
+/// Why TF2's camera can't be pointed at the player named `name`, if it can't: `spec_player` takes
+/// only a name (or its start, so a blank one could be anyone's; not a user ID, nor an entity
+/// index, in a demo), in quotes, which a `"` would end and a line break split. Nor a `;`, which
+/// may end the command even in quotes, and would run the rest of the name as one.
+#[must_use]
+pub fn follow_problem(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        Some("TF2 can't be told to follow a blank name")
+    } else if name.len() > 128 {
+        Some("TF2 can't be told to follow a name this long")
+    } else if name.contains(['"', ';', '\n', '\r']) {
+        Some("TF2 can't be told to follow a name with a quote, a semicolon or a line break")
+    } else {
+        None
+    }
+}
+
+/// Whether TF2's camera can be pointed at the player named `name` ([`follow_problem`])
 #[must_use]
 pub fn can_follow(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 128 && !name.contains(['"', ';', '\n', '\r'])
+    follow_problem(name).is_none()
 }
 
 /// How long a clip of ticks `start` to `end` is, in seconds
@@ -247,8 +261,9 @@ pub enum Error {
     FramesStopped { frames: u32, expected: u32 },
     #[error("the clip has to start 4 s into the demo or later, once TF2 has loaded it")]
     TooEarly,
-    #[error("TF2 can't be told to follow {0}: a name with a quote or a semicolon can't be sent")]
-    CantFollow(String),
+    /// Why, as [`follow_problem`] says it
+    #[error("{0}")]
+    CantFollow(&'static str),
     #[error("the encoder stopped taking frames")]
     Stalled,
     #[error("TF2 quit")]

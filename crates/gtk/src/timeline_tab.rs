@@ -16,7 +16,11 @@ use fragbook_app::{
 use fragbook_core::demo::analyzer::{GameSummary, HighlightEvent, UserId};
 use gtk::{gio, glib};
 
-use crate::{images::Images, rendering::Rendering, segments};
+use crate::{
+    images::Images,
+    rendering::{Rendering, set_tooltip_on_demand},
+    segments,
+};
 
 mod imp {
     use std::cell::Cell;
@@ -587,10 +591,10 @@ fn highlight_menu(item: &glib::WeakRef<gtk::ListItem>) -> Option<gio::Menu> {
 fn row_menu(item: &gtk::ListItem) -> gtk::MenuButton {
     let button = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
-        .tooltip_text("Highlight Options")
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
+    set_tooltip_on_demand(&button, "Highlight Options");
     // Weak, as the item holds the row, which holds the button
     let item = item.downgrade();
     button.set_create_popup_func(move |button| {

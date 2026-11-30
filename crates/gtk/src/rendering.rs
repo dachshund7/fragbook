@@ -1,6 +1,6 @@
 //! What views share as they render: the flag a view raises meanwhile, which the handlers of
 //! widgets whose state the model owns check, so that a render doesn't come back as a click, and
-//! setting tooltips only as they change
+//! setting tooltips only as they change, or making them as they show
 
 use std::{cell::Cell, rc::Rc};
 
@@ -33,4 +33,19 @@ pub fn set_tooltip(widget: &impl IsA<gtk::Widget>, text: Option<&str>) {
     if widget.tooltip_text().as_deref() != text {
         widget.set_tooltip_text(text);
     }
+}
+
+/// Gives `widget` a tooltip of `text` made as it shows, for the widgets of a list's rows, which
+/// a `ListView` builds by the 200 as it first shows. Setting a tooltip on a visible widget, even
+/// one not in a window yet, grabs the X server and queries the pointer's position, about 150 µs
+/// under Xvfb, whatever GTK's version, as the text changes from none. The text is the widget's
+/// accessible label too, which GTK would otherwise take from the tooltip.
+pub fn set_tooltip_on_demand(widget: &impl IsA<gtk::Widget>, text: &'static str) {
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    widget.update_property(&[gtk::accessible::Property::Label(text)]);
+    widget.set_has_tooltip(true);
+    widget.connect_query_tooltip(move |_widget, _x, _y, _keyboard, tooltip| {
+        tooltip.set_text(Some(text));
+        true
+    });
 }

@@ -48,7 +48,7 @@ use crate::{
     header::HeaderEnd,
     images::Images,
     pickers::PickerButton,
-    rendering::set_tooltip,
+    rendering::{set_tooltip, set_tooltip_on_demand},
     search::{self, Search},
 };
 
@@ -293,7 +293,8 @@ impl DemoRow {
 
     /// Makes the menu and the tooltips of the demo shown as they show. Made by each bind, the
     /// menu's popover would cost a few milliseconds, and each tooltip a round trip to the display
-    /// server, as GTK looks for the pointer to update the tooltip under it.
+    /// server, as GTK looks for the pointer to update the tooltip under it. The tooltips that
+    /// never change are made as they show too, as the list builds its rows by the 200.
     fn make_on_demand(&self) {
         let imp = self.imp();
         imp.menu.set_create_popup_func({
@@ -306,6 +307,13 @@ impl DemoRow {
             }
         });
 
+        for (widget, text) in [
+            (imp.check_area.upcast_ref::<gtk::Widget>(), "Select"),
+            (imp.stv.upcast_ref(), "STV Demo"),
+            (imp.menu.upcast_ref(), "Demo Actions"),
+        ] {
+            set_tooltip_on_demand(widget, text);
+        }
         for (widget, tooltip) in [
             (imp.time.upcast_ref::<gtk::Widget>(), Tooltip::Recorded),
             (imp.bookmarks.upcast_ref(), Tooltip::Bookmarks),

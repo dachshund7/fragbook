@@ -17,7 +17,6 @@ template $FragbookDemoRow: Gtk.Box {
   // would check itself as the button comes up, after the model has set it.
   Gtk.Box check_area {
     valign: center;
-    tooltip-text: "Select";
 
     Gtk.CheckButton check {
       can-target: false;
@@ -94,7 +93,6 @@ template $FragbookDemoRow: Gtk.Box {
 
       Gtk.Image stv {
         icon-name: "camera-video-symbolic";
-        tooltip-text: "STV Demo";
       }
 
       // Says when as its tooltip, made as it shows, and as its accessible name, which the page's
@@ -137,7 +135,6 @@ template $FragbookDemoRow: Gtk.Box {
 
   Gtk.MenuButton menu {
     icon-name: "view-more-symbolic";
-    tooltip-text: "Demo Actions";
     valign: center;
 
     styles [

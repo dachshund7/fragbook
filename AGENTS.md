@@ -42,7 +42,7 @@ Fixtures live in `crates/core/src/tests/data/demos/`, and test paths are relativ
 
 ### Runtime files (Linux)
 
-- Logs: stdout and `~/.local/share/fragbook/logs/logs.log`. Debug builds log at trace level. `paths.rs` has the directories, and Windows' too.
+- Logs: stdout and `~/.local/share/fragbook/logs/logs.log`. Debug builds log at trace level. `paths.rs` has the directories, and Windows' too, and the library's and the play history's file names for each build (`library_db`, `plays_db`), so that each UI opens the same.
 - Parsed-demo cache: `~/.cache/fragbook/parsed/`, or `parsed-dev/` for debug builds, so that a dev build and an installed release don't delete each other's entries.
 - The library: `~/.local/share/fragbook/library.db`, or `library-dev.db` for debug builds, with SQLite's `-wal` and `-shm` beside it. Deleting it costs a scan and decoding the parsed-demo cache again, nothing more.
 - The play history: `~/.local/share/fragbook/plays.db`, or `plays-dev.db` for debug builds, with `plays.db.bak` beside it. Unlike everything else here, it can't be made again: don't delete it, and don't point a test at it.

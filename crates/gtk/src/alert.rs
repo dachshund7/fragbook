@@ -78,10 +78,16 @@ impl Alert {
         imp.body.set_label(body);
         imp.body.set_visible(!body.is_empty());
         imp.confirm.set_label(confirm);
-        imp.confirm.add_css_class(match appearance {
-            Appearance::Suggested => "suggested-action",
-            Appearance::Destructive => "destructive-action",
-        });
+        match appearance {
+            Appearance::Suggested => {
+                imp.confirm.add_css_class("suggested-action");
+                // So that Return in its fields confirms
+                alert.set_default_widget(Some(&*imp.confirm));
+            }
+            // Never the default, which Return pressed on a selectable label, as an error is,
+            // presses too
+            Appearance::Destructive => imp.confirm.add_css_class("destructive-action"),
+        }
 
         imp.confirm.connect_clicked(move |_button| on_confirm());
         imp.cancel.connect_clicked({

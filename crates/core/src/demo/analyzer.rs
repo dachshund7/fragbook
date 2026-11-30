@@ -818,6 +818,15 @@ impl PlayerState {
 
     /// Forgets the pending uber, which wasn't one, so that it's no other's first sight, and
     /// returns its index in the highlights
+    /// The player left, or connected again: the charge their medigun had says nothing of the
+    /// next connection's, which starts at 0, and the player resource's falling to 0 as they leave
+    /// isn't an uber
+    fn forget_charge(&mut self) {
+        self.medigun_charge = Charge::default();
+        self.resource_charge = None;
+        self.pending_uber = None;
+    }
+
     fn disprove_pending_uber(&mut self) -> Option<usize> {
         let index = self.pending_uber.take()?.index;
         if self.last_seen_uber.is_some_and(|last| last.index == index) {
@@ -1068,6 +1077,7 @@ impl Players {
         if let Some(player) = self.get_mut(user_id) {
             player.handle_life_end(teams_switched, tick);
             player.connected = false;
+            player.forget_charge();
         }
     }
 
@@ -1148,6 +1158,7 @@ impl Players {
             player.present_this_round = true;
             // The server counts the new connection's stats from 0
             player.stats.start_new_session();
+            player.forget_charge();
 
             self.by_user_id.insert(user_id, player);
             self.aliases.insert(old_user_id, user_id);
@@ -2155,8 +2166,9 @@ impl GameDetailsAnalyzer {
         // The medics whose charge changed, from what to what
         let mut charge_changes = Vec::new();
         for (field, slot, value) in props {
-            // A slot keeps the values of the player who left it until someone else takes it
-            if matches!(field, ResourceProp::Stat(_))
+            // A slot keeps the values of the player who left it until someone else takes it, but
+            // for the charge, which falls to 0 (that isn't a Vaccinator's chunk deployed)
+            if matches!(field, ResourceProp::Stat(_) | ResourceProp::ChargeLevel)
                 && self.resource_connected.get(&slot) == Some(&false)
             {
                 continue;
@@ -2170,6 +2182,8 @@ impl GameDetailsAnalyzer {
             };
 
             match field {
+                // Where the demo has no `player_disconnect` for the player
+                ResourceProp::Connected if value == 0 => player.forget_charge(),
                 ResourceProp::UserId | ResourceProp::Connected => {}
                 // In percent. Only servers in tournament mode send it, matchmaking included
                 // (`CTFPlayerResource::UpdatePlayerData`), and 0 everywhere else. So it's taken
@@ -4217,6 +4231,81 @@ fn test_resource_ubers() {
             1000, 10_007, 20_100, 50_000, 60_000, 70_000, 80_000, 90_004, 100_000
         ]
     );
+}
+
+/// A medic leaving is no uber: the player resource keeps their slot until someone takes it, and
+/// their charge falls to 0 there, which would read as a Vaccinator's last chunk, whether the update
+/// saying they left comes with it or their disconnect before it
+#[test]
+fn test_a_medic_leaving_is_no_uber() {
+    use tf_demo_parser::demo::message::packetentities::BaselineIndex;
+
+    let mut analyzer = analyzer_with_players(&[2, 3, 4]);
+    let identifier = |table: &str, slot: u32| SendPropIdentifier::new(table, &format!("{slot:03}"));
+    for slot in [2, 3, 4] {
+        for (table, field) in [
+            ("m_iChargeLevel", ResourceProp::ChargeLevel),
+            ("m_bConnected", ResourceProp::Connected),
+        ] {
+            analyzer
+                .resource_props
+                .insert(identifier(table, slot), (field, EntityId::from(slot)));
+        }
+    }
+    let parser_state = ParserState::new(24, |_| true, false);
+    let update = |analyzer: &mut GameDetailsAnalyzer, tick: u32, props: &[(&str, u32, i64)]| {
+        analyzer.demo_tick = DemoTick::from(tick);
+        let props = props
+            .iter()
+            .map(|&(table, slot, value)| SendProp {
+                index: 0,
+                identifier: identifier(table, slot),
+                value: SendPropValue::Integer(value),
+            })
+            .collect();
+        analyzer.handle_player_resource(
+            &PacketEntity {
+                server_class: ClassId::from(0),
+                entity_index: EntityId::from(40u32),
+                props,
+                in_pvs: true,
+                update_type: UpdateType::Delta,
+                serial_number: 0,
+                delay: None,
+                delta: None,
+                baseline_index: BaselineIndex::default(),
+            },
+            &parser_state,
+        );
+    };
+
+    update(
+        &mut analyzer,
+        1000,
+        &[
+            ("m_iChargeLevel", 2, 24),
+            ("m_iChargeLevel", 3, 24),
+            ("m_iChargeLevel", 4, 80),
+        ],
+    );
+    // Medic 2 leaves as medic 4 deploys a chunk
+    update(
+        &mut analyzer,
+        2000,
+        &[
+            ("m_bConnected", 2, 0),
+            ("m_iChargeLevel", 2, 0),
+            ("m_iChargeLevel", 4, 55),
+        ],
+    );
+    // Medic 3's disconnect comes before the resource's update
+    analyzer
+        .players
+        .player_leave(false, UserId::from(3u16), DemoTick::from(3000));
+    update(&mut analyzer, 3005, &[("m_iChargeLevel", 3, 0)]);
+
+    let summary = analyzer.into_output(&parser_state);
+    assert_eq!(uber_ticks(&summary), [2000]);
 }
 
 /// The ticks of the ubers in the summary's highlights

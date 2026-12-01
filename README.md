@@ -25,7 +25,7 @@ libadwaita app. A native Windows app is planned.
   rename or delete them, and searched and sorted as one list
 - **Search** by map, server, players, the classes they played, tags, bookmarks, folder, date,
   length and more, with `OR`, `-` to leave out, and parentheses:
-  `player:76561197970669109 class:medic recorded:-30d -tag:watched`. See the
+  `player:76561197970669109 class:medic recorded:-30d -has:played`. See the
   [search syntax](https://github.com/dachshund7/fragbook/wiki/Search-syntax), which the app's
   Search Syntax page also explains
 - **Scoreboards** for every player and every round, rebuilt from everything the demo holds,

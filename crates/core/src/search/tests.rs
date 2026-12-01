@@ -20,7 +20,6 @@ struct Demo {
     folder_path: String,
     tags: Vec<String>,
     bookmarks: Vec<String>,
-    killstreaks: Vec<String>,
     recorded: i64,
     length: i64,
     size: i64,
@@ -229,7 +228,6 @@ fn truth(query: &str, demo: &Demo) -> Truth {
         folder_path: &demo.folder_path,
         tags: &demo.tags,
         bookmarks: &demo.bookmarks,
-        killstreaks: &demo.killstreaks,
         recorded: demo.recorded,
         length: demo.length,
         size: demo.size,
@@ -327,15 +325,13 @@ fn test_fields() {
     assert_eq!(which("client:sherlock"), [true, false, true]);
     assert_eq!(which("client:sourcetv"), [false, true, false]);
     assert_eq!(which("tag:pub"), [true, false, false]);
-    assert_eq!(which("event:general"), [true, false, false]);
+    assert_eq!(which("bookmark:general"), [true, false, false]);
     assert_eq!(which("folder:sherlock"), [false, true, false]);
     assert_eq!(which("folder:tf/demos"), [true, true, false]);
     assert_eq!(which("type:stv"), [false, true, false]);
     assert_eq!(which("type:pov"), [true, false, true]);
     assert_eq!(which("has:tags"), [true, false, false]);
-    assert_eq!(which("has:events"), [true, false, false]);
     assert_eq!(which("has:bookmarks"), [true, false, false]);
-    assert_eq!(which("has:killstreaks"), [false, false, false]);
     assert_eq!(which("-has:tags"), [false, true, true]);
     assert_eq!(which("has:played"), [false, true, false]);
     assert_eq!(which("-has:played"), [true, false, true]);
@@ -400,6 +396,13 @@ fn test_errors_match_nothing() {
         ("player:>x", ProblemKind::CantCompare(super::Field::Player)),
         ("length:30min..20min upward", ProblemKind::ReversedRange),
         ("has:wings", ProblemKind::UnknownHas("wings".into())),
+        // No longer taken: has:bookmarks is what has:events found but the killstreaks TF2 marks,
+        // which streak: finds better
+        ("has:events", ProblemKind::UnknownHas("events".into())),
+        (
+            "has:killstreaks",
+            ProblemKind::UnknownHas("killstreaks".into()),
+        ),
         ("type:hltv", ProblemKind::UnknownType("hltv".into())),
         (
             "player:https://steamcommunity.com/id/sherlock",

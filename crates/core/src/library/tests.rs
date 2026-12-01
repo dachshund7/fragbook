@@ -185,6 +185,33 @@ fn test_a_scan_adds_changes_and_removes_demos() {
     assert_eq!(fixture.find(""), ["a"]);
 }
 
+/// The killstreaks TF2 marks in a sidecar aren't searched, which `streak:` does better: only the
+/// bookmarks are
+#[test]
+fn test_a_search_finds_bookmarks_not_killstreaks() {
+    let fixture = Fixture::new();
+    let a = fixture.demo("a.dem");
+    let b = fixture.demo("b.dem");
+    fs::write(
+        Path::new(&a).with_extension("json"),
+        r#"{"events":[{"name":"Bookmark","value":"Clutch","tick":5},{"name":"Killstreak","value":"6","tick":9}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        Path::new(&b).with_extension("json"),
+        r#"{"events":[{"name":"Killstreak","value":"6","tick":9}]}"#,
+    )
+    .unwrap();
+    fixture.scan();
+    assert_eq!(fixture.find("has:bookmarks"), ["a"]);
+    assert_eq!(fixture.find("-has:bookmarks"), ["b"]);
+    assert_eq!(fixture.find("bookmark:clutch"), ["a"]);
+    assert_eq!(fixture.find("clutch"), ["a"]);
+    // The header has no 6, so only the killstreaks could match it
+    assert_eq!(fixture.find("bookmark:6"), Vec::<String>::new());
+    assert_eq!(fixture.find("6"), Vec::<String>::new());
+}
+
 #[test]
 fn test_an_unavailable_folder_keeps_its_demos_hidden() {
     let fixture = Fixture::new();
@@ -635,7 +662,7 @@ fn test_known_values() {
     let a = fixture.demo("a.dem");
     fs::write(
         Path::new(&a).with_extension("json"),
-        r#"{"tags":["pub"],"events":[{"name":"Bookmark","value":"general","tick":5}]}"#,
+        r#"{"tags":["pub"],"events":[{"name":"Bookmark","value":"general","tick":5},{"name":"Killstreak","value":"6","tick":9}]}"#,
     )
     .unwrap();
     fixture.scan();
@@ -654,7 +681,8 @@ fn test_known_values() {
             .unwrap(),
         ["pub"]
     );
-    assert_eq!(known.events, ["general"]);
+    // Not the killstreak's
+    assert_eq!(known.bookmarks, ["general"]);
     assert!(
         known
             .servers

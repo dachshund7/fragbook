@@ -425,7 +425,7 @@ pub enum Field {
     Chat,
     Kill,
     Tag,
-    Event,
+    Bookmark,
     Folder,
     Recorded,
     Length,
@@ -445,7 +445,7 @@ impl Field {
         Self::Chat,
         Self::Kill,
         Self::Tag,
-        Self::Event,
+        Self::Bookmark,
         Self::Folder,
         Self::Recorded,
         Self::Length,
@@ -474,7 +474,7 @@ impl Field {
             Self::Chat => "chat",
             Self::Kill => "kill",
             Self::Tag => "tag",
-            Self::Event => "event",
+            Self::Bookmark => "bookmark",
             Self::Folder => "folder",
             Self::Recorded => "recorded",
             Self::Length => "length",
@@ -512,7 +512,7 @@ impl Field {
                 "A kill a player made, warm-ups aside: its weapon as the kill feed or the game names it (kill:black_rose, kill:\"festive knife\"), the victim's class (kill:medic), or drop or airshot; kill:(backstab medic) is one kill"
             }
             Self::Tag => "A tag",
-            Self::Event => "The text of a bookmark or killstreak",
+            Self::Bookmark => "The text of a bookmark",
             Self::Folder => "The folder's label or path",
             Self::Recorded => "When it was recorded, e.g. recorded:2026-10 or recorded:-7d",
             Self::Length => "How long it plays, e.g. length:>20min or length:10:00..30:00",
@@ -540,7 +540,7 @@ impl Field {
             | Self::Client
             | Self::Player
             | Self::Tag
-            | Self::Event
+            | Self::Bookmark
             | Self::Folder
             | Self::Recorded
             | Self::Length
@@ -568,7 +568,7 @@ impl Field {
             | Self::Map
             | Self::Server
             | Self::Tag
-            | Self::Event
+            | Self::Bookmark
             | Self::Folder
             | Self::Chat => Kind::Text,
             // A name in the header, or the SteamID of the player who recorded the demo
@@ -668,29 +668,20 @@ impl Count {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Has {
     Tags,
-    Events,
+    /// Made in TF2 or in the app, without the killstreaks TF2 marks, which `streak:` finds better
     Bookmarks,
-    Killstreaks,
     /// Played from the app, or marked as played
     Played,
 }
 
 impl Has {
-    pub const ALL: [Self; 5] = [
-        Self::Tags,
-        Self::Events,
-        Self::Bookmarks,
-        Self::Killstreaks,
-        Self::Played,
-    ];
+    pub const ALL: [Self; 3] = [Self::Tags, Self::Bookmarks, Self::Played];
 
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Tags => "tags",
-            Self::Events => "events",
             Self::Bookmarks => "bookmarks",
-            Self::Killstreaks => "killstreaks",
             Self::Played => "played",
         }
     }
@@ -947,7 +938,7 @@ impl Problem {
             }
             K::ReversedRange => "A range goes from the smaller value to the larger one".to_owned(),
             K::UnknownHas(value) => format!(
-                "has:{value} isn't known; has: takes tags, events, bookmarks, killstreaks or played"
+                "has:{value} isn't known; has: takes tags, bookmarks or played"
             ),
             K::UnknownType(value) => {
                 format!("type:{value} isn't known; type: takes pov or stv")

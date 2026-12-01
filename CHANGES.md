@@ -24,7 +24,7 @@ Linux and GNOME.
   and parentheses group, as in `map:upward OR map:badwater -tag:scrim`. Its fields are `name:`,
   `map:`, `server:`, `client:`, `player:` (anyone in the demo, by any name they had or by SteamID),
   `class:` (with a `player:`, the class that player played), `chat:` (what a player said), `tag:`,
-  `event:`, `folder:`, `recorded:` (`recorded:2026`, `recorded:-30d`, `recorded:<2026-06`),
+  `bookmark:`, `folder:`, `recorded:` (`recorded:2026`, `recorded:-30d`, `recorded:<2026-06`),
   `length:` (`length:>20min`), `size:`, `type:` and `has:`, and the counts `kills:`, `deaths:`,
   `assists:`, `ubers:`, `headshots:`, `backstabs:`, `dominations:`, `airshots:` and `streak:` (the
   most kills in one life), as in `client:me streak:>=10`, and `kill:`, a kill a player made, by its
@@ -146,5 +146,7 @@ Linux and GNOME.
 
 - DemoMan's packages, the Debian package, the AppImage and the Windows installer: Fragbook comes
   as a tarball for Linux, and a native Windows app is planned
-- DemoMan's search language, such as `!tag:scrim`, which the new one replaces (`-tag:scrim`)
+- DemoMan's search language, such as `!tag:scrim`, which the new one replaces (`-tag:scrim`). Its
+  `has:events` is `has:bookmarks`, which leaves out the killstreaks TF2 marks in a demo's `.json`,
+  as the search does everywhere: `streak:` finds streaks, any player's
 - Automatic updates

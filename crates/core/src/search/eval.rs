@@ -19,8 +19,8 @@ pub struct Candidate<'a> {
     pub folder_label: &'a str,
     pub folder_path: &'a str,
     pub tags: &'a [String],
+    /// The text of its bookmarks, without the killstreaks TF2 marks
     pub bookmarks: &'a [String],
-    pub killstreaks: &'a [String],
     /// When it was recorded: the file's mtime, in seconds since the epoch
     pub recorded: i64,
     /// How long it plays, in whole seconds
@@ -328,9 +328,7 @@ fn eval<'n, 'a>(
         Node::Term(term) => eval_term(term, demo, scope),
         Node::Has(has) => match has {
             Has::Tags => !demo.tags.is_empty(),
-            Has::Events => !demo.bookmarks.is_empty() || !demo.killstreaks.is_empty(),
             Has::Bookmarks => !demo.bookmarks.is_empty(),
-            Has::Killstreaks => !demo.killstreaks.is_empty(),
             Has::Played => demo.played,
         }
         .into(),
@@ -406,7 +404,6 @@ fn demo_text<'a>(demo: &Candidate<'a>) -> impl Iterator<Item = &'a str> {
         .chain(demo.hostname)
         .chain(demo.tags.iter().map(String::as_str))
         .chain(demo.bookmarks.iter().map(String::as_str))
-        .chain(demo.killstreaks.iter().map(String::as_str))
 }
 
 /// Whether one of `values` passes a test of text
@@ -453,13 +450,7 @@ fn eval_term(term: &Term, demo: &Candidate, scope: Scope) -> Truth {
             [demo.folder_label, demo.folder_path].into_iter(),
         ),
         Field::Tag => text_matches(&term.test, demo.tags.iter().map(String::as_str)),
-        Field::Event => text_matches(
-            &term.test,
-            demo.bookmarks
-                .iter()
-                .chain(demo.killstreaks)
-                .map(String::as_str),
-        ),
+        Field::Bookmark => text_matches(&term.test, demo.bookmarks.iter().map(String::as_str)),
         Field::Recorded => number(demo.recorded),
         Field::Length => number(demo.length),
         Field::Size => number(demo.size),

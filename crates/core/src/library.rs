@@ -112,7 +112,8 @@ pub struct KnownValues {
     pub servers: Vec<String>,
     pub clients: Vec<String>,
     pub tags: Vec<String>,
-    pub events: Vec<String>,
+    /// The bookmarks' text, without the killstreaks'
+    pub bookmarks: Vec<String>,
     /// The players seen in the most demos first
     pub players: Vec<KnownPlayer>,
 }
@@ -804,8 +805,8 @@ struct FoldedDemo {
     client: String,
     hostname: Option<String>,
     tags: Vec<String>,
+    /// Without the killstreaks TF2 marks, which a search doesn't look at
     bookmarks: Vec<String>,
-    killstreaks: Vec<String>,
     recorded: i64,
     length: i64,
     size: i64,
@@ -815,13 +816,6 @@ struct FoldedDemo {
 impl FoldedDemo {
     /// The text of `demo`, recorded on the server named `hostname` if it's known
     fn new(demo: &Demo, hostname: Option<&str>) -> Self {
-        let events = |kind: DemoEventType| -> Vec<String> {
-            demo.events
-                .iter()
-                .filter(|event| event.name == kind)
-                .map(|event: &DemoEvent| fold(&event.value))
-                .collect()
-        };
         Self {
             name: fold(&demo.name),
             map: fold(&demo.map_name),
@@ -829,8 +823,12 @@ impl FoldedDemo {
             client: fold(&demo.client_name),
             hostname: hostname.map(fold),
             tags: demo.tags.iter().map(|tag| fold(tag)).collect(),
-            bookmarks: events(DemoEventType::Bookmark),
-            killstreaks: events(DemoEventType::Killstreak),
+            bookmarks: demo
+                .events
+                .iter()
+                .filter(|event| event.name == DemoEventType::Bookmark)
+                .map(|event| fold(&event.value))
+                .collect(),
             recorded: i64::try_from(demo.birthtime).unwrap_or(i64::MAX),
             length: whole_seconds(demo.playback_time),
             size: i64::try_from(demo.filesize).unwrap_or(i64::MAX),
@@ -848,7 +846,6 @@ impl FoldedDemo {
             client: &self.client,
             tags: &self.tags,
             bookmarks: &self.bookmarks,
-            killstreaks: &self.killstreaks,
             recorded: self.recorded,
             length: self.length,
             size: self.size,
@@ -1030,7 +1027,7 @@ fn known_values(connection: &mut Connection, folders: &[&str]) -> rusqlite::Resu
     let mut clients = HashSet::new();
     let mut servers = HashSet::new();
     let mut tags = HashSet::new();
-    let mut events = HashSet::new();
+    let mut bookmarks = HashSet::new();
     // By SteamID and name, the number of demos
     let mut players: HashMap<(i64, String), usize> = HashMap::new();
     for folder in folders {
@@ -1049,10 +1046,11 @@ fn known_values(connection: &mut Connection, folders: &[&str]) -> rusqlite::Resu
             let json: String = row.get(5)?;
             tags.extend(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default());
             let json: String = row.get(6)?;
-            events.extend(
+            bookmarks.extend(
                 serde_json::from_str::<Vec<DemoEvent>>(&json)
                     .unwrap_or_default()
                     .into_iter()
+                    .filter(|event| event.name == DemoEventType::Bookmark)
                     .map(|event| event.value),
             );
         }
@@ -1092,7 +1090,7 @@ fn known_values(connection: &mut Connection, folders: &[&str]) -> rusqlite::Resu
         servers: servers.into_iter().collect(),
         clients: clients.into_iter().collect(),
         tags: tags.into_iter().collect(),
-        events: events.into_iter().collect(),
+        bookmarks: bookmarks.into_iter().collect(),
         players: known_players,
     })
 }

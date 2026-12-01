@@ -75,7 +75,7 @@ pub struct KnownValues {
     servers: Vec<Folded<String>>,
     clients: Vec<Folded<String>>,
     tags: Vec<Folded<String>>,
-    events: Vec<Folded<String>>,
+    bookmarks: Vec<Folded<String>>,
     folders: Vec<Folded<String>>,
     /// The players seen in the most demos first, with their names folded
     players: Vec<Folded<KnownPlayer>>,
@@ -109,7 +109,7 @@ impl KnownValues {
             mut servers,
             mut clients,
             mut tags,
-            mut events,
+            mut bookmarks,
             players,
         } = known;
         for values in [
@@ -118,7 +118,7 @@ impl KnownValues {
             &mut servers,
             &mut clients,
             &mut tags,
-            &mut events,
+            &mut bookmarks,
             &mut folders,
         ] {
             sort_ignoring_case(values);
@@ -137,7 +137,7 @@ impl KnownValues {
             servers: folded(servers),
             clients: folded(clients),
             tags: folded(tags),
-            events: folded(events),
+            bookmarks: folded(bookmarks),
             folders: folded(folders),
             players: players
                 .into_iter()
@@ -179,7 +179,7 @@ impl KnownValues {
             Field::Server => plain(&self.servers),
             Field::Client => plain(&self.clients),
             Field::Tag => plain(&self.tags),
-            Field::Event => plain(&self.events),
+            Field::Bookmark => plain(&self.bookmarks),
             Field::Folder => plain(&self.folders),
             Field::Class => fixed(&mut Class::ALL.iter().map(|class| class.name())),
             // As `kill:` reads them, so that "black rose" finds black_rose
@@ -290,7 +290,7 @@ const fn completes_values(field: Field) -> bool {
         | Field::Class
         | Field::Kill
         | Field::Tag
-        | Field::Event
+        | Field::Bookmark
         | Field::Folder => true,
         Field::Recorded | Field::Length | Field::Size | Field::Chat | Field::Count(_) => false,
     }
@@ -469,6 +469,7 @@ mod tests {
                     "koth_product".into(),
                 ],
                 tags: vec!["pub".into(), "good game".into()],
+                bookmarks: vec!["uber drop".into()],
                 players: vec![
                     KnownPlayer {
                         name: "Sherlock".into(),
@@ -567,7 +568,7 @@ mod tests {
                 servers: vec!["a".into()],
                 clients: vec!["a".into()],
                 tags: vec!["a".into()],
-                events: vec!["a".into()],
+                bookmarks: vec!["a".into()],
                 players: vec![KnownPlayer {
                     name: "a".into(),
                     steam_id: 76_561_197_970_669_109,
@@ -634,12 +635,14 @@ mod tests {
         assert_eq!(labels("MAP:PL_U", None), ["pl_upward"]);
         assert_eq!(labels("type:", None), ["pov", "stv"]);
         assert_eq!(labels("has:ta", None), ["tags"]);
-        assert_eq!(labels("has:t", None), ["tags", "events", "killstreaks"]);
+        assert_eq!(labels("has:s", None), ["tags", "bookmarks"]);
         // A flag has no operators, so "=t" is no flag's name
         assert_eq!(labels("has:=t", None), Vec::<String>::new());
         assert_eq!(labels("class:med", None), ["medic"]);
         assert_eq!(labels("folder:", None), ["Demos"]);
         assert_eq!(labels("tag:\"good", None), ["good game"]);
+        // The bookmarks' text, not the tags'
+        assert_eq!(labels("bookmark:", None), ["uber drop"]);
         assert_eq!(labels("recorded:2", None), Vec::<String>::new());
         assert_eq!(labels("nope:x", None), Vec::<String>::new());
     }

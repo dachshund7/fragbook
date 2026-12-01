@@ -42,8 +42,8 @@ use writer::{Job, Writer};
 
 use crate::{
     demo::{
-        Demo, DemoEvent, FileStamp, Fingerprint, SortKey, analyzer::GameSummary, compare_demos_by,
-        error::Result,
+        Demo, DemoEvent, FileStamp, Fingerprint, SortKey, analyzer::GameSummary, error::Result,
+        sort_demos_by,
     },
     plays::PlayStats,
     search::{Candidate, Count, Field, Found, Needs, Player, Query, Truth, fold},
@@ -340,9 +340,7 @@ impl Library {
                 Truth::False => {}
             }
         }
-        result
-            .hits
-            .sort_unstable_by(|a, b| compare_demos_by(key, reverse, &a.demo, &b.demo));
+        sort_demos_by(&mut result.hits, key, reverse, |hit| &*hit.demo);
         Ok(result)
     }
 

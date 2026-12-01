@@ -12,7 +12,7 @@ use std::{
 use tempfile::TempDir;
 
 use crate::{
-    demo::{Demo, FileStamp, analyzer::GameSummary, read_demo},
+    demo::{Demo, FileStamp, SortKey, analyzer::GameSummary, read_demo, sort_demos_by},
     game_summaries::GameSummaries,
     parsed_demo_cache::ParsedDemoCache,
 };
@@ -295,13 +295,25 @@ fn test_same_header() {
     }
 }
 
+/// The paths of `demos` sorted by `key`, from either order to begin with
+fn sorted_paths<'a>(key: SortKey, reverse: bool, demos: &[&'a Demo]) -> Vec<&'a str> {
+    let sort = |mut demos: Vec<&'a Demo>| {
+        sort_demos_by(&mut demos, key, reverse, |demo| *demo);
+        demos
+            .into_iter()
+            .map(|demo| demo.path.as_str())
+            .collect::<Vec<_>>()
+    };
+    let paths = sort(demos.to_vec());
+    assert_eq!(sort(demos.iter().rev().copied().collect()), paths);
+    paths
+}
+
 /// Sorted by the number of bookmarks, the killstreaks TF2 marked don't count, as a row's count
 /// leaves them out
 #[test]
 fn test_sort_by_bookmarks() {
-    use std::cmp::Ordering;
-
-    use crate::demo::{DemoEvent, DemoEventType, SortKey, compare_demos_by};
+    use crate::demo::{DemoEvent, DemoEventType};
 
     let event = |name, tick| DemoEvent {
         name,
@@ -310,22 +322,140 @@ fn test_sort_by_bookmarks() {
     };
     let demo = read_demo(TEST_DEMO).unwrap();
 
-    // Five killstreaks, and two bookmarks: the second has more
+    // Five killstreaks, and two bookmarks: the second has more. Their paths, which order demos
+    // with as many, are the other way round, so that only the counts give this order.
     let mut killstreaks = demo.clone();
-    killstreaks.path = "/demos/a.dem".into();
+    killstreaks.path = "/demos/b.dem".into();
     killstreaks.events = (0..5)
         .map(|tick| event(DemoEventType::Killstreak, tick))
         .collect();
     let mut bookmarks = demo;
-    bookmarks.path = "/demos/b.dem".into();
+    bookmarks.path = "/demos/a.dem".into();
     bookmarks.events = (0..2)
         .map(|tick| event(DemoEventType::Bookmark, tick))
         .collect();
 
-    let sort =
-        |reverse| compare_demos_by(SortKey::BookmarkCount, reverse, &killstreaks, &bookmarks);
-    assert_eq!(sort(false), Ordering::Less);
-    assert_eq!(sort(true), Ordering::Greater);
+    let sort = |reverse| sorted_paths(SortKey::BookmarkCount, reverse, &[&killstreaks, &bookmarks]);
+    assert_eq!(sort(false), ["/demos/b.dem", "/demos/a.dem"]);
+    assert_eq!(sort(true), ["/demos/a.dem", "/demos/b.dem"]);
+}
+
+/// Sorted by file name or map name, capitals and accents don't set names apart, as they don't for
+/// the search, and the numbers in them go in order
+#[test]
+fn test_sort_by_name() {
+    // In order, which isn't their bytes': those have "Zeta" before "alpha", "borneo" before
+    // "bädwater" and "alpha10" before "alpha2"
+    const NAMES: [&str; 11] = [
+        "2025-12-31_23-59-59",
+        "2026-01-01_00-00-00",
+        // Names that fold alike, by their bytes
+        "Alpha",
+        "alpha",
+        // One number written two ways, by its text
+        "alpha02",
+        "alpha2",
+        "Alpha10",
+        "alpha0100",
+        "bädwater",
+        "borneo",
+        "Zeta",
+    ];
+    let demo = read_demo(TEST_DEMO).unwrap();
+    let named = |name: &str, path: String| {
+        let mut demo = demo.clone();
+        demo.name = name.into();
+        demo.map_name = name.into();
+        demo.path = path;
+        demo
+    };
+    // The paths are in the other order, so that the names' order doesn't come from them
+    let demos: Vec<Demo> = (0..NAMES.len())
+        .rev()
+        .zip(NAMES)
+        .map(|(number, name)| named(name, format!("/demos/{number:02}.dem")))
+        .collect();
+    let in_order: Vec<&str> = demos.iter().map(|demo| demo.path.as_str()).collect();
+    let reversed: Vec<&str> = in_order.iter().rev().copied().collect();
+    // From another order than either expected
+    let mut shuffled: Vec<&Demo> = demos.iter().collect();
+    shuffled.rotate_left(4);
+    shuffled.swap(0, 5);
+    for key in [SortKey::Name, SortKey::MapName] {
+        assert_eq!(sorted_paths(key, false, &shuffled), in_order, "{key:?}");
+        assert_eq!(sorted_paths(key, true, &shuffled), reversed, "{key:?}");
+    }
+
+    // The same name, by path
+    let a = named("alpha", "/demos/a.dem".into());
+    let b = named("alpha", "/demos/b.dem".into());
+    assert_eq!(
+        sorted_paths(SortKey::Name, false, &[&b, &a]),
+        ["/demos/a.dem", "/demos/b.dem"]
+    );
+}
+
+#[test]
+fn test_natural_order() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    use crate::demo::natural_order;
+
+    /// What the random texts are made of
+    const ALPHABET: [&str; 12] = ["0", "00", "1", "2", "9", "10", "a", "B", "_", "-", " ", "é"];
+
+    for (a, b, ordering) in [
+        ("demo2", "demo10", Less),
+        ("cp_process_f12", "cp_process_f5", Greater),
+        ("demo", "demo1", Less),
+        ("", "0", Less),
+        ("", "", Equal),
+        // The zeros a number starts with don't count
+        ("demo02", "demo2", Equal),
+        ("demo002x", "demo2a", Greater),
+        ("0", "000", Equal),
+        ("00", "1", Less),
+        // Each number of a name
+        ("1.9.3", "1.10.2", Less),
+        ("match2-round10", "match2-round9", Greater),
+        // Longer than any integer
+        (
+            "99999999999999999999999999999999999999998",
+            "99999999999999999999999999999999999999999",
+            Less,
+        ),
+        (
+            "100000000000000000000000000000000000000000",
+            "99999999999999999999999999999999999999999",
+            Greater,
+        ),
+        // A digit and another character, by their bytes
+        ("a1", "aa", Less),
+        ("a1", "a-", Greater),
+        ("ä1", "ä", Greater),
+    ] {
+        assert_eq!(natural_order(a, b), ordering, "{a:?} and {b:?}");
+        assert_eq!(natural_order(b, a), ordering.reverse(), "{b:?} and {a:?}");
+    }
+
+    // It's an order: sorted by it, every text is before each that follows it. Texts no pair of
+    // which it could order that way, as it could none of a < b < c < a, would fail here.
+    let mut rng = fastrand::Rng::with_seed(0x0050_27ed);
+    let mut texts: Vec<String> = (0..1500)
+        .map(|_| {
+            let len = rng.usize(0..8);
+            (0..len)
+                .map(|_| ALPHABET[rng.usize(0..ALPHABET.len())])
+                .collect()
+        })
+        .collect();
+    texts.sort_by(|a, b| natural_order(a, b));
+    for (index, a) in texts.iter().enumerate() {
+        for b in &texts[index..] {
+            assert_ne!(natural_order(a, b), Greater, "{a:?} and {b:?}");
+            assert_ne!(natural_order(b, a), Less, "{b:?} and {a:?}");
+        }
+    }
 }
 
 /// The name of the server a POV demo was recorded on is read from its start, as its parse has it

@@ -118,6 +118,9 @@ Linux and GNOME.
   `.json` can't follow the demo is undone
 - Demos with a dot in their names, such as `match v1.2.dem`, were left out of the list or showed
   another demo
+- Sorted by file name or map name, every name that starts with a capital letter came before the
+  others, and `demo10` before `demo2`. Names sort as the search reads them now, whatever their
+  capitals and accents, with the numbers in them in order
 - A folder with letters beyond Latin-1 in its path, such as `/home/иван/demos`, crashed the
   folder list
 - Clearing the tags of a demo without a `.json` failed

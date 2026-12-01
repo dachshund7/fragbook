@@ -81,12 +81,16 @@ pub fn bookmark_count(demo: &Demo) -> String {
 }
 
 /// What the tooltip of a row's bookmark count says: each bookmark's text and tick, a line each,
-/// if the demo has any
+/// if the demo has any. One whose text is blank, as a bookmark of spaces is, has its tick alone,
+/// as the Bookmarks tab says it.
 #[must_use]
 pub fn bookmark_tooltip(demo: &Demo) -> Option<String> {
     let lines: Vec<String> = demo
         .bookmarks()
-        .map(|event| format!("{} (tick {})", event.value, event.tick))
+        .map(|event| match event.value.trim() {
+            "" => format!("Tick {}", event.tick),
+            text => format!("{text} (tick {})", event.tick),
+        })
         .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
@@ -141,6 +145,18 @@ mod tests {
         assert_eq!(
             bookmark_tooltip(&demo).as_deref(),
             Some("General (tick 200)\nAirshot (tick 300)")
+        );
+
+        // A text of spaces, which the bookmark dialog takes, and none, which only a file edited
+        // by hand has
+        demo.events = vec![
+            event(DemoEventType::Bookmark, " ", 200),
+            event(DemoEventType::Bookmark, "", 300),
+            event(DemoEventType::Bookmark, " Airshot ", 400),
+        ];
+        assert_eq!(
+            bookmark_tooltip(&demo).as_deref(),
+            Some("Tick 200\nTick 300\nAirshot (tick 400)")
         );
     }
 }

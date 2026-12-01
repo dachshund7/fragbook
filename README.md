@@ -55,9 +55,9 @@ libadwaita app. A native Windows app is planned.
 
 *A demo's details: the teams' scoreboards*
 
-![A demo's details page, on the Timeline tab, with kills, an airshot and a capture](crates/gtk/data/screenshots/details-timeline.png)
+![A demo's details page, on the Timeline tab, with kills, an airshot and a medic's drop](crates/gtk/data/screenshots/details-timeline.png)
 
-*The timeline of kills, airshots, captures and more, filtered by kind or by player*
+*The timeline of kills, airshots, drops and more, searched or filtered by category or by player*
 
 # Installation
 

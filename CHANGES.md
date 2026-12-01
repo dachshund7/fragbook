@@ -97,6 +97,9 @@ Linux and GNOME.
   capture points, and for a kill its weapon, as `kill:` names them, and the victim's class, as in
   `scattergun medic`. Its categories are in one Show menu rather than a row of checkboxes, and
   when the filters leave nothing, Reset Filters shows everything again
+- A row's count of bookmarks, its tooltip and the sort by it, Number of bookmarks (Number of
+  events before), leave out the killstreaks TF2 marks, as `has:bookmarks` does. The demo's
+  Bookmarks tab still lists them
 - Demos parse about twice as fast; POV demos take half the time they did
 - Tag and bookmark changes are made to the demo's `.json` as it is when they're saved, so that
   bookmarks TF2 or another window added in the meantime stay, and a demo's page shows those

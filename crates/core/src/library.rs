@@ -42,8 +42,8 @@ use writer::{Job, Writer};
 
 use crate::{
     demo::{
-        Demo, DemoEvent, DemoEventType, FileStamp, Fingerprint, SortKey, analyzer::GameSummary,
-        compare_demos_by, error::Result,
+        Demo, DemoEvent, FileStamp, Fingerprint, SortKey, analyzer::GameSummary, compare_demos_by,
+        error::Result,
     },
     plays::PlayStats,
     search::{Candidate, Count, Field, Found, Needs, Player, Query, Truth, fold},
@@ -823,12 +823,7 @@ impl FoldedDemo {
             client: fold(&demo.client_name),
             hostname: hostname.map(fold),
             tags: demo.tags.iter().map(|tag| fold(tag)).collect(),
-            bookmarks: demo
-                .events
-                .iter()
-                .filter(|event| event.name == DemoEventType::Bookmark)
-                .map(|event| fold(&event.value))
-                .collect(),
+            bookmarks: demo.bookmarks().map(|event| fold(&event.value)).collect(),
             recorded: i64::try_from(demo.birthtime).unwrap_or(i64::MAX),
             length: whole_seconds(demo.playback_time),
             size: i64::try_from(demo.filesize).unwrap_or(i64::MAX),
@@ -1050,7 +1045,7 @@ fn known_values(connection: &mut Connection, folders: &[&str]) -> rusqlite::Resu
                 serde_json::from_str::<Vec<DemoEvent>>(&json)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|event| event.name == DemoEventType::Bookmark)
+                    .filter(DemoEvent::is_bookmark)
                     .map(|event| event.value),
             );
         }

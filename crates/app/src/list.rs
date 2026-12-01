@@ -38,7 +38,7 @@ pub const SORT_KEYS: [(SortKey, &str); 6] = [
     (SortKey::FileSize, "File size"),
     (SortKey::Name, "File name"),
     (SortKey::MapName, "Map name"),
-    (SortKey::EventCount, "Number of events"),
+    (SortKey::BookmarkCount, "Number of bookmarks"),
     (SortKey::PlaybackTime, "Playback time"),
 ];
 
@@ -73,16 +73,31 @@ pub fn tag_badges(tags: &[String]) -> (&[String], Option<String>) {
     )
 }
 
-/// "1 Bookmark", "3 Bookmarks", for a row's events, killstreaks included
+/// "1 Bookmark", "3 Bookmarks", for a row's demo. The killstreaks TF2 marks are left out, as
+/// `has:bookmarks` leaves them out; the demo's Bookmarks tab lists them.
 #[must_use]
-pub fn bookmark_count(events: usize) -> String {
-    format::count(events, "Bookmark", "Bookmarks")
+pub fn bookmark_count(demo: &Demo) -> String {
+    format::count(demo.bookmarks().count(), "Bookmark", "Bookmarks")
+}
+
+/// What the tooltip of a row's bookmark count says: each bookmark's text and tick, a line each,
+/// if the demo has any
+#[must_use]
+pub fn bookmark_tooltip(demo: &Demo) -> Option<String> {
+    let lines: Vec<String> = demo
+        .bookmarks()
+        .map(|event| format!("{} (tick {})", event.value, event.tick))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 #[cfg(test)]
 #[expect(clippy::indexing_slicing, reason = "a test that slices wrongly fails")]
 mod tests {
-    use super::{bookmark_count, tag_badges};
+    use fragbook_core::demo::{DemoEvent, DemoEventType};
+
+    use super::{bookmark_count, bookmark_tooltip, tag_badges};
+    use crate::selection::tests::demo;
 
     #[test]
     fn test_tag_badges() {
@@ -93,9 +108,39 @@ mod tests {
         assert_eq!(tag_badges(&[]), (&[][..], None));
     }
 
+    fn event(name: DemoEventType, value: &str, tick: u64) -> DemoEvent {
+        DemoEvent {
+            name,
+            value: value.into(),
+            tick,
+        }
+    }
+
     #[test]
     fn test_bookmark_count() {
-        assert_eq!(bookmark_count(1), "1 Bookmark");
-        assert_eq!(bookmark_count(2), "2 Bookmarks");
+        let mut demo = (*demo("a", 0, &[])).clone();
+        assert_eq!(bookmark_count(&demo), "0 Bookmarks");
+        assert_eq!(bookmark_tooltip(&demo), None);
+
+        // A killstreak isn't one, as has:bookmarks doesn't find it
+        demo.events = vec![event(DemoEventType::Killstreak, "5", 100)];
+        assert_eq!(bookmark_count(&demo), "0 Bookmarks");
+        assert_eq!(bookmark_tooltip(&demo), None);
+
+        demo.events
+            .push(event(DemoEventType::Bookmark, "General", 200));
+        assert_eq!(bookmark_count(&demo), "1 Bookmark");
+        assert_eq!(
+            bookmark_tooltip(&demo).as_deref(),
+            Some("General (tick 200)")
+        );
+
+        demo.events
+            .push(event(DemoEventType::Bookmark, "Airshot", 300));
+        assert_eq!(bookmark_count(&demo), "2 Bookmarks");
+        assert_eq!(
+            bookmark_tooltip(&demo).as_deref(),
+            Some("General (tick 200)\nAirshot (tick 300)")
+        );
     }
 }

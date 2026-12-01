@@ -36,10 +36,7 @@ use fragbook_app::{
     },
     selection::Selection,
 };
-use fragbook_core::{
-    demo::{Demo, DemoEventType},
-    plays::PlayStats,
-};
+use fragbook_core::{demo::Demo, plays::PlayStats};
 use gtk::{gdk, gio, glib};
 
 use crate::{
@@ -234,8 +231,7 @@ impl DemoRow {
         imp.folder.replace(folder);
         show_played(&imp.played, &item.plays(), now);
         self.show_tags(&demo.tags);
-        imp.bookmarks
-            .set_label(&list::bookmark_count(demo.events.len()));
+        imp.bookmarks.set_label(&list::bookmark_count(demo));
 
         // What the tooltips say, for screen readers, which would otherwise read it from the
         // tooltips' text. The played icon's is its accessible name (`show_played`).
@@ -406,7 +402,7 @@ enum Tooltip {
 fn tooltip_text(item: &DemoItem, demo: &Demo, tooltip: Tooltip) -> Option<String> {
     match tooltip {
         Tooltip::Recorded => Some(recorded_text(demo)),
-        Tooltip::Bookmarks => (!demo.events.is_empty()).then(|| bookmark_tooltip(demo)),
+        Tooltip::Bookmarks => list::bookmark_tooltip(demo),
         Tooltip::Played => played_text(&item.plays(), unix_now()),
     }
 }
@@ -446,20 +442,6 @@ pub fn format_date(unix_time: u64) -> String {
         .and_then(|time| glib::DateTime::from_unix_local(time).ok())
         .and_then(|time| time.format("%c").ok())
         .map_or_default(Into::into)
-}
-
-fn bookmark_tooltip(demo: &Demo) -> String {
-    demo.events
-        .iter()
-        .map(|event| {
-            let kind = match event.name {
-                DemoEventType::Bookmark => "Bookmark",
-                DemoEventType::Killstreak => "Killstreak",
-            };
-            format!("{kind}: {} (tick {})", event.value, event.tick)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// The menu of a row's demo, which offers to mark it unplayed if it's `played`, else played

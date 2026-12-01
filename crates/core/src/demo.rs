@@ -101,6 +101,14 @@ pub struct DemoEvent {
     pub tick: u64,
 }
 
+impl DemoEvent {
+    /// Whether it's a bookmark, rather than a killstreak TF2 marked
+    #[must_use]
+    pub const fn is_bookmark(&self) -> bool {
+        matches!(self.name, DemoEventType::Bookmark)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Demo {
     pub name: String,
@@ -155,6 +163,12 @@ impl Demo {
 
     pub(crate) fn json_path(&self) -> PathBuf {
         Path::new(&self.path).with_extension("json")
+    }
+
+    /// The demo's bookmarks, without the killstreaks TF2 marked: what `has:bookmarks` and
+    /// `bookmark:` look in, what a row counts and what the list sorts by
+    pub fn bookmarks(&self) -> impl Iterator<Item = &DemoEvent> {
+        self.events.iter().filter(|event| event.is_bookmark())
     }
 
     /// Whether `other` has this demo's header, as more of the same recording does: a file being
@@ -392,7 +406,7 @@ pub enum SortKey {
     FileSize,
     Birthtime,
     MapName,
-    EventCount,
+    BookmarkCount,
     PlaybackTime,
 }
 
@@ -404,7 +418,7 @@ pub(crate) fn compare_demos_by(key: SortKey, reverse: bool, d1: &Demo, d2: &Demo
         SortKey::FileSize => d1.filesize.cmp(&d2.filesize),
         SortKey::Birthtime => d1.birthtime.cmp(&d2.birthtime),
         SortKey::MapName => d1.map_name.cmp(&d2.map_name),
-        SortKey::EventCount => d1.events.len().cmp(&d2.events.len()),
+        SortKey::BookmarkCount => d1.bookmarks().count().cmp(&d2.bookmarks().count()),
         SortKey::PlaybackTime => d1.playback_time.total_cmp(&d2.playback_time),
     }
     .then_with(|| d1.path.cmp(&d2.path));

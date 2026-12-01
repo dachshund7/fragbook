@@ -295,6 +295,39 @@ fn test_same_header() {
     }
 }
 
+/// Sorted by the number of bookmarks, the killstreaks TF2 marked don't count, as a row's count
+/// leaves them out
+#[test]
+fn test_sort_by_bookmarks() {
+    use std::cmp::Ordering;
+
+    use crate::demo::{DemoEvent, DemoEventType, SortKey, compare_demos_by};
+
+    let event = |name, tick| DemoEvent {
+        name,
+        value: String::new(),
+        tick,
+    };
+    let demo = read_demo(TEST_DEMO).unwrap();
+
+    // Five killstreaks, and two bookmarks: the second has more
+    let mut killstreaks = demo.clone();
+    killstreaks.path = "/demos/a.dem".into();
+    killstreaks.events = (0..5)
+        .map(|tick| event(DemoEventType::Killstreak, tick))
+        .collect();
+    let mut bookmarks = demo;
+    bookmarks.path = "/demos/b.dem".into();
+    bookmarks.events = (0..2)
+        .map(|tick| event(DemoEventType::Bookmark, tick))
+        .collect();
+
+    let sort =
+        |reverse| compare_demos_by(SortKey::BookmarkCount, reverse, &killstreaks, &bookmarks);
+    assert_eq!(sort(false), Ordering::Less);
+    assert_eq!(sort(true), Ordering::Greater);
+}
+
 /// The name of the server a POV demo was recorded on is read from its start, as its parse has it
 #[test]
 fn test_the_server_name_is_read_from_the_start() {

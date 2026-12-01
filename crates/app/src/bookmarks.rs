@@ -19,7 +19,7 @@ pub fn new_bookmark() -> DemoEvent {
 /// Whether `event` can be edited. Killstreaks, which TF2 records, can only be deleted.
 #[must_use]
 pub const fn can_edit(event: &DemoEvent) -> bool {
-    matches!(event.name, DemoEventType::Bookmark)
+    event.is_bookmark()
 }
 
 /// Checks a bookmark's tick against the demo's length

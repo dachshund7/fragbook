@@ -14,7 +14,7 @@
 
 Fragbook keeps every demo you record in one library: what happened in each, who played in it,
 your bookmarks and tags, and which ones you've watched. Search it, open a demo to see its
-scoreboard and its timeline, and play it in TF2 with a click.
+scoreboard and its timeline, play it in TF2 with a click, and record part of it as a video.
 
 It's a fork of [DemoMan](https://github.com/DemomanApp/DemoMan), rewritten as a native GTK 4 and
 libadwaita app. A native Windows app is planned.
@@ -23,19 +23,24 @@ libadwaita app. A native Windows app is planned.
 
 - **One library of all your demo folders**, kept up to date as TF2 records demos and as you
   rename or delete them, and searched and sorted as one list
-- **Search** by map, server, players, the classes they played, tags, bookmarks, folder, date,
-  length and more, with `OR`, `-` to leave out, and parentheses:
-  `player:76561197970669109 class:medic recorded:-30d -has:played`. See the
+- **Search** by map, server, players, the classes they played, what they said, the kills they
+  made, tags, bookmarks, folder, date, length and more, with `OR`, `-` to leave out, and
+  parentheses: `player:76561197970669109 class:medic recorded:-30d -has:played`. Map and Player
+  pickers beside it put what you pick into the search. See the
   [search syntax](https://github.com/dachshund7/fragbook/wiki/Search-syntax), which the app's
   Search Syntax page also explains
 - **Scoreboards** for every player and every round, rebuilt from everything the demo holds,
   SourceTV demos included
-- **A timeline** of kills, airshots, drops, killstreaks, captures, chat and more, which can be
-  narrowed to some players
+- **A timeline** of kills, airshots, drops, ubers, killstreaks, captures, chat and more, which can
+  be narrowed to some players, and which shows what a search found, such as the lines of
+  `chat:gg` or the kills of `kill:backstab`
 - **Bookmarks** to add, edit and delete, beside the ones TF2 records
 - **Tags**, on one demo or on a selection of them
 - **Playing demos** in a running TF2 over RCON, or by copying the `playdemo` command, and a
   history of the demos you've played, which you can search and mark as you go
+- **Clips**: part of a demo recorded to an MP4, from a bookmark or a highlight of the timeline,
+  as TF2 plays it, in TF2's window size or scaled down to 1080p or 720p; a SourceTV demo's clip
+  can follow the player you pick
 - **Background analysis**, which reads your demos ahead of time at a low priority, so that their
   details open at once, and which pauses while TF2 runs
 - **Light and dark styles**, and layouts for narrow windows
@@ -89,17 +94,35 @@ To play a demo with a click, TF2 has to accept RCON from Fragbook. Set Up RCON, 
 gives the launch options to add to TF2 in Steam
 (`-usercon +rcon_password … +sv_rcon_whitelist_address 127.0.0.1 +ip 0.0.0.0 +hostport 27969
 +net_start`) and tests the connection. The whitelist keeps TF2 from blocking RCON from your
-computer after failed logins, as with a mistyped password, until it restarts.
+computer after failed logins, as with a mistyped password, until it restarts. The password, set
+in the settings, can have letters, digits, `-`, `_` and `.`, which the launch options keep as
+they are, and Generate there makes one.
 Without them, Fragbook can copy the `playdemo` command for TF2's console instead. The wiki's
 [Playing demos over RCON](https://github.com/dachshund7/fragbook/wiki/Playing-demos-over-RCON)
 explains the options, and what to do when the connection fails.
+
+## Recording clips
+
+Record Clip, on a bookmark, a highlight of the timeline or the play menu, has TF2 play the demo
+and record the ticks you pick, up to 2 minutes 46 seconds of them, at 60 frames a second, and
+saves the clip as an MP4 in `Fragbook` in your Videos folder. It needs TF2 running with RCON set
+up, as playing a demo does, and [ffmpeg](https://ffmpeg.org/) with libx264, which most
+distributions' `ffmpeg` has (Fedora's `ffmpeg-free` doesn't: RPM Fusion's `ffmpeg` does). Like
+a demo played, a recording takes TF2 off any server it's on, and it puts back the settings it
+changes once it ends.
+
+While TF2's window isn't the focused one, as when you switch back to Fragbook, TF2 pauses
+after each frame it draws, so a recording takes longer, though the clip comes out the same. To
+have it record at full speed in the background, type `engine_no_focus_sleep 0` in TF2's console
+once; TF2 keeps the setting.
 
 # Building
 
 You need [Rust](https://rustup.rs/) (the current stable release), GTK 4.14 and libadwaita 1.5 or
 later with their development files, and
 [blueprint-compiler](https://gitlab.gnome.org/GNOME/blueprint-compiler) 0.22.2 exactly (set
-`BLUEPRINT_COMPILER` to use a copy that isn't on the `PATH`). Then:
+`BLUEPRINT_COMPILER` to use a copy that isn't on the `PATH`). The tests of the clips' encoder
+need ffmpeg with libx264, and are skipped without it. Then:
 
 ```sh
 cargo run -p fragbook-gtk              # run the app

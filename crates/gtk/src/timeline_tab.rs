@@ -1,5 +1,10 @@
-//! The details page's timeline: its search, the categories and players to show, the toggle of
-//! what the library's search found, and the highlights that pass them
+//! The details page's timeline: its search, the categories to show and the players picked, the
+//! toggle of what the library's search found, and the highlights that pass them
+//!
+//! The players' menu lists them by team, as `fragbook_app::timeline::player_choices` has them,
+//! with All Players above, which is ticked while no one is picked and takes every pick out. Past
+//! a 6v6's players it has a search, whose Return picks the first player it finds and closes the
+//! menu, and which a closed menu forgets.
 
 use std::{
     cell::{Cell, RefCell},
@@ -11,16 +16,24 @@ use adw::{prelude::*, subclass::prelude::*};
 use fragbook_app::{
     TriState, format,
     screens::details::{Details, Msg},
-    timeline::{self, Category, TimelineFilter},
+    timeline::{self, Category, PlayerChoice, TimelineFilter},
 };
-use fragbook_core::demo::analyzer::{GameSummary, HighlightEvent, UserId};
-use gtk::{gio, glib};
+use fragbook_core::demo::analyzer::{GameSummary, HighlightEvent, Team, UserId};
+use gtk::{gio, glib, pango};
 
 use crate::{
     images::Images,
-    rendering::{Rendering, set_tooltip_on_demand},
+    pickers::close_on_stop_search,
+    rendering::{Rendering, set_css_class, set_tooltip, set_tooltip_on_demand},
     segments,
 };
+
+/// The most players the menu lists without a search: a 6v6's, which show without scrolling
+const PLAYERS_WITHOUT_SEARCH: usize = 12;
+
+/// How wide the categories button's label is in a wide page, in the font's average characters,
+/// which are wider than most letters: room for "All Categories", the longest it says
+const CATEGORIES_LABEL_CHARS: i32 = 13;
 
 mod imp {
     use std::cell::Cell;
@@ -38,11 +51,23 @@ mod imp {
         #[template_child]
         pub categories_button: gtk::TemplateChild<gtk::MenuButton>,
         #[template_child]
+        pub categories_label: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
         pub popover_filters: gtk::TemplateChild<gtk::Box>,
         #[template_child]
         pub players_button: gtk::TemplateChild<gtk::MenuButton>,
         #[template_child]
-        pub players_list: gtk::TemplateChild<gtk::ListBox>,
+        pub players_label: gtk::TemplateChild<gtk::Label>,
+        #[template_child]
+        pub players_popover: gtk::TemplateChild<gtk::Popover>,
+        #[template_child]
+        pub players_search: gtk::TemplateChild<gtk::SearchEntry>,
+        #[template_child]
+        pub all_players: gtk::TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        pub players_list: gtk::TemplateChild<gtk::Box>,
+        #[template_child]
+        pub players_none: gtk::TemplateChild<gtk::Label>,
         #[template_child]
         pub found_toggle: gtk::TemplateChild<gtk::ToggleButton>,
         #[template_child]
@@ -118,24 +143,50 @@ impl TimelineTab {
     }
 
     /// Says on the categories button how many show, but on a narrow page, which has room for
-    /// little more than Show, and says Matches there while only what the search found shows
+    /// little more than Show, and says Matches there while only what the search found shows.
+    /// The button is filled while its menu leaves highlights out, as the library's pickers are.
     fn label_categories(&self) {
         let imp = self.imp();
         let Some((shown, found_only)) = imp.shown.get() else {
             return;
         };
-        let label = if imp.narrow.get() {
+        let narrow = imp.narrow.get();
+        let label = if narrow {
             (if found_only { "Matches" } else { "Show" }).to_owned()
         } else if shown == Category::ALL.len() {
             "All Categories".to_owned()
         } else {
             format::count(shown, "Category", "Categories")
         };
-        // Only when it changes: a menu button builds its child anew for each label
-        if imp.categories_button.label().as_deref() != Some(label.as_str()) {
-            imp.categories_button.set_label(&label);
+        if imp.categories_label.label() != label {
+            imp.categories_label.set_label(&label);
         }
+        // As wide whatever it says in a wide page. A narrow one has no room to spare for that,
+        // and its label changes only with the search's toggle.
+        let width = if narrow { -1 } else { CATEGORIES_LABEL_CHARS };
+        if imp.categories_label.width_chars() != width {
+            imp.categories_label.set_width_chars(width);
+            imp.categories_label.set_max_width_chars(width);
+        }
+        set_css_class(
+            &*imp.categories_button,
+            "filtering",
+            shown != Category::ALL.len() || (narrow && found_only),
+        );
     }
+}
+
+/// A team's players in the menu, under its heading
+struct PlayerGroup {
+    heading: gtk::Label,
+    players: Vec<PlayerRow>,
+}
+
+/// A player in the menu
+struct PlayerRow {
+    user_id: UserId,
+    name: String,
+    check: gtk::CheckButton,
 }
 
 /// The tab and what it shows
@@ -153,8 +204,9 @@ pub struct Timeline {
     shown_revision: Option<u64>,
     all: gtk::CheckButton,
     categories: Vec<(Category, gtk::CheckButton)>,
-    /// The players offered, with their check buttons
-    players: Rc<RefCell<Vec<(UserId, gtk::CheckButton)>>>,
+    /// The players offered, by team, which the menu's search reads too
+    players: Rc<RefCell<Vec<PlayerGroup>>>,
+    images: Rc<Images>,
     shown_filter: Option<TimelineFilter>,
     /// The scroll that waits for the list to lay out its last splice, which the next cancels
     scroll: Option<gtk::TickCallbackId>,
@@ -197,6 +249,25 @@ impl Timeline {
             })
             .collect();
 
+        imp.all_players.connect_toggled({
+            let send = Rc::clone(send);
+            let rendering = rendering.clone();
+            move |check| {
+                if rendering.is_on() {
+                    return;
+                }
+                if check.is_active() {
+                    send(Msg::AllPlayers);
+                } else {
+                    // Everyone shows already, which a click leaves as it is: only a pick takes
+                    // the tick out, and no render comes for a filter that didn't change
+                    rendering.during(|| check.set_active(true));
+                }
+            }
+        });
+        let players: Rc<RefCell<Vec<PlayerGroup>>> = Rc::default();
+        connect_players_search(imp, &players);
+
         // Every change, not `search-changed`, which comes late enough for a render to undo
         imp.search.connect_changed({
             let send = Rc::clone(send);
@@ -235,7 +306,8 @@ impl Timeline {
             shown_revision: None,
             all,
             categories,
-            players: Rc::new(RefCell::new(Vec::new())),
+            players,
+            images: Rc::clone(images),
             shown_filter: None,
             scroll: None,
             rendering,
@@ -321,16 +393,8 @@ impl Timeline {
                 for (category, check) in &self.categories {
                     check.set_active(filter.is_visible(*category));
                 }
-                for (user_id, check) in self.players.borrow().iter() {
-                    check.set_active(filter.players.contains(user_id));
-                }
             });
-
-            imp.players_button.set_label(&match filter.players.len() {
-                0 => "All Players".to_owned(),
-                1 => "1 Player".to_owned(),
-                count => format!("{count} Players"),
-            });
+            self.render_players(filter, summary);
             if imp.search.text() != filter.text {
                 imp.search.set_text(&filter.text);
             }
@@ -412,46 +476,186 @@ impl Timeline {
         })
     }
 
-    /// Offers the players of `summary` in the player filter
-    fn offer_players(&self, summary: &GameSummary, send: &Rc<dyn Fn(Msg)>) {
-        let list = &self.tab.imp().players_list;
-        list.remove_all();
-        let mut players = self.players.borrow_mut();
-        players.clear();
+    /// Ticks the players `filter` has picked, or All Players without any, and says on the button
+    /// whose highlights show: the one picked by name, with every name as its tooltip, as a long
+    /// one is cut short
+    fn render_players(&self, filter: &TimelineFilter, summary: &GameSummary) {
+        let imp = self.tab.imp();
+        self.rendering.during(|| {
+            imp.all_players.set_active(filter.players().is_empty());
+            for player in self
+                .players
+                .borrow()
+                .iter()
+                .flat_map(|group| &group.players)
+            {
+                player.check.set_active(filter.is_picked(player.user_id));
+            }
+        });
 
-        for (name, user_id) in timeline::player_choices(summary) {
-            let check = gtk::CheckButton::new();
-            let row = adw::ActionRow::builder()
-                .title(name.as_str())
-                .title_lines(1)
-                .use_markup(false)
-                .activatable_widget(&check)
+        let label = filter.players_label(summary);
+        if imp.players_label.label() != label {
+            imp.players_label.set_label(&label);
+        }
+        let names = filter.player_names(summary).join(", ");
+        set_tooltip(&*imp.players_button, Some(&names));
+        set_css_class(
+            &*imp.players_button,
+            "filtering",
+            !filter.players().is_empty(),
+        );
+    }
+
+    /// Offers the players of `summary` in the player filter, by team
+    fn offer_players(&self, summary: &GameSummary, send: &Rc<dyn Fn(Msg)>) {
+        let imp = self.tab.imp();
+        let list = &imp.players_list;
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+        let mut groups = self.players.borrow_mut();
+        groups.clear();
+
+        for group in timeline::player_choices(summary) {
+            let heading = gtk::Label::builder()
+                .label(group.label())
+                .xalign(0.0)
+                .margin_top(6)
+                .css_classes(["dim-label", "caption-heading"])
                 .build();
-            row.add_prefix(&check);
-            check.connect_toggled({
-                let send = Rc::clone(send);
-                let rendering = self.rendering.clone();
-                let players = Rc::downgrade(&self.players);
-                move |_check| {
-                    if rendering.is_on() {
-                        return;
+            list.append(&heading);
+            let players = group
+                .players
+                .into_iter()
+                .map(|player| {
+                    let check = player_check(&player, group.team, &self.images);
+                    let user_id = player.user_id;
+                    check.connect_toggled({
+                        let send = Rc::clone(send);
+                        let rendering = self.rendering.clone();
+                        move |check| {
+                            if !rendering.is_on() {
+                                send(Msg::TimelinePlayer(user_id, check.is_active()));
+                            }
+                        }
+                    });
+                    list.append(&check);
+                    PlayerRow {
+                        user_id,
+                        name: player.name,
+                        check,
                     }
-                    let Some(players) = players.upgrade() else {
-                        return;
-                    };
-                    let chosen = players
-                        .borrow()
-                        .iter()
-                        .filter(|(_user_id, check)| check.is_active())
-                        .map(|(user_id, _check)| *user_id)
-                        .collect();
-                    send(Msg::TimelinePlayers(chosen));
-                }
-            });
-            list.append(&row);
-            players.push((user_id, check));
+                })
+                .collect();
+            groups.push(PlayerGroup { heading, players });
+        }
+
+        let offered: usize = groups.iter().map(|group| group.players.len()).sum();
+        imp.players_search
+            .set_visible(offered > PLAYERS_WITHOUT_SEARCH);
+        drop(groups);
+        // Of the players there are now
+        if imp.players_search.text().is_empty() {
+            imp.players_none.set_visible(false);
+        } else {
+            imp.players_search.set_text("");
         }
     }
+}
+
+/// A player's box in the menu: the class they played longest and their name, in their team's
+/// color, as the players tab's tables have them
+fn player_check(player: &PlayerChoice, team: Team, images: &Images) -> gtk::CheckButton {
+    let content = gtk::Box::builder().spacing(6).build();
+    // An image, which keeps its size, as in the teams' tables
+    let icon = gtk::Image::builder().pixel_size(20).build();
+    icon.set_paintable(
+        player
+            .class
+            .and_then(|class| images.class_icon(class))
+            .as_ref(),
+    );
+    content.append(&icon);
+    content.append(
+        &gtk::Label::builder()
+            .label(player.name.as_str())
+            .use_markup(false)
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::End)
+            .css_classes([segments::team_class(team)])
+            .build(),
+    );
+
+    let check = gtk::CheckButton::new();
+    check.set_child(Some(&content));
+    // Its child's text isn't its name, as a label of its own is
+    check.update_property(&[gtk::accessible::Property::Label(&player.name)]);
+    check
+}
+
+/// Has the menu's search show only the players it finds, with their teams' headings, pick the
+/// first of them on Return, and forget what was typed as the menu closes
+fn connect_players_search(imp: &imp::TimelineTab, players: &Rc<RefCell<Vec<PlayerGroup>>>) {
+    // Weak, as the tab holds the players, whose boxes are in the popover the search is in
+    imp.players_search.connect_changed({
+        let players = Rc::downgrade(players);
+        let none = imp.players_none.downgrade();
+        move |search| {
+            let Some(players) = players.upgrade() else {
+                return;
+            };
+            let typed = search.text();
+            let mut found = false;
+            for group in players.borrow().iter() {
+                let mut found_in_group = false;
+                for player in &group.players {
+                    let matches = timeline::name_matches(&player.name, &typed);
+                    player.check.set_visible(matches);
+                    found_in_group |= matches;
+                }
+                group.heading.set_visible(found_in_group);
+                found |= found_in_group;
+            }
+            if let Some(none) = none.upgrade() {
+                none.set_visible(!found && !typed.is_empty());
+            }
+        }
+    });
+    imp.players_search.connect_activate({
+        let players = Rc::downgrade(players);
+        let popover = imp.players_popover.downgrade();
+        move |search| {
+            if search.text().is_empty() {
+                return;
+            }
+            let Some(players) = players.upgrade() else {
+                return;
+            };
+            // Out of the borrow before the pick, whose message may render
+            let first = players
+                .borrow()
+                .iter()
+                .flat_map(|group| &group.players)
+                .find(|player| player.check.is_visible())
+                .map(|player| player.check.clone());
+            let Some(first) = first else {
+                return;
+            };
+            first.set_active(true);
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+        }
+    });
+    close_on_stop_search(&imp.players_search, &imp.players_popover);
+    imp.players_popover.connect_closed({
+        let search = imp.players_search.downgrade();
+        move |_popover| {
+            if let Some(search) = search.upgrade() {
+                search.set_text("");
+            }
+        }
+    });
 }
 
 /// The height of each of the `count` rows of the list that `adjustment` scrolls, which are all as

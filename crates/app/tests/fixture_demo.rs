@@ -10,7 +10,7 @@ use fragbook_app::{
     describe::{Segment, describe},
     players::{Teams, class_times, main_player, round_tabs},
     query::quote_value,
-    timeline::{Category, TimelineFilter, player_choices, search_texts},
+    timeline::{Category, TimelineFilter, involved_players, player_choices, search_texts},
 };
 use fragbook_core::{
     Backend,
@@ -83,7 +83,24 @@ fn test_fixture_demo() {
     let player = main_player(&summary).unwrap();
     assert_eq!(player.user_id, summary.local_user_id);
     let mut filter = TimelineFilter::default();
-    filter.players = vec![player.user_id];
+    filter.set_player_picked(player.user_id, true);
+    // Each names them, under the ID they had before a reconnect too, or nobody, as a round's end
+    // does: none is of `<unknown>` alone, as a server plugin's chat is
+    for index in filter.apply(&summary, &[], &texts) {
+        let highlight = &summary.highlights.get(index).unwrap().event;
+        let involved = involved_players(highlight);
+        assert!(
+            involved.is_empty()
+                || involved.iter().any(|snapshot| {
+                    summary
+                        .aliases
+                        .get(&snapshot.user_id)
+                        .unwrap_or(&snapshot.user_id)
+                        == &player.user_id
+                }),
+            "{highlight:?}"
+        );
+    }
     let shown = filter.apply(&summary, &[], &texts).len();
     assert!(0 < shown && shown < all.len());
 
@@ -92,7 +109,12 @@ fn test_fixture_demo() {
         teams.blue.len() + teams.red.len() + teams.others.len(),
         summary.players.len()
     );
-    assert_eq!(player_choices(&summary).len(), summary.players.len());
+    // The menu's groups have every player once
+    let offered: usize = player_choices(&summary)
+        .iter()
+        .map(|group| group.players.len())
+        .sum();
+    assert_eq!(offered, summary.players.len());
     let times = class_times(player, summary.interval_per_tick);
     let total: f64 = times.iter().map(|time| time.fraction).sum();
     assert!(total > 0.9 && total <= 1.0 + 1e-9, "{total}");

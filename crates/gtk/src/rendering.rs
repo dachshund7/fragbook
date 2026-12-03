@@ -35,6 +35,18 @@ pub fn set_tooltip(widget: &impl IsA<gtk::Widget>, text: Option<&str>) {
     }
 }
 
+/// Gives `widget` the style class `class`, or takes it away, where that changes: setting a class
+/// restyles a widget even when it has it
+pub fn set_css_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
+    if widget.has_css_class(class) != on {
+        if on {
+            widget.add_css_class(class);
+        } else {
+            widget.remove_css_class(class);
+        }
+    }
+}
+
 /// Marks `widget` as holding what's invalid, or not: the `error` style class, and the accessible
 /// Invalid state
 pub fn set_invalid(widget: &impl IsA<gtk::Widget>, invalid: bool) {

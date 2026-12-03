@@ -83,8 +83,11 @@ pub enum Msg {
     Category(Category, bool),
     /// The "All" box of the timeline's categories
     AllCategories,
-    /// The players the timeline is about, none for all
-    TimelinePlayers(Vec<UserId>),
+    /// Picks a player whose highlights the timeline shows, with those of the others picked, or
+    /// takes them out
+    TimelinePlayer(UserId, bool),
+    /// The "All Players" box of the timeline, which takes out every pick
+    AllPlayers,
     /// The timeline's search
     TimelineSearch(String),
     /// Shows every category, for every player, without words, as the empty timeline offers
@@ -663,34 +666,13 @@ impl Details {
             }
             Msg::Player(player) => self.player = Some(player),
             Msg::Scoreboard(tab) => self.scoreboard = tab,
-            Msg::Category(category, visible) => {
-                self.filter.set_visible(category, visible);
-                self.filter_highlights();
-            }
-            Msg::AllCategories => {
-                self.filter.toggle_all();
-                self.filter_highlights();
-            }
-            Msg::TimelinePlayers(players) => {
-                self.filter.players = players;
-                self.filter_highlights();
-            }
-            Msg::TimelineSearch(text) => {
-                self.filter.text = text;
-                self.filter_highlights();
-            }
-            Msg::ResetFilters => {
-                self.filter.reset();
-                self.filter_highlights();
-            }
-            Msg::FoundOnly(found_only) => {
-                if found_only != self.filter.found_only && !self.found.is_empty() {
-                    // What's marked changes, even where the list stays the same
-                    self.highlights_revision += 1;
-                }
-                self.filter.found_only = found_only;
-                self.filter_highlights();
-            }
+            Msg::Category(..)
+            | Msg::AllCategories
+            | Msg::TimelinePlayer(..)
+            | Msg::AllPlayers
+            | Msg::TimelineSearch(_)
+            | Msg::ResetFilters
+            | Msg::FoundOnly(_) => self.update_filter(msg),
             Msg::Play(option) => return self.play(option, context, now),
             Msg::TagsOpened => {
                 if self.tag_picker.needs_known_tags() {
@@ -804,6 +786,27 @@ impl Details {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Changes the timeline's filters, and filters its highlights again
+    fn update_filter(&mut self, msg: Msg) {
+        match msg {
+            Msg::Category(category, visible) => self.filter.set_visible(category, visible),
+            Msg::AllCategories => self.filter.toggle_all(),
+            Msg::TimelinePlayer(player, picked) => self.filter.set_player_picked(player, picked),
+            Msg::AllPlayers => self.filter.clear_players(),
+            Msg::TimelineSearch(text) => self.filter.text = text,
+            Msg::ResetFilters => self.filter.reset(),
+            Msg::FoundOnly(found_only) => {
+                if found_only != self.filter.found_only && !self.found.is_empty() {
+                    // What's marked changes, even where the list stays the same
+                    self.highlights_revision += 1;
+                }
+                self.filter.found_only = found_only;
+            }
+            _ => return,
+        }
+        self.filter_highlights();
     }
 
     /// Opens the bookmark dialogs, and edits the bookmark dialog's fields
@@ -1129,7 +1132,7 @@ impl Details {
     /// recording is starting
     fn another_recording(&mut self) -> Vec<Command> {
         self.player = None;
-        self.filter.players.clear();
+        self.filter.clear_players();
         if matches!(&self.dialog, Some(DetailsDialog::Clip(dialog)) if !dialog.starting) {
             self.dialog = None;
         }
@@ -2245,11 +2248,11 @@ mod tests {
         );
         assert_eq!(details.player(), Some(3_u16.into()));
         details.update(Msg::Player(2_u16.into()), &context(), now);
-        details.update(Msg::TimelinePlayers(vec![2_u16.into()]), &context(), now);
+        details.update(Msg::TimelinePlayer(2_u16.into(), true), &context(), now);
 
         let commands = rerecord(&mut details);
         assert_eq!(details.player(), None);
-        assert_eq!(details.filter().players, Vec::<UserId>::new());
+        assert_eq!(details.filter().players(), Vec::<UserId>::new());
 
         let [Command::Request(Request::Details { generation, .. }), ..] = commands.as_slice()
         else {
@@ -2529,7 +2532,7 @@ mod tests {
         let now = Instant::now();
         let mut details = analyzed(recording(1000), with_players(3, &[2, 3]));
         details.update(Msg::Player(2_u16.into()), &context(), now);
-        details.update(Msg::TimelinePlayers(vec![2_u16.into()]), &context(), now);
+        details.update(Msg::TimelinePlayer(2_u16.into(), true), &context(), now);
         assert_eq!(details.next_deadline(), None);
 
         for size in [2000, 3000] {
@@ -2538,7 +2541,7 @@ mod tests {
         assert!(details.summary().is_some_and(Result::is_ok));
         assert!(details.plays().is_some());
         assert_eq!(details.player(), Some(2_u16.into()));
-        assert_eq!(details.filter().players, [UserId::from(2_u16)]);
+        assert_eq!(details.filter().players(), [UserId::from(2_u16)]);
 
         let settles = details.next_deadline().expect("a deadline");
         assert!(settles > now + Duration::from_secs(55), "{settles:?}");
@@ -3744,5 +3747,26 @@ mod tests {
                 ))]
             );
         }
+    }
+
+    /// The timeline's players are picked one by one, and its All Players box takes every pick out,
+    /// which shows everyone's highlights again
+    #[test]
+    fn test_all_players() {
+        let now = Instant::now();
+        let mut details = analyzed(match_demo(Vec::new()), with_players(2, &[2, 3]));
+        assert!(details.filter().is_reset());
+
+        details.update(Msg::TimelinePlayer(3_u16.into(), true), &context(), now);
+        details.update(Msg::TimelinePlayer(2_u16.into(), true), &context(), now);
+        assert_eq!(details.filter().players(), [3_u16, 2].map(UserId::from));
+        details.update(Msg::TimelinePlayer(3_u16.into(), false), &context(), now);
+        assert_eq!(details.filter().players(), [UserId::from(2_u16)]);
+
+        details.update(Msg::AllPlayers, &context(), now);
+        assert!(details.filter().is_reset());
+        // With no one picked, it changes nothing
+        details.update(Msg::AllPlayers, &context(), now);
+        assert!(details.filter().is_reset());
     }
 }

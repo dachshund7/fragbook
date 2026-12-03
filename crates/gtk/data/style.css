@@ -51,7 +51,8 @@ actionbar.selection-mode > revealer > box {
 }
 
 /* A picker beside the library's search while the search has its term, filled as Dismas fills
-   its: a colored icon alone would hardly show */
+   its: a colored icon alone would hardly show. The timeline's menus too, while its categories or
+   players leave highlights out. */
 menubutton.filtering > button {
   background-color: @accent_bg_color;
   color: @accent_fg_color;

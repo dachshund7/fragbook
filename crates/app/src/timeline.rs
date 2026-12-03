@@ -1,9 +1,15 @@
 //! The details view's timeline: which highlights it shows
 //!
-//! Highlights are shown by category, then for the chosen players, then those that have every word
+//! Highlights are shown by category, then for the players picked, then those that have every word
 //! of the search, and, while the page shows what the library's search found in the demo, only
-//! those (see `fragbook_core::library::found_highlights`). A highlight that involves no player,
-//! such as a round's end, passes the player filter.
+//! those (see `fragbook_core::library::found_highlights`).
+//!
+//! The categories are all shown to start, and each is hidden by itself, as a highlight has one.
+//! The players are picked instead, none to start, which is everyone: a highlight names up to
+//! three, so hiding one player would leave the kills that name another, where picking one shows
+//! all of theirs, their kills of the others too. With players picked, a highlight that names no
+//! player, such as a round's end, still passes, but not one of `<unknown>` alone, as a server
+//! plugin's chat, which is nobody's.
 //!
 //! The search looks in what each highlight's row says ([`SearchText`]): its players' names, a
 //! chat message, a capture point's name, as `describe` writes them, and for a kill, whose row
@@ -17,13 +23,19 @@ use std::collections::HashMap;
 
 use fragbook_core::{
     demo::analyzer::{
-        GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, PlayerSummary, UserId,
+        self, GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, PlayerSummary, Team,
+        UserId,
     },
     library::kill_names,
     search::{Class, fold, kill_name},
 };
 
-use crate::{TriState, describe::describe};
+use crate::{
+    TriState,
+    describe::describe,
+    format,
+    players::{Teams, primary_class},
+};
 
 /// A kind of highlight that the timeline can hide
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -139,8 +151,9 @@ pub fn involved_players(highlight: &Highlight) -> Vec<&HighlightPlayerSnapshot> 
 pub struct TimelineFilter {
     /// By [`Category::index`]
     visible: [bool; Category::ALL.len()],
-    /// The players whose highlights to show, or all if empty
-    pub players: Vec<UserId>,
+    /// The players picked, whose highlights alone show, in the order they were picked, or none
+    /// for everyone
+    players: Vec<UserId>,
     /// The words that shown highlights have, in what they say (see [`SearchText`])
     pub text: String,
     /// Whether to show only the highlights the library's search found. Applies only while it found
@@ -185,6 +198,64 @@ impl TimelineFilter {
     pub fn toggle_all(&mut self) {
         let visible = self.all() != TriState::On;
         self.visible = [visible; Category::ALL.len()];
+    }
+
+    /// The players picked, in the order they were, or none for everyone
+    #[must_use]
+    pub fn players(&self) -> &[UserId] {
+        &self.players
+    }
+
+    #[must_use]
+    pub fn is_picked(&self, user_id: UserId) -> bool {
+        self.players.contains(&user_id)
+    }
+
+    /// Picks a player, whose highlights show with those of the others picked, or takes them out.
+    /// Without any picked, everyone's show.
+    pub fn set_player_picked(&mut self, user_id: UserId, picked: bool) {
+        if !picked {
+            self.players.retain(|&player| player != user_id);
+        } else if !self.is_picked(user_id) {
+            self.players.push(user_id);
+        }
+    }
+
+    /// What "All Players" does: takes out every pick, which shows everyone's
+    pub fn clear_players(&mut self) {
+        self.players.clear();
+    }
+
+    /// What the players menu's button says: All Players without a pick, the name of the one
+    /// picked, as `summary` has it, or how many are
+    #[must_use]
+    pub fn players_label(&self, summary: &GameSummary) -> String {
+        match self.players.as_slice() {
+            [] => "All Players".to_owned(),
+            [player] => summary
+                .players
+                .iter()
+                .find(|summary| summary.user_id == *player)
+                .map(|summary| summary.name.trim())
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| format::count(1, "Player", "Players"), str::to_owned),
+            players => format::count(players.len(), "Player", "Players"),
+        }
+    }
+
+    /// The names of the players picked, as `summary` has them, in the order they were picked
+    #[must_use]
+    pub fn player_names<'a>(&self, summary: &'a GameSummary) -> Vec<&'a str> {
+        self.players
+            .iter()
+            .filter_map(|picked| {
+                summary
+                    .players
+                    .iter()
+                    .find(|player| player.user_id == *picked)
+            })
+            .map(|player| player.name.as_str())
+            .collect()
     }
 
     /// Whether it shows everything it can: every category, for every player, without words. What
@@ -331,24 +402,95 @@ fn words(text: &str) -> Vec<Word> {
         .collect()
 }
 
-/// The players to choose from for the player filter, with their user IDs, sorted by name ignoring
-/// case
+/// A player the timeline's menu offers
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerChoice {
+    pub user_id: UserId,
+    pub name: String,
+    /// The class they played longest, if they played any
+    pub class: Option<analyzer::Class>,
+}
+
+/// The players of a team that the timeline's menu offers
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerGroup {
+    /// BLU, RED, or [`Team::Other`] for the rest
+    pub team: Team,
+    /// Sorted by name ignoring case
+    pub players: Vec<PlayerChoice>,
+}
+
+impl PlayerGroup {
+    /// What the menu calls the group, as the players tab does
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self.team {
+            Team::Blue => "BLU",
+            Team::Red => "RED",
+            Team::Other | Team::Spectator => "Spectators",
+        }
+    }
+}
+
+/// The players to choose from for the player filter, by the team they spent the most time on, as
+/// the players tab has them ([`Teams`]): BLU, RED, then the rest, without the groups that have
+/// nobody, each sorted by name ignoring case
 #[must_use]
-pub fn player_choices(summary: &GameSummary) -> Vec<(String, UserId)> {
-    choices(&summary.players)
+pub fn player_choices(summary: &GameSummary) -> Vec<PlayerGroup> {
+    let teams = Teams::of(summary);
+    [
+        (Team::Blue, teams.blue),
+        (Team::Red, teams.red),
+        (Team::Other, teams.others),
+    ]
+    .into_iter()
+    .filter(|(_team, players)| !players.is_empty())
+    .map(|(team, mut players)| {
+        players.sort_by_cached_key(|player| name_order(player));
+        PlayerGroup {
+            team,
+            players: players
+                .into_iter()
+                .map(|player| PlayerChoice {
+                    user_id: player.user_id,
+                    name: player.name.clone(),
+                    class: primary_class(player),
+                })
+                .collect(),
+        }
+    })
+    .collect()
+}
+
+/// Whether the menu's search, `typed`, finds a player named `name`: every word of it is in the
+/// name, folded as the timeline's search folds, and nothing typed finds everyone
+#[must_use]
+pub fn name_matches(name: &str, typed: &str) -> bool {
+    let name = fold(name);
+    words(typed).iter().all(|word| name.contains(&word.folded))
 }
 
 /// `players`' names with their user IDs, sorted by name ignoring case
 pub(crate) fn choices<'a>(
     players: impl IntoIterator<Item = &'a PlayerSummary>,
 ) -> Vec<(String, UserId)> {
-    let mut choices: Vec<(String, UserId)> = players
+    let mut players: Vec<&PlayerSummary> = players.into_iter().collect();
+    players.sort_by_cached_key(|player| name_order(player));
+
+    players
         .into_iter()
         .map(|player| (player.name.clone(), player.user_id))
-        .collect();
-    choices.sort_by_cached_key(|(name, user_id)| (name.to_lowercase(), name.clone(), *user_id));
+        .collect()
+}
 
-    choices
+/// What players are sorted by: their name ignoring case, then as it is, then the order they
+/// joined in
+fn name_order(player: &PlayerSummary) -> (String, String, UserId) {
+    (
+        player.name.to_lowercase(),
+        player.name.clone(),
+        player.user_id,
+    )
 }
 
 #[cfg(test)]
@@ -356,11 +498,13 @@ pub(crate) mod tests {
     use std::collections::HashMap;
 
     use fragbook_core::demo::analyzer::{
-        GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, PlayerSummary, Team,
+        self, GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, PlayerSummary, Team,
         UserId,
     };
 
-    use super::{Category, TimelineFilter, player_choices, search_texts};
+    use super::{
+        Category, PlayerGroup, TimelineFilter, name_matches, player_choices, search_texts,
+    };
     use crate::TriState;
 
     pub fn snapshot(user_id: u16, name: &str, team: Team) -> HighlightPlayerSnapshot {
@@ -408,6 +552,22 @@ pub(crate) mod tests {
                 .collect(),
             aliases: HashMap::from([(UserId::from(5u16), UserId::from(7u16))]),
             ..GameSummary::default()
+        }
+    }
+
+    fn player(user_id: u16, name: &str) -> PlayerSummary {
+        PlayerSummary {
+            user_id: user_id.into(),
+            name: name.into(),
+            ..PlayerSummary::default()
+        }
+    }
+
+    /// A player with the ticks they spent on RED and on BLU
+    fn on_teams(user_id: u16, name: &str, red: usize, blue: usize) -> PlayerSummary {
+        PlayerSummary {
+            time_on_team: [red, blue],
+            ..player(user_id, name)
         }
     }
 
@@ -493,22 +653,70 @@ pub(crate) mod tests {
                 target: Some(snapshot(4, "y", Team::Red)),
                 medigun: None,
             },
+            // A fall, whose killer is the world (`<unknown>`, user ID 0), and a server plugin's
+            // chat, by no player
+            kill(0, 2),
+            Highlight::ChatMessage {
+                sender: HighlightPlayerSnapshot::default(),
+                text: "[SOAP] Your attacker had 57 health remaining.".into(),
+            },
         ]);
-        let mut filter = TimelineFilter {
-            players: vec![2u16.into()],
-            ..TimelineFilter::default()
+        let picked = |players: &[u16]| {
+            let mut filter = TimelineFilter::default();
+            for &player in players {
+                filter.set_player_picked(player.into(), true);
+            }
+            filter
         };
-        // Highlights without players always pass
-        assert_eq!(shown(&filter, &summary), [0, 2]);
+        // Without a pick, everyone's
+        assert_eq!(shown(&picked(&[]), &summary), [0, 1, 2, 3, 4, 5, 6, 7]);
 
-        filter.players = vec![7u16.into()];
-        assert_eq!(shown(&filter, &summary), [2, 3]);
+        // All of a player's, with whoever else they name. Highlights without players always
+        // pass, but not one by `<unknown>` alone, which is nobody's
+        assert_eq!(shown(&picked(&[2]), &summary), [0, 2, 6]);
+        // Under the ID they had before reconnecting too
+        assert_eq!(shown(&picked(&[7]), &summary), [2, 3]);
+        assert_eq!(shown(&picked(&[2, 4]), &summary), [0, 1, 2, 4, 5, 6]);
+        assert_eq!(shown(&picked(&[9]), &summary), [2, 5]);
 
-        filter.players = vec![2u16.into(), 4u16.into()];
-        assert_eq!(shown(&filter, &summary), [0, 1, 2, 4, 5]);
+        // A player is picked once, and taken out again
+        let mut filter = picked(&[2, 4, 2]);
+        assert_eq!(filter.players(), [2u16, 4].map(UserId::from));
+        assert!(filter.is_picked(4u16.into()));
+        filter.set_player_picked(2u16.into(), false);
+        filter.set_player_picked(8u16.into(), false);
+        assert_eq!(filter.players(), [UserId::from(4u16)]);
+        assert!(!filter.is_reset());
 
-        filter.players = vec![9u16.into()];
-        assert_eq!(shown(&filter, &summary), [2, 5]);
+        // All Players takes every pick out
+        filter.clear_players();
+        assert!(filter.is_reset());
+        assert_eq!(shown(&filter, &summary), [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn test_players_label() {
+        let summary = GameSummary {
+            players: vec![player(1, "bob"), player(2, "Alice"), player(3, " ")],
+            ..GameSummary::default()
+        };
+        let mut filter = TimelineFilter::default();
+        assert_eq!(filter.players_label(&summary), "All Players");
+        assert_eq!(filter.player_names(&summary), Vec::<&str>::new());
+
+        filter.set_player_picked(2u16.into(), true);
+        assert_eq!(filter.players_label(&summary), "Alice");
+        filter.set_player_picked(1u16.into(), true);
+        assert_eq!(filter.players_label(&summary), "2 Players");
+        // In the order they were picked
+        assert_eq!(filter.player_names(&summary), ["Alice", "bob"]);
+
+        // A name that wouldn't show, and a player the parse doesn't have
+        for nameless in [3u16, 9] {
+            let mut filter = TimelineFilter::default();
+            filter.set_player_picked(nameless.into(), true);
+            assert_eq!(filter.players_label(&summary), "1 Player");
+        }
     }
 
     #[test]
@@ -571,11 +779,11 @@ pub(crate) mod tests {
     #[test]
     fn test_reset() {
         let mut filter = TimelineFilter {
-            players: vec![1u16.into()],
             text: "gg".into(),
             found_only: true,
             ..TimelineFilter::default()
         };
+        filter.set_player_picked(1u16.into(), true);
         filter.set_visible(Category::Chat, false);
         assert!(!filter.is_reset());
         filter.reset();
@@ -608,9 +816,9 @@ pub(crate) mod tests {
         };
         assert_eq!(filter.apply(&summary, &[0, 2], &[]), [0, 2]);
         // With the other filters
-        filter.players = vec![2u16.into()];
+        filter.set_player_picked(2u16.into(), true);
         assert_eq!(filter.apply(&summary, &[0, 2], &[]), [2]);
-        filter.players.clear();
+        filter.clear_players();
         filter.set_visible(Category::Chat, false);
         assert_eq!(filter.apply(&summary, &[0, 1, 2], &[]), [1]);
 
@@ -623,36 +831,73 @@ pub(crate) mod tests {
 
     #[test]
     fn test_player_choices() {
-        let player = |user_id: u16, name: &str| PlayerSummary {
-            user_id: user_id.into(),
-            name: name.into(),
-            ..PlayerSummary::default()
-        };
         let summary = GameSummary {
             players: vec![
-                player(1, "bob"),
-                player(2, "Alice"),
-                player(3, "carl"),
-                player(4, "bob"),
+                on_teams(1, "bob", 0, 100),
+                on_teams(2, "Alice", 100, 0),
+                on_teams(3, "carl", 0, 100),
+                on_teams(4, "bob", 0, 100),
+                // Switched to BLU for a while, as by an autobalance: once, with RED, where they
+                // were longest
+                on_teams(5, "dan", 70, 30),
+                // A spectator
+                on_teams(6, "eve", 0, 0),
+                on_teams(7, "Bea", 0, 100),
             ],
             ..GameSummary::default()
         };
 
-        let choices: Vec<(String, u16)> = player_choices(&summary)
-            .into_iter()
-            .map(|(name, user_id)| (name, user_id.into()))
+        let groups = player_choices(&summary);
+        let choices: Vec<(&str, Vec<(&str, u16)>)> = groups
+            .iter()
+            .map(|group| {
+                let players = group
+                    .players
+                    .iter()
+                    .map(|player| (player.name.as_str(), player.user_id.into()))
+                    .collect();
+                (group.label(), players)
+            })
             .collect();
 
         assert_eq!(
             choices,
             [
-                ("Alice".into(), 2),
-                ("bob".into(), 1),
-                ("bob".into(), 4),
-                ("carl".into(), 3)
+                ("BLU", vec![("Bea", 7), ("bob", 1), ("bob", 4), ("carl", 3)]),
+                ("RED", vec![("Alice", 2), ("dan", 5)]),
+                ("Spectators", vec![("eve", 6)]),
             ]
         );
         // Not sorted in place
         assert_eq!(summary.players.first().unwrap().name, "bob");
+
+        // No group for a team without players, and the class each played longest
+        let mut medic = on_teams(1, "med", 100, 0);
+        medic.time_on_class = [0, 0, 5, 0, 60, 0, 0, 0, 0];
+        let summary = GameSummary {
+            players: vec![medic, on_teams(2, "spec", 0, 0)],
+            ..GameSummary::default()
+        };
+        let groups = player_choices(&summary);
+        let [red, others] = groups.as_slice() else {
+            panic!("{groups:?}");
+        };
+        assert_eq!((red.team, others.team), (Team::Red, Team::Other));
+        let classes = |group: &PlayerGroup| -> Vec<_> {
+            group.players.iter().map(|player| player.class).collect()
+        };
+        assert_eq!(classes(red), [Some(analyzer::Class::Medic)]);
+        assert_eq!(classes(others), [None]);
+    }
+
+    #[test]
+    fn test_name_matches() {
+        assert!(name_matches("Narcha", ""));
+        assert!(name_matches("Narcha", "  "));
+        assert!(name_matches("Narcha", "arch"));
+        assert!(name_matches("ΛLCHΣMIST", "λlch"));
+        assert!(name_matches("Dan the Man", "man dan"));
+        assert!(!name_matches("Narcha", "narcha x"));
+        assert!(!name_matches("Narcha", "kyzo"));
     }
 }

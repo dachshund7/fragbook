@@ -25,6 +25,8 @@ use fragbook_app::{
 };
 use gtk::pango;
 
+use crate::rendering::set_css_class;
+
 /// Has Escape close `popover`, which its search would otherwise keep open, as the search takes
 /// Escape to stop searching
 pub fn close_on_stop_search(search: &gtk::SearchEntry, popover: &gtk::Popover) {
@@ -188,13 +190,7 @@ impl PickerButton {
 
     pub fn render(&mut self, library: &Library) {
         let picking = library.is_picking(self.picker);
-        if self.button.has_css_class("filtering") != picking {
-            if picking {
-                self.button.add_css_class("filtering");
-            } else {
-                self.button.remove_css_class("filtering");
-            }
-        }
+        set_css_class(&self.button, "filtering", picking);
         if self.search.text() != library.picker_text(self.picker) {
             self.search.set_text(library.picker_text(self.picker));
         }

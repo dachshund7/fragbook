@@ -20,9 +20,17 @@ template $FragbookTimelineTab: Gtk.Box {
       hexpand: true;
     }
 
-    // The categories, with the search's toggle in a narrow page, which the row has no room for
+    // The categories, with the search's toggle in a narrow page, which the row has no room for.
+    // Its label is a child of its own, as the players' is, so that it can be as wide whatever it
+    // says: a button that a pick in its menu made wider or narrower moved the menu under the
+    // pointer.
     Gtk.MenuButton categories_button {
       tooltip-text: "Categories";
+      always-show-arrow: true;
+
+      child: Gtk.Label categories_label {
+        ellipsize: end;
+      };
 
       popover: Gtk.Popover {
         child: Gtk.Box popover_filters {
@@ -32,24 +40,65 @@ template $FragbookTimelineTab: Gtk.Box {
       };
     }
 
+    // The players whose highlights show: picked, where the categories are hidden, as a highlight
+    // names several (see `fragbook_app::timeline`)
     Gtk.MenuButton players_button {
-      label: "All Players";
+      always-show-arrow: true;
 
-      popover: Gtk.Popover {
-        child: Gtk.ScrolledWindow {
-          hscrollbar-policy: never;
-          // Else it takes the rows' narrowest width, and wraps each name a letter or two a line
-          propagate-natural-width: true;
-          propagate-natural-height: true;
-          max-content-height: 400;
+      // In the font's average characters, wider than most letters: room for "All Players", and a
+      // longer name is cut short, with the whole of it as the button's tooltip
+      child: Gtk.Label players_label {
+        label: "All Players";
+        ellipsize: end;
+        width-chars: 10;
+        max-width-chars: 10;
+      };
 
-          child: Gtk.ListBox players_list {
-            selection-mode: none;
+      popover: Gtk.Popover players_popover {
+        child: Gtk.Box {
+          orientation: vertical;
+          spacing: 6;
+
+          // Only for a list too long to look through
+          Gtk.SearchEntry players_search {
+            placeholder-text: "Search players";
+            visible: false;
+          }
+
+          // Out of the scrolled list, in reach however long that is. Ticked while no one is
+          // picked, and a click takes every pick out.
+          Gtk.CheckButton all_players {
+            label: "All Players";
+            active: true;
+          }
+
+          Gtk.Separator {}
+
+          Gtk.ScrolledWindow {
+            hscrollbar-policy: never;
+            propagate-natural-width: true;
+            propagate-natural-height: true;
+            // A 6v6's twelve players and their teams' headings, without scrolling
+            max-content-height: 440;
+
+            // Clear of the overlay scrollbar, which covers the longest names' ends while hovered
+            child: Gtk.Box players_list {
+              orientation: vertical;
+              spacing: 2;
+              margin-end: 18;
+            };
+          }
+
+          Gtk.Label players_none {
+            label: "No players found";
+            visible: false;
+            margin-top: 6;
+            margin-bottom: 6;
 
             styles [
-              "navigation-sidebar",
+              "dim-label",
             ]
-          };
+          }
         };
       };
     }

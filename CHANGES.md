@@ -97,6 +97,10 @@ Linux and GNOME.
   capture points, and for a kill its weapon, as `kill:` names them, and the victim's class, as in
   `scattergun medic`. Its categories are in one Show menu rather than a row of checkboxes, and
   when the filters leave nothing, Reset Filters shows everything again
+- The timeline's players menu lists the players by team, with their classes, and has a search for
+  a long list. Its button names the player picked, and All Players takes every pick out. Both of
+  the timeline's menu buttons are filled while they leave highlights out, and keep their width,
+  so their menus stay put under the pointer
 - A row's count of bookmarks, its tooltip and the sort by it, Number of bookmarks (Number of
   events before), leave out the killstreaks TF2 marks, as `has:bookmarks` does. The demo's
   Bookmarks tab still lists them

@@ -14,7 +14,7 @@ use gtk::{glib, prelude::*};
 use crate::{
     class_bar::ClassBar,
     images::Images,
-    rendering::{Rendering, set_tooltip_on_demand},
+    rendering::{Rendering, set_css_class, set_tooltip_on_demand},
     segments::team_class,
 };
 
@@ -90,12 +90,6 @@ glib::wrapper! {
 /// not only its address, which a parse loaded again could have once this one was freed.
 type Shown = (Arc<GameSummary>, Option<UserId>, ScoreboardTab, Sort);
 
-/// A column's header in a team's table, a button that sorts both tables by it
-struct Header {
-    column: Column,
-    button: gtk::Button,
-}
-
 pub struct Players {
     tab: PlayersTab,
     empty: adw::StatusPage,
@@ -103,9 +97,9 @@ pub struct Players {
     shown: Option<Shown>,
     /// The teams' rows, by player
     rows: Vec<(UserId, gtk::ListBoxRow)>,
-    /// The headers of both tables, kept as the rows below them are made again, so that a header
-    /// keeps the keyboard's focus as it sorts
-    headers: Vec<Header>,
+    /// The headers of both tables, buttons that sort them by their columns, kept as the rows below
+    /// them are made again, so that a header keeps the keyboard's focus as it sorts
+    headers: Vec<(Column, gtk::Button)>,
     /// A group for each of `Column::NUMBERS`, which the column's cells of both tables are in, so
     /// that each is as wide as the widest, its header's too, and they line up
     widths: [gtk::SizeGroup; 4],
@@ -190,19 +184,16 @@ impl Players {
         }
         self.stack.set_visible_child(&self.tab);
 
-        if summary_changed {
-            self.render_teams(summary, send);
-        }
         if rows_changed {
-            self.rows = self.render_rows(summary, sort, images);
+            let teams = Teams::of(summary, sort);
+            if summary_changed {
+                self.render_teams(summary, &teams.others, send);
+            }
+            self.rows = self.render_rows(&teams, images);
             self.render_headers(sort);
         }
         for (user_id, row) in &self.rows {
-            if Some(*user_id) == details.player() {
-                row.add_css_class("chosen-player");
-            } else {
-                row.remove_css_class("chosen-player");
-            }
+            set_css_class(row, "chosen-player", Some(*user_id) == player);
         }
         let player = details.player().and_then(|user_id| {
             summary
@@ -213,23 +204,26 @@ impl Players {
         self.render_player(summary, player, details.scoreboard(), images, send);
     }
 
-    /// Fills the teams' scores and the spectators
-    fn render_teams(&self, summary: &GameSummary, send: &Rc<dyn Fn(Msg)>) {
+    /// Fills the teams' scores and the spectators, `others`
+    fn render_teams(
+        &self,
+        summary: &GameSummary,
+        others: &[&PlayerSummary],
+        send: &Rc<dyn Fn(Msg)>,
+    ) {
         let imp = self.tab.imp();
         imp.blue_score
             .set_label(&format!("BLU {}", summary.blue_team_score));
         imp.red_score
             .set_label(&format!("{} RED", summary.red_team_score));
 
-        // Spectators keep the demo's order, which the sort doesn't change
-        let teams = Teams::of(summary, Sort::default());
         while let Some(child) = imp.spectators.first_child() {
             imp.spectators.remove(&child);
         }
-        if !teams.others.is_empty() {
+        if !others.is_empty() {
             imp.spectators.append(&gtk::Label::new(Some("Spectators:")));
         }
-        for player in &teams.others {
+        for player in others {
             let button = gtk::Button::builder()
                 .label(player.name.as_str())
                 .css_classes(["flat"])
@@ -241,17 +235,12 @@ impl Players {
             });
             imp.spectators.append(&button);
         }
-        imp.spectators.set_visible(!teams.others.is_empty());
+        imp.spectators.set_visible(!others.is_empty());
     }
 
-    /// Fills the teams' tables below their headers with their players, sorted by `sort`, in place
-    /// of the rows they had, and returns the new rows
-    fn render_rows(
-        &self,
-        summary: &GameSummary,
-        sort: Sort,
-        images: &Images,
-    ) -> Vec<(UserId, gtk::ListBoxRow)> {
+    /// Fills the tables below their headers with the teams' players, in place of the rows they
+    /// had, and returns the new rows
+    fn render_rows(&self, teams: &Teams, images: &Images) -> Vec<(UserId, gtk::ListBoxRow)> {
         let imp = self.tab.imp();
         for (_user_id, row) in &self.rows {
             if let Some(list) = row.parent().and_downcast::<gtk::ListBox>() {
@@ -259,7 +248,6 @@ impl Players {
             }
         }
 
-        let teams = Teams::of(summary, sort);
         let mut rows = Vec::new();
         for (list, team) in [(&imp.blue_list, &teams.blue), (&imp.red_list, &teams.red)] {
             for player in team {
@@ -275,15 +263,12 @@ impl Players {
     /// Tells assistive technology which column the tables are sorted by, and which way. The
     /// headers show nothing of it: the rows' order does.
     fn render_headers(&self, sort: Sort) {
-        for header in &self.headers {
-            if header.column == sort.column {
-                header
-                    .button
+        for (column, button) in &self.headers {
+            if *column == sort.column {
+                button
                     .update_property(&[gtk::accessible::Property::Description(sort.description())]);
             } else {
-                header
-                    .button
-                    .reset_property(gtk::AccessibleProperty::Description);
+                button.reset_property(gtk::AccessibleProperty::Description);
             }
         }
     }
@@ -428,43 +413,21 @@ fn cell_position(row: i32, column: i32, narrow: bool) -> (i32, i32) {
 fn header_row(
     widths: &[gtk::SizeGroup; 4],
     send: &Rc<dyn Fn(Msg)>,
-    headers: &mut Vec<Header>,
+    headers: &mut Vec<(Column, gtk::Button)>,
 ) -> gtk::ListBoxRow {
     let row = row_box(None);
-    for column in std::iter::once(Column::Name).chain(Column::NUMBERS) {
-        let label = gtk::Label::builder()
-            .label(column.label())
-            .css_classes(["caption-heading", "dim-label"])
-            .build();
-        let button = gtk::Button::builder()
-            .child(&label)
-            .css_classes(["flat", "column-header"])
-            .build();
-        if column == Column::Name {
-            button.set_hexpand(true);
-            button.set_halign(gtk::Align::Start);
-        } else {
-            // At the end of the width the column's size group gives the button, above the numbers
-            label.set_halign(gtk::Align::End);
-        }
-        if column.title() == column.label() {
-            button.update_property(&[gtk::accessible::Property::Label(column.title())]);
-        } else {
-            set_tooltip_on_demand(&button, column.title());
-        }
-        if let Some(group) = Column::NUMBERS
-            .iter()
-            .position(|&number| number == column)
-            .and_then(|index| widths.get(index))
-        {
-            group.add_widget(&button);
-        }
-        button.connect_clicked({
-            let send = Rc::clone(send);
-            move |_button| send(Msg::SortPlayers(column))
-        });
+    let (name, _label) = header_button(Column::Name, send);
+    name.set_hexpand(true);
+    name.set_halign(gtk::Align::Start);
+    row.append(&name);
+    headers.push((Column::Name, name));
+    for (column, group) in Column::NUMBERS.into_iter().zip(widths) {
+        let (button, label) = header_button(column, send);
+        // At the end of the width the column's size group gives the button, above the numbers
+        label.set_halign(gtk::Align::End);
+        group.add_widget(&button);
         row.append(&button);
-        headers.push(Header { column, button });
+        headers.push((column, button));
     }
 
     gtk::ListBoxRow::builder()
@@ -472,6 +435,29 @@ fn header_row(
         .selectable(false)
         .child(&row)
         .build()
+}
+
+/// A column's header, a button that sorts both tables by it, and its label
+fn header_button(column: Column, send: &Rc<dyn Fn(Msg)>) -> (gtk::Button, gtk::Label) {
+    let label = gtk::Label::builder()
+        .label(column.label())
+        .css_classes(["caption-heading", "dim-label"])
+        .build();
+    let button = gtk::Button::builder()
+        .child(&label)
+        .css_classes(["flat", "column-header"])
+        .build();
+    if column.title() == column.label() {
+        button.update_property(&[gtk::accessible::Property::Label(column.title())]);
+    } else {
+        set_tooltip_on_demand(&button, column.title());
+    }
+    button.connect_clicked({
+        let send = Rc::clone(send);
+        move |_button| send(Msg::SortPlayers(column))
+    });
+
+    (button, label)
 }
 
 fn player_row(

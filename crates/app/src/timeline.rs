@@ -23,8 +23,7 @@ use std::collections::HashMap;
 
 use fragbook_core::{
     demo::analyzer::{
-        self, GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, PlayerSummary, Team,
-        UserId,
+        self, GameSummary, Highlight, HighlightEvent, HighlightPlayerSnapshot, Team, UserId,
     },
     library::kill_names,
     search::{Class, fold, kill_name},
@@ -32,7 +31,7 @@ use fragbook_core::{
 
 use crate::{
     TriState,
-    describe::describe,
+    describe::{self, describe},
     format,
     players::{Sort, Teams, name_order, primary_class},
 };
@@ -232,11 +231,10 @@ impl TimelineFilter {
     pub fn players_label(&self, summary: &GameSummary) -> String {
         match self.players.as_slice() {
             [] => "All Players".to_owned(),
-            [player] => summary
-                .players
-                .iter()
-                .find(|summary| summary.user_id == *player)
-                .map(|summary| summary.name.trim())
+            [_] => self
+                .player_names(summary)
+                .first()
+                .map(|name| name.trim())
                 .filter(|name| !name.is_empty())
                 .map_or_else(|| format::count(1, "Player", "Players"), str::to_owned),
             players => format::count(players.len(), "Player", "Players"),
@@ -425,8 +423,7 @@ impl PlayerGroup {
     #[must_use]
     pub const fn label(&self) -> &'static str {
         match self.team {
-            Team::Blue => "BLU",
-            Team::Red => "RED",
+            Team::Blue | Team::Red => describe::team_name(self.team),
             Team::Other | Team::Spectator => "Spectators",
         }
     }
@@ -462,25 +459,22 @@ pub fn player_choices(summary: &GameSummary) -> Vec<PlayerGroup> {
     .collect()
 }
 
-/// Whether the menu's search, `typed`, finds a player named `name`: every word of it is in the
-/// name, folded as the timeline's search folds, and nothing typed finds everyone
-#[must_use]
-pub fn name_matches(name: &str, typed: &str) -> bool {
-    let name = fold(name);
-    words(typed).iter().all(|word| name.contains(&word.folded))
-}
+/// The most players the menu offers without a search: a 6v6's, which show without scrolling
+pub const PLAYERS_WITHOUT_SEARCH: usize = 12;
 
-/// `players`' names with their user IDs, sorted by name ignoring case
-pub(crate) fn choices<'a>(
-    players: impl IntoIterator<Item = &'a PlayerSummary>,
-) -> Vec<(String, UserId)> {
-    let mut players: Vec<&PlayerSummary> = players.into_iter().collect();
-    players.sort_by_cached_key(|player| name_order(player));
-
-    players
-        .into_iter()
-        .map(|player| (player.name.clone(), player.user_id))
-        .collect()
+/// The menu's search for `typed`, which finds a player by name: every word of it is in the name,
+/// folded as the timeline's search folds, and nothing typed finds everyone. What's typed is folded
+/// once, for every name it's asked about.
+pub fn name_search(typed: &str) -> impl Fn(&str) -> bool + use<> {
+    let words: Vec<String> = typed
+        .split_whitespace()
+        .map(fold)
+        .filter(|word| !word.is_empty())
+        .collect();
+    move |name| {
+        let name = fold(name);
+        words.iter().all(|word| name.contains(word.as_str()))
+    }
 }
 
 #[cfg(test)]
@@ -492,9 +486,7 @@ pub(crate) mod tests {
         UserId,
     };
 
-    use super::{
-        Category, PlayerGroup, TimelineFilter, name_matches, player_choices, search_texts,
-    };
+    use super::{Category, PlayerGroup, TimelineFilter, name_search, player_choices, search_texts};
     use crate::TriState;
 
     pub fn snapshot(user_id: u16, name: &str, team: Team) -> HighlightPlayerSnapshot {
@@ -881,13 +873,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_name_matches() {
-        assert!(name_matches("Narcha", ""));
-        assert!(name_matches("Narcha", "  "));
-        assert!(name_matches("Narcha", "arch"));
-        assert!(name_matches("ΛLCHΣMIST", "λlch"));
-        assert!(name_matches("Dan the Man", "man dan"));
-        assert!(!name_matches("Narcha", "narcha x"));
-        assert!(!name_matches("Narcha", "kyzo"));
+    fn test_name_search() {
+        let matches = |name: &str, typed: &str| name_search(typed)(name);
+        assert!(matches("Narcha", ""));
+        assert!(matches("Narcha", "  "));
+        assert!(matches("Narcha", "arch"));
+        assert!(matches("ΛLCHΣMIST", "λlch"));
+        assert!(matches("Dan the Man", "man dan"));
+        assert!(!matches("Narcha", "narcha x"));
+        assert!(!matches("Narcha", "kyzo"));
     }
 }

@@ -28,9 +28,6 @@ use crate::{
     segments,
 };
 
-/// The most players the menu lists without a search: a 6v6's, which show without scrolling
-const PLAYERS_WITHOUT_SEARCH: usize = 12;
-
 /// How wide the categories button's label is in a wide page, in the font's average characters,
 /// which are wider than most letters: room for "All Categories", the longest it says
 const CATEGORIES_LABEL_CHARS: i32 = 13;
@@ -158,16 +155,12 @@ impl TimelineTab {
         } else {
             format::count(shown, "Category", "Categories")
         };
-        if imp.categories_label.label() != label {
-            imp.categories_label.set_label(&label);
-        }
+        imp.categories_label.set_label(&label);
         // As wide whatever it says in a wide page. A narrow one has no room to spare for that,
         // and its label changes only with the search's toggle.
         let width = if narrow { -1 } else { CATEGORIES_LABEL_CHARS };
-        if imp.categories_label.width_chars() != width {
-            imp.categories_label.set_width_chars(width);
-            imp.categories_label.set_max_width_chars(width);
-        }
+        imp.categories_label.set_width_chars(width);
+        imp.categories_label.set_max_width_chars(width);
         set_css_class(
             &*imp.categories_button,
             "filtering",
@@ -493,10 +486,7 @@ impl Timeline {
             }
         });
 
-        let label = filter.players_label(summary);
-        if imp.players_label.label() != label {
-            imp.players_label.set_label(&label);
-        }
+        imp.players_label.set_label(&filter.players_label(summary));
         let names = filter.player_names(summary).join(", ");
         set_tooltip(&*imp.players_button, Some(&names));
         set_css_class(
@@ -552,12 +542,10 @@ impl Timeline {
 
         let offered: usize = groups.iter().map(|group| group.players.len()).sum();
         imp.players_search
-            .set_visible(offered > PLAYERS_WITHOUT_SEARCH);
+            .set_visible(offered > timeline::PLAYERS_WITHOUT_SEARCH);
         drop(groups);
         // Of the players there are now
-        if imp.players_search.text().is_empty() {
-            imp.players_none.set_visible(false);
-        } else {
+        if !imp.players_search.text().is_empty() {
             imp.players_search.set_text("");
         }
     }
@@ -605,13 +593,14 @@ fn connect_players_search(imp: &imp::TimelineTab, players: &Rc<RefCell<Vec<Playe
                 return;
             };
             let typed = search.text();
+            let matches = timeline::name_search(&typed);
             let mut found = false;
             for group in players.borrow().iter() {
                 let mut found_in_group = false;
                 for player in &group.players {
-                    let matches = timeline::name_matches(&player.name, &typed);
-                    player.check.set_visible(matches);
-                    found_in_group |= matches;
+                    let found_player = matches(&player.name);
+                    player.check.set_visible(found_player);
+                    found_in_group |= found_player;
                 }
                 group.heading.set_visible(found_in_group);
                 found |= found_in_group;
@@ -707,15 +696,8 @@ fn factory(
             return;
         };
 
-        // Only when it changes, as setting a class restyles the row even when it has it
         let found = marked.borrow().binary_search(&index).is_ok();
-        if row.has_css_class("found") != found {
-            if found {
-                row.add_css_class("found");
-            } else {
-                row.remove_css_class("found");
-            }
-        }
+        set_css_class(&row, "found", found);
         tick.set_label(&u32::from(highlight.tick).to_string());
         segments::render(
             &content,

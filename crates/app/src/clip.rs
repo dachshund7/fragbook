@@ -13,7 +13,7 @@ use fragbook_core::{
     demo::analyzer::{GameSummary, Highlight, PlayerSummary, UserId},
 };
 
-use crate::timeline;
+use crate::{players, timeline};
 
 /// Why TF2 isn't sent the user's commands while a clip records: they'd take it off the clip
 pub const RECORDING: &str = "A clip is being recorded";
@@ -198,15 +198,17 @@ pub fn is_followable(summary: &GameSummary, user_id: UserId) -> bool {
 /// players who were on a team, sorted by name
 #[must_use]
 pub fn follow_choices(summary: &GameSummary) -> Vec<(String, Option<UserId>)> {
-    let players = summary
+    let mut players: Vec<&PlayerSummary> = summary
         .players
         .iter()
-        .filter(|player| can_be_followed(player));
+        .filter(|player| can_be_followed(player))
+        .collect();
+    players.sort_by_cached_key(|player| players::name_order(player));
     std::iter::once(("SourceTV's camera".to_owned(), None))
         .chain(
-            timeline::choices(players)
+            players
                 .into_iter()
-                .map(|(name, user_id)| (name, Some(user_id))),
+                .map(|player| (player.name.clone(), Some(player.user_id))),
         )
         .collect()
 }

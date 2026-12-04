@@ -400,6 +400,37 @@ fn words(text: &str) -> Vec<Word> {
         .collect()
 }
 
+/// What the categories button says, and whether it's filled, as the players' is while they're
+/// picked and the library's pickers are while they leave demos out
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategoriesButton {
+    pub label: String,
+    pub filtering: bool,
+}
+
+impl CategoriesButton {
+    /// The button of a timeline that shows `shown` of the categories, and only what the library's
+    /// search found if `found_only` (while it found some). A wide page says how many categories
+    /// show, and is filled while its menu hides some. A narrow page has room for little more than
+    /// Show, and has the toggle of what the search found in the menu, as its row has no room for
+    /// it: there the button says Matches, and is filled, while only what the search found shows.
+    #[must_use]
+    pub fn new(shown: usize, found_only: bool, narrow: bool) -> Self {
+        let all = shown == Category::ALL.len();
+        let label = if narrow {
+            (if found_only { "Matches" } else { "Show" }).to_owned()
+        } else if all {
+            "All Categories".to_owned()
+        } else {
+            format::count(shown, "Category", "Categories")
+        };
+        Self {
+            label,
+            filtering: !all || (narrow && found_only),
+        }
+    }
+}
+
 /// A player the timeline's menu offers
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayerChoice {
@@ -460,12 +491,46 @@ pub fn player_choices(summary: &GameSummary) -> Vec<PlayerGroup> {
 }
 
 /// The most players the menu offers without a search: a 6v6's, which show without scrolling
-pub const PLAYERS_WITHOUT_SEARCH: usize = 12;
+const PLAYERS_WITHOUT_SEARCH: usize = 12;
+
+/// Whether the players menu offers a search: past a 6v6's twelve players
+#[must_use]
+pub fn offers_search(groups: &[PlayerGroup]) -> bool {
+    groups
+        .iter()
+        .map(|group| group.players.len())
+        .sum::<usize>()
+        > PLAYERS_WITHOUT_SEARCH
+}
+
+/// The players that the menu's search for `typed` finds, by team as `groups` has them, without
+/// the teams it finds nobody of: the menu hides the rest, and their teams' headings. The first is
+/// the one Return picks, and none found while something's typed is what the menu says "No players
+/// found" of. Nothing typed finds everyone.
+#[must_use]
+pub fn found_players(groups: &[PlayerGroup], typed: &str) -> Vec<PlayerGroup> {
+    let matches = name_search(typed);
+    groups
+        .iter()
+        .filter_map(|group| {
+            let players: Vec<PlayerChoice> = group
+                .players
+                .iter()
+                .filter(|player| matches(&player.name))
+                .cloned()
+                .collect();
+            (!players.is_empty()).then_some(PlayerGroup {
+                team: group.team,
+                players,
+            })
+        })
+        .collect()
+}
 
 /// The menu's search for `typed`, which finds a player by name: every word of it is in the name,
 /// folded as the timeline's search folds, and nothing typed finds everyone. What's typed is folded
 /// once, for every name it's asked about.
-pub fn name_search(typed: &str) -> impl Fn(&str) -> bool + use<> {
+fn name_search(typed: &str) -> impl Fn(&str) -> bool + use<> {
     let words: Vec<String> = typed
         .split_whitespace()
         .map(fold)
@@ -486,7 +551,10 @@ pub(crate) mod tests {
         UserId,
     };
 
-    use super::{Category, PlayerGroup, TimelineFilter, name_search, player_choices, search_texts};
+    use super::{
+        CategoriesButton, Category, PlayerGroup, TimelineFilter, found_players, name_search,
+        offers_search, player_choices, search_texts,
+    };
     use crate::TriState;
 
     pub fn snapshot(user_id: u16, name: &str, team: Team) -> HighlightPlayerSnapshot {
@@ -882,5 +950,74 @@ pub(crate) mod tests {
         assert!(matches("Dan the Man", "man dan"));
         assert!(!matches("Narcha", "narcha x"));
         assert!(!matches("Narcha", "kyzo"));
+    }
+
+    #[test]
+    fn test_found_players() {
+        let summary = GameSummary {
+            players: vec![
+                on_teams(1, "Narcha", 0, 100),
+                on_teams(2, "kyzo", 0, 100),
+                on_teams(3, "Dan the Man", 100, 0),
+                on_teams(4, "eve", 0, 0),
+            ],
+            ..GameSummary::default()
+        };
+        let groups = player_choices(&summary);
+        let found = |typed: &str| -> Vec<(&'static str, Vec<u16>)> {
+            found_players(&groups, typed)
+                .iter()
+                .map(|group| {
+                    let ids = group.players.iter().map(|p| p.user_id.into()).collect();
+                    (group.label(), ids)
+                })
+                .collect()
+        };
+
+        // Nothing typed finds everyone, as the menu offers them
+        assert_eq!(
+            found(" "),
+            [
+                ("BLU", vec![2, 1]),
+                ("RED", vec![3]),
+                ("Spectators", vec![4])
+            ]
+        );
+        // Without the teams it finds nobody of, the first being what Return picks
+        assert_eq!(found("a"), [("BLU", vec![1]), ("RED", vec![3])]);
+        assert_eq!(found("MAN"), [("RED", vec![3])]);
+        assert_eq!(found("zz"), []);
+    }
+
+    #[test]
+    fn test_offers_search() {
+        let with = |count: u16| {
+            let summary = GameSummary {
+                players: (1..=count).map(|id| on_teams(id, "x", 0, 100)).collect(),
+                ..GameSummary::default()
+            };
+            offers_search(&player_choices(&summary))
+        };
+        // A 6v6's players show without one
+        assert!(!with(12));
+        assert!(with(13));
+    }
+
+    #[test]
+    fn test_categories_button() {
+        let all = Category::ALL.len();
+        let button = |shown, found_only, narrow| {
+            let button = CategoriesButton::new(shown, found_only, narrow);
+            (button.label, button.filtering)
+        };
+
+        assert_eq!(button(all, false, false), ("All Categories".into(), false));
+        assert_eq!(button(all - 1, false, false), ("7 Categories".into(), true));
+        assert_eq!(button(1, false, false), ("1 Category".into(), true));
+        // A wide page's toggle of what the search found is in the row, which shows it's on
+        assert_eq!(button(all, true, false), ("All Categories".into(), false));
+        assert_eq!(button(all, false, true), ("Show".into(), false));
+        assert_eq!(button(all, true, true), ("Matches".into(), true));
+        assert_eq!(button(1, false, true), ("Show".into(), true));
     }
 }

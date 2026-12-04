@@ -445,19 +445,11 @@ pub struct PlayerChoice {
 pub struct PlayerGroup {
     /// BLU, RED, or [`Team::Other`] for the rest
     pub team: Team,
+    /// What the menu calls the group, as the players tab does: "BLU", "RED", or for the rest
+    /// [`Teams::others_label`]
+    pub label: &'static str,
     /// Sorted by name, as names are
     pub players: Vec<PlayerChoice>,
-}
-
-impl PlayerGroup {
-    /// What the menu calls the group, as the players tab does
-    #[must_use]
-    pub const fn label(&self) -> &'static str {
-        match self.team {
-            Team::Blue | Team::Red => describe::team_name(self.team),
-            Team::Other | Team::Spectator => "Spectators",
-        }
-    }
 }
 
 /// The players to choose from for the player filter, by the team they spent the most time on, as
@@ -466,17 +458,19 @@ impl PlayerGroup {
 #[must_use]
 pub fn player_choices(summary: &GameSummary) -> Vec<PlayerGroup> {
     let teams = Teams::of(summary, Sort::default());
+    let others_label = teams.others_label();
     [
-        (Team::Blue, teams.blue),
-        (Team::Red, teams.red),
-        (Team::Other, teams.others),
+        (Team::Blue, describe::team_name(Team::Blue), teams.blue),
+        (Team::Red, describe::team_name(Team::Red), teams.red),
+        (Team::Other, others_label, teams.others),
     ]
     .into_iter()
-    .filter(|(_team, players)| !players.is_empty())
-    .map(|(team, mut players)| {
+    .filter(|(_team, _label, players)| !players.is_empty())
+    .map(|(team, label, mut players)| {
         players.sort_by_cached_key(|player| name_order(player));
         PlayerGroup {
             team,
+            label,
             players: players
                 .into_iter()
                 .map(|player| PlayerChoice {
@@ -504,9 +498,9 @@ pub fn offers_search(groups: &[PlayerGroup]) -> bool {
 }
 
 /// The players that the menu's search for `typed` finds, by team as `groups` has them, without
-/// the teams it finds nobody of: the menu hides the rest, and their teams' headings. The first is
-/// the one Return picks, and none found while something's typed is what the menu says "No players
-/// found" of. Nothing typed finds everyone.
+/// the teams it finds nobody of: the menu hides the rest, and their teams' headings. None found
+/// while something's typed is what the menu says "No players found" of. Nothing typed, or only
+/// spaces, finds everyone.
 #[must_use]
 pub fn found_players(groups: &[PlayerGroup], typed: &str) -> Vec<PlayerGroup> {
     let matches = name_search(typed);
@@ -519,23 +513,36 @@ pub fn found_players(groups: &[PlayerGroup], typed: &str) -> Vec<PlayerGroup> {
                 .filter(|player| matches(&player.name))
                 .cloned()
                 .collect();
-            (!players.is_empty()).then_some(PlayerGroup {
-                team: group.team,
-                players,
-            })
+            (!players.is_empty()).then_some(PlayerGroup { players, ..*group })
         })
         .collect()
 }
 
-/// The menu's search for `typed`, which finds a player by name: every word of it is in the name,
-/// folded as the timeline's search folds, and nothing typed finds everyone. What's typed is folded
-/// once, for every name it's asked about.
-fn name_search(typed: &str) -> impl Fn(&str) -> bool + use<> {
-    let words: Vec<String> = typed
+/// The player that Return in the menu's search for `typed` picks: the first it finds, or none
+/// while it searches for nothing, as it finds everyone then, only spaces typed too
+#[must_use]
+pub fn picked_on_return(groups: &[PlayerGroup], typed: &str) -> Option<UserId> {
+    if search_words(typed).is_empty() {
+        return None;
+    }
+    let found = found_players(groups, typed);
+    found.first()?.players.first().map(|player| player.user_id)
+}
+
+/// The words of the menu's search for `typed`, folded as the timeline's search folds
+fn search_words(typed: &str) -> Vec<String> {
+    typed
         .split_whitespace()
         .map(fold)
         .filter(|word| !word.is_empty())
-        .collect();
+        .collect()
+}
+
+/// The menu's search for `typed`, which finds a player by name: every word of it is in the name,
+/// and nothing typed finds everyone. What's typed is folded once, for every name it's asked
+/// about.
+fn name_search(typed: &str) -> impl Fn(&str) -> bool + use<> {
+    let words = search_words(typed);
     move |name| {
         let name = fold(name);
         words.iter().all(|word| name.contains(word.as_str()))
@@ -553,7 +560,7 @@ pub(crate) mod tests {
 
     use super::{
         CategoriesButton, Category, PlayerGroup, TimelineFilter, found_players, name_search,
-        offers_search, player_choices, search_texts,
+        offers_search, picked_on_return, player_choices, search_texts,
     };
     use crate::TriState;
 
@@ -906,7 +913,7 @@ pub(crate) mod tests {
                     .iter()
                     .map(|player| (player.name.as_str(), player.user_id.into()))
                     .collect();
-                (group.label(), players)
+                (group.label, players)
             })
             .collect();
 
@@ -969,7 +976,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|group| {
                     let ids = group.players.iter().map(|p| p.user_id.into()).collect();
-                    (group.label(), ids)
+                    (group.label, ids)
                 })
                 .collect()
         };
@@ -983,10 +990,30 @@ pub(crate) mod tests {
                 ("Spectators", vec![4])
             ]
         );
-        // Without the teams it finds nobody of, the first being what Return picks
+        // Without the teams it finds nobody of
         assert_eq!(found("a"), [("BLU", vec![1]), ("RED", vec![3])]);
         assert_eq!(found("MAN"), [("RED", vec![3])]);
         assert_eq!(found("zz"), []);
+
+        // Return picks the first found, and nobody while nothing's searched for
+        let picked = |typed: &str| picked_on_return(&groups, typed).map(u16::from);
+        assert_eq!(picked("a"), Some(1));
+        assert_eq!(picked("MAN"), Some(3));
+        assert_eq!(picked("zz"), None);
+        assert_eq!(picked(""), None);
+        assert_eq!(picked("  "), None);
+    }
+
+    /// A player who spent as much time on both teams isn't called a spectator
+    #[test]
+    fn test_others_label() {
+        let summary = GameSummary {
+            players: vec![on_teams(1, "eve", 0, 0), on_teams(2, "dan", 50, 50)],
+            ..GameSummary::default()
+        };
+        let groups = player_choices(&summary);
+        let labels: Vec<_> = groups.iter().map(|group| group.label).collect();
+        assert_eq!(labels, ["Others"]);
     }
 
     #[test]

@@ -45,13 +45,14 @@ template $FragbookTimelineTab: Gtk.Box {
     Gtk.MenuButton players_button {
       always-show-arrow: true;
 
-      // In the font's average characters, wider than most letters: room for "All Players", and a
-      // longer name is cut short, with the whole of it as the button's tooltip
+      // As many of the font's average characters as "All Players" has, which leaves it room in
+      // any font, a monospace one too, and a longer name is cut short, with the whole of it as
+      // the button's tooltip
       child: Gtk.Label players_label {
         label: "All Players";
         ellipsize: end;
-        width-chars: 10;
-        max-width-chars: 10;
+        width-chars: 11;
+        max-width-chars: 11;
       };
 
       popover: Gtk.Popover players_popover {

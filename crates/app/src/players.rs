@@ -233,6 +233,22 @@ impl<'a> Teams<'a> {
 
         teams
     }
+
+    /// What the details page calls [`Self::others`]: "Spectators" while none of them spent time
+    /// on a team, which all but always holds, else "Others", since one who spent as much time on
+    /// both teams played
+    #[must_use]
+    pub fn others_label(&self) -> &'static str {
+        if self
+            .others
+            .iter()
+            .all(|player| player.time_on_team == [0, 0])
+        {
+            "Spectators"
+        } else {
+            "Others"
+        }
+    }
 }
 
 /// The player the details view shows first: the one who recorded the demo, or the first one
@@ -247,9 +263,9 @@ pub fn main_player(summary: &GameSummary) -> Option<&PlayerSummary> {
 
 /// The player the details view shows first of those that the library's search found, by index in
 /// the summary's players (see `fragbook_core::library::found_players`): the one who recorded the
-/// demo if they're one, as the view shows them otherwise, else the one with the most points, as
-/// the teams' tables have them at first, and of those with as many, the first to join, whose user
-/// ID is the lowest. None if it found nobody.
+/// demo if they're one, as the view shows them otherwise, else the one with the most points, and
+/// of those with as many, the first by name, as the teams' tables have them at first
+/// ([`Sort::default`]). None if it found nobody.
 #[must_use]
 pub fn first_found<'a>(summary: &'a GameSummary, found: &[usize]) -> Option<&'a PlayerSummary> {
     let found = found.iter().filter_map(|&index| summary.players.get(index));
@@ -257,7 +273,12 @@ pub fn first_found<'a>(summary: &'a GameSummary, found: &[usize]) -> Option<&'a 
         .clone()
         .find(|player| player.user_id == summary.local_user_id)
         .or_else(|| {
-            found.min_by_key(|player| (std::cmp::Reverse(player.scoreboard.points), player.user_id))
+            found.min_by_key(|player| {
+                (
+                    std::cmp::Reverse(player.scoreboard.points),
+                    name_order(player),
+                )
+            })
         })
 }
 
@@ -471,6 +492,25 @@ mod tests {
         assert_eq!(ids(&teams.others), [4]);
     }
 
+    #[test]
+    fn test_others_label() {
+        let label = |players: Vec<PlayerSummary>| {
+            let summary = GameSummary {
+                players,
+                ..GameSummary::default()
+            };
+            Teams::of(&summary, Sort::default()).others_label()
+        };
+        assert_eq!(label(vec![player(1, [0, 0], 0)]), "Spectators");
+        // One who played as long on each team isn't one
+        assert_eq!(
+            label(vec![player(1, [0, 0], 0), player(2, [5, 5], 0)]),
+            "Others"
+        );
+        // Nobody, whom nothing shows a label for
+        assert_eq!(label(vec![player(1, [0, 10], 0)]), "Spectators");
+    }
+
     /// Names sort as the library sorts a demo's: as the search reads them, whatever their
     /// capitals, accents or styled letters, with the numbers in them in order
     #[test]
@@ -621,7 +661,7 @@ mod tests {
 
     #[test]
     fn test_first_found() {
-        let summary = GameSummary {
+        let mut summary = GameSummary {
             // 3 and 1 have as many points, more than 2 and the recorder, 4
             players: vec![
                 player(3, [0, 0], 10),
@@ -632,16 +672,24 @@ mod tests {
             local_user_id: 4u16.into(),
             ..GameSummary::default()
         };
-        let first = |found: &[usize]| first_found(&summary, found).map(|player| player.user_id);
+        let first = |summary: &GameSummary, found: &[usize]| {
+            first_found(summary, found).map(|player| player.user_id)
+        };
 
-        // The most points, and of those with as many, the first to join
-        assert_eq!(first(&[1, 0]), Some(3u16.into()));
-        assert_eq!(first(&[0, 1, 2]), Some(1u16.into()));
+        // The most points, and of those with as many, the first by name, as the tables have them
+        assert_eq!(first(&summary, &[1, 0]), Some(3u16.into()));
+        assert_eq!(first(&summary, &[0, 1, 2]), Some(1u16.into()));
         // The recorder, whatever their points
-        assert_eq!(first(&[0, 3]), Some(4u16.into()));
+        assert_eq!(first(&summary, &[0, 3]), Some(4u16.into()));
         // Nobody, and an index of no player
-        assert_eq!(first(&[]), None);
-        assert_eq!(first(&[9]), None);
+        assert_eq!(first(&summary, &[]), None);
+        assert_eq!(first(&summary, &[9]), None);
+
+        // By name, not by who joined first
+        for (player, name) in summary.players.iter_mut().zip(["amy", "bob", "zed"]) {
+            player.name = name.into();
+        }
+        assert_eq!(first(&summary, &[0, 1, 2]), Some(3u16.into()));
     }
 
     #[test]

@@ -29,9 +29,10 @@ use crate::{
     segments,
 };
 
-/// How wide the categories button's label is in a wide page, in the font's average characters,
-/// which are wider than most letters: room for "All Categories", the longest it says
-const CATEGORIES_LABEL_CHARS: i32 = 13;
+/// How wide the categories button's label is in a wide page, in the font's average characters: as
+/// many as "All Categories", the longest it says, has, which leaves it room in any font, a
+/// monospace one too
+const CATEGORIES_LABEL_CHARS: i32 = 14;
 
 mod imp {
     use std::cell::Cell;
@@ -111,7 +112,9 @@ glib::wrapper! {
 
 impl TimelineTab {
     /// Puts the toggle of what the search found in the Show button's popover, above the
-    /// categories, for a narrow page, whose row has no room for it; or back at the row's end
+    /// categories, for a narrow page, whose row has no room for it; or back at the row's end.
+    /// The menu buttons' arrows go too: at the window's narrowest, they left the Show button "S…"
+    /// and the search "Sea…".
     pub fn set_narrow(&self, narrow: bool) {
         let imp = self.imp();
         if imp.narrow.replace(narrow) == narrow {
@@ -124,6 +127,9 @@ impl TimelineTab {
         } else {
             imp.popover_filters.remove(found);
             imp.search_row.append(found);
+        }
+        for button in [&*imp.categories_button, &*imp.players_button] {
+            button.set_always_show_arrow(!narrow);
         }
         self.label_categories();
     }
@@ -486,7 +492,7 @@ impl Timeline {
         let mut menu = PlayerMenu::default();
         for group in &offered {
             let heading = gtk::Label::builder()
-                .label(group.label())
+                .label(group.label)
                 .xalign(0.0)
                 .margin_top(6)
                 .css_classes(["dim-label", "caption-heading"])
@@ -586,23 +592,17 @@ fn connect_players_search(imp: &imp::TimelineTab, players: &Rc<RefCell<PlayerMen
         let players = Rc::downgrade(players);
         let popover = imp.players_popover.downgrade();
         move |search| {
-            let typed = search.text();
-            if typed.is_empty() {
-                return;
-            }
             let Some(players) = players.upgrade() else {
                 return;
             };
             // Out of the borrow before the pick, whose message may render
             let first = {
                 let menu = players.borrow();
-                timeline::found_players(&menu.offered, &typed)
-                    .first()
-                    .and_then(|group| group.players.first())
+                timeline::picked_on_return(&menu.offered, &search.text())
                     .and_then(|first| {
                         menu.checks
                             .iter()
-                            .find(|(user_id, _check)| *user_id == first.user_id)
+                            .find(|(user_id, _check)| *user_id == first)
                     })
                     .map(|(_user_id, check)| check.clone())
             };

@@ -187,7 +187,7 @@ impl Players {
         if rows_changed {
             let teams = Teams::of(summary, sort);
             if summary_changed {
-                self.render_teams(summary, &teams.others, send);
+                self.render_teams(summary, &teams, send);
             }
             self.rows = self.render_rows(&teams, images);
             self.render_headers(sort);
@@ -204,14 +204,10 @@ impl Players {
         self.render_player(summary, player, details.scoreboard(), images, send);
     }
 
-    /// Fills the teams' scores and the spectators, `others`
-    fn render_teams(
-        &self,
-        summary: &GameSummary,
-        others: &[&PlayerSummary],
-        send: &Rc<dyn Fn(Msg)>,
-    ) {
+    /// Fills the teams' scores and the spectators, the teams' `others`
+    fn render_teams(&self, summary: &GameSummary, teams: &Teams, send: &Rc<dyn Fn(Msg)>) {
         let imp = self.tab.imp();
+        let others = &teams.others;
         imp.blue_score
             .set_label(&format!("BLU {}", summary.blue_team_score));
         imp.red_score
@@ -221,7 +217,8 @@ impl Players {
             imp.spectators.remove(&child);
         }
         if !others.is_empty() {
-            imp.spectators.append(&gtk::Label::new(Some("Spectators:")));
+            let label = format!("{}:", teams.others_label());
+            imp.spectators.append(&gtk::Label::new(Some(&label)));
         }
         for player in others {
             let button = gtk::Button::builder()
@@ -416,9 +413,12 @@ fn header_row(
     headers: &mut Vec<(Column, gtk::Button)>,
 ) -> gtk::ListBoxRow {
     let row = row_box(None);
-    let (name, _label) = header_button(Column::Name, send);
+    let (name, label) = header_button(Column::Name, send);
     name.set_hexpand(true);
     name.set_halign(gtk::Align::Start);
+    // Cut short as the names below it are, so that the row needs no more width than theirs: a
+    // header as wide as its text made the narrow page wider than its breakpoint bin
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     row.append(&name);
     headers.push((Column::Name, name));
     for (column, group) in Column::NUMBERS.into_iter().zip(widths) {

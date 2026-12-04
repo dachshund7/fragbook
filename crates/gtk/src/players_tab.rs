@@ -5,13 +5,18 @@ use std::{rc::Rc, sync::Arc};
 
 use adw::subclass::prelude::*;
 use fragbook_app::{
-    players::{self, SCOREBOARD_STATS, ScoreboardTab, Teams},
+    players::{self, Column, SCOREBOARD_STATS, ScoreboardTab, Sort, Teams},
     screens::details::{Details, Msg},
 };
 use fragbook_core::demo::analyzer::{GameSummary, PlayerSummary, UserId};
 use gtk::{glib, prelude::*};
 
-use crate::{class_bar::ClassBar, images::Images, rendering::Rendering, segments::team_class};
+use crate::{
+    class_bar::ClassBar,
+    images::Images,
+    rendering::{Rendering, set_tooltip_on_demand},
+    segments::team_class,
+};
 
 mod imp {
     use std::cell::{Cell, RefCell};
@@ -81,9 +86,18 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 
-/// What the tab shows: a parse, a player and a scoreboard. The parse is held, not only its
-/// address, which a parse loaded again could have once this one was freed.
-type Shown = (Arc<GameSummary>, Option<UserId>, ScoreboardTab);
+/// What the tab shows: a parse, a player, a scoreboard and the teams' sort. The parse is held,
+/// not only its address, which a parse loaded again could have once this one was freed.
+type Shown = (Arc<GameSummary>, Option<UserId>, ScoreboardTab, Sort);
+
+/// A column's header in a team's table, a button that sorts both tables by it
+struct Header {
+    column: Column,
+    button: gtk::Button,
+    /// Which way the tables go, shown only on the sorted column's, and hidden as transparent
+    /// rather than invisible, so that its room stays and the columns don't move as the sort does
+    arrow: gtk::Image,
+}
 
 pub struct Players {
     tab: PlayersTab,
@@ -92,6 +106,12 @@ pub struct Players {
     shown: Option<Shown>,
     /// The teams' rows, by player
     rows: Vec<(UserId, gtk::ListBoxRow)>,
+    /// The headers of both tables, kept as the rows below them are made again, so that a header
+    /// keeps the keyboard's focus as it sorts
+    headers: Vec<Header>,
+    /// A group for each of `Column::NUMBERS`, which the column's cells of both tables are in, so
+    /// that each is as wide as the widest, its header's too, and they line up
+    widths: [gtk::SizeGroup; 4],
     /// Set while rendering, so that the toggle buttons' own signals don't come back as clicks
     rendering: Rendering,
 }
@@ -100,6 +120,8 @@ impl Players {
     pub fn new(send: &Rc<dyn Fn(Msg)>) -> Self {
         let stack = gtk::Stack::new();
         let tab: PlayersTab = glib::Object::new();
+        let widths = std::array::from_fn(|_| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal));
+        let mut headers = Vec::new();
         // A row's name is its player's user ID
         for list in [&tab.imp().blue_list, &tab.imp().red_list] {
             list.connect_row_activated({
@@ -110,6 +132,7 @@ impl Players {
                     }
                 }
             });
+            list.append(&header_row(&widths, send, &mut headers));
         }
         let empty = adw::StatusPage::builder()
             .icon_name("system-users-symbolic")
@@ -124,6 +147,8 @@ impl Players {
             stack,
             shown: None,
             rows: Vec::new(),
+            headers,
+            widths,
             rendering: Rendering::default(),
         }
     }
@@ -143,17 +168,24 @@ impl Players {
         images: &Images,
         send: &Rc<dyn Fn(Msg)>,
     ) {
-        let (player, scoreboard) = (details.player(), details.scoreboard());
-        let summary_changed = match &self.shown {
-            Some((shown, shown_player, shown_scoreboard)) if Arc::ptr_eq(shown, summary) => {
-                if (*shown_player, *shown_scoreboard) == (player, scoreboard) {
+        let (player, scoreboard, sort) = (
+            details.player(),
+            details.scoreboard(),
+            details.player_sort(),
+        );
+        // A new parse's rows are made as a new sort's are
+        let (summary_changed, rows_changed) = match &self.shown {
+            Some((shown, shown_player, shown_scoreboard, shown_sort))
+                if Arc::ptr_eq(shown, summary) =>
+            {
+                if (*shown_player, *shown_scoreboard, *shown_sort) == (player, scoreboard, sort) {
                     return;
                 }
-                false
+                (false, *shown_sort != sort)
             }
-            _ => true,
+            _ => (true, true),
         };
-        self.shown = Some((Arc::clone(summary), player, scoreboard));
+        self.shown = Some((Arc::clone(summary), player, scoreboard, sort));
 
         if summary.players.is_empty() {
             self.stack.set_visible_child(&self.empty);
@@ -162,7 +194,11 @@ impl Players {
         self.stack.set_visible_child(&self.tab);
 
         if summary_changed {
-            self.rows = self.render_teams(summary, images, send);
+            self.render_teams(summary, send);
+        }
+        if rows_changed {
+            self.rows = self.render_rows(summary, sort, images);
+            self.render_headers(sort);
         }
         for (user_id, row) in &self.rows {
             if Some(*user_id) == details.player() {
@@ -180,31 +216,16 @@ impl Players {
         self.render_player(summary, player, details.scoreboard(), images, send);
     }
 
-    /// Fills the teams' tables and the spectators, and returns the tables' rows
-    fn render_teams(
-        &self,
-        summary: &GameSummary,
-        images: &Images,
-        send: &Rc<dyn Fn(Msg)>,
-    ) -> Vec<(UserId, gtk::ListBoxRow)> {
+    /// Fills the teams' scores and the spectators
+    fn render_teams(&self, summary: &GameSummary, send: &Rc<dyn Fn(Msg)>) {
         let imp = self.tab.imp();
         imp.blue_score
             .set_label(&format!("BLU {}", summary.blue_team_score));
         imp.red_score
             .set_label(&format!("{} RED", summary.red_team_score));
 
-        let teams = Teams::of(summary);
-        let mut rows = Vec::new();
-        for (list, team) in [(&imp.blue_list, &teams.blue), (&imp.red_list, &teams.red)] {
-            list.remove_all();
-            list.append(&header_row());
-            for player in team {
-                let row = player_row(player, images);
-                list.append(&row);
-                rows.push((player.user_id, row));
-            }
-        }
-
+        // Spectators keep the demo's order, which the sort doesn't change
+        let teams = Teams::of(summary, Sort::default());
         while let Some(child) = imp.spectators.first_child() {
             imp.spectators.remove(&child);
         }
@@ -224,8 +245,57 @@ impl Players {
             imp.spectators.append(&button);
         }
         imp.spectators.set_visible(!teams.others.is_empty());
+    }
+
+    /// Fills the teams' tables below their headers with their players, sorted by `sort`, in place
+    /// of the rows they had, and returns the new rows
+    fn render_rows(
+        &self,
+        summary: &GameSummary,
+        sort: Sort,
+        images: &Images,
+    ) -> Vec<(UserId, gtk::ListBoxRow)> {
+        let imp = self.tab.imp();
+        for (_user_id, row) in &self.rows {
+            if let Some(list) = row.parent().and_downcast::<gtk::ListBox>() {
+                list.remove(row);
+            }
+        }
+
+        let teams = Teams::of(summary, sort);
+        let mut rows = Vec::new();
+        for (list, team) in [(&imp.blue_list, &teams.blue), (&imp.red_list, &teams.red)] {
+            for player in team {
+                let row = player_row(player, images, &self.widths);
+                list.append(&row);
+                rows.push((player.user_id, row));
+            }
+        }
 
         rows
+    }
+
+    /// Shows which column the tables are sorted by, and which way
+    fn render_headers(&self, sort: Sort) {
+        let icon = if sort.descending {
+            "pan-down-symbolic"
+        } else {
+            "pan-up-symbolic"
+        };
+        for header in &self.headers {
+            if header.column == sort.column {
+                header.arrow.set_icon_name(Some(icon));
+                header.arrow.set_opacity(1.0);
+                header
+                    .button
+                    .update_property(&[gtk::accessible::Property::Description(sort.description())]);
+            } else {
+                header.arrow.set_opacity(0.0);
+                header
+                    .button
+                    .reset_property(gtk::AccessibleProperty::Description);
+            }
+        }
     }
 
     fn render_player(
@@ -363,54 +433,112 @@ fn cell_position(row: i32, column: i32, narrow: bool) -> (i32, i32) {
     }
 }
 
-/// The columns' names, as a row that can't be chosen
-fn header_row() -> gtk::ListBoxRow {
-    gtk::ListBoxRow::builder()
-        .activatable(false)
-        .selectable(false)
-        .child(&columns(
-            "Name",
-            ["Score", "K", "A", "D"],
-            None,
-            &["dim-label", "caption-heading"],
-        ))
-        .build()
-}
-
-fn player_row(player: &PlayerSummary, images: &Images) -> gtk::ListBoxRow {
-    let scoreboard = &player.scoreboard;
-    let values = [
-        scoreboard.points,
-        scoreboard.kills,
-        scoreboard.assists,
-        scoreboard.deaths,
-    ]
-    .map(|value| value.to_string());
-    let icon = players::primary_class(player).and_then(|class| images.class_icon(class));
-    let team = team_class(players::primary_team(player));
-    let content = columns(
-        &player.name,
-        [&values[0], &values[1], &values[2], &values[3]].map(String::as_str),
-        icon.as_ref(),
-        &[],
-    );
-    if let Some(name) = content.first_child().and_then(|first| first.next_sibling()) {
-        name.add_css_class(team);
+/// The columns' names, as a row that can't be chosen, each a button that sorts both tables by
+/// it, which it adds to `headers`
+fn header_row(
+    widths: &[gtk::SizeGroup; 4],
+    send: &Rc<dyn Fn(Msg)>,
+    headers: &mut Vec<Header>,
+) -> gtk::ListBoxRow {
+    let row = row_box(None);
+    for column in std::iter::once(Column::Name).chain(Column::NUMBERS) {
+        let label = gtk::Label::builder()
+            .label(column.label())
+            .css_classes(["caption-heading"])
+            .build();
+        let arrow = gtk::Image::builder()
+            .pixel_size(12)
+            .opacity(0.0)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let content = gtk::Box::builder()
+            .spacing(2)
+            .css_classes(["dim-label"])
+            .build();
+        // The arrow at the column's inner edge: after a name, before a number, so that the
+        // header's text lines up with the column's
+        let button = gtk::Button::builder()
+            .child(&content)
+            .css_classes(["flat", "column-header"])
+            .build();
+        if column == Column::Name {
+            content.append(&label);
+            content.append(&arrow);
+            button.set_hexpand(true);
+            button.set_halign(gtk::Align::Start);
+        } else {
+            content.append(&arrow);
+            content.append(&label);
+            content.set_halign(gtk::Align::End);
+        }
+        if column.title() == column.label() {
+            button.update_property(&[gtk::accessible::Property::Label(column.title())]);
+        } else {
+            set_tooltip_on_demand(&button, column.title());
+        }
+        if let Some(group) = Column::NUMBERS
+            .iter()
+            .position(|&number| number == column)
+            .and_then(|index| widths.get(index))
+        {
+            group.add_widget(&button);
+        }
+        button.connect_clicked({
+            let send = Rc::clone(send);
+            move |_button| send(Msg::SortPlayers(column))
+        });
+        row.append(&button);
+        headers.push(Header {
+            column,
+            button,
+            arrow,
+        });
     }
 
     gtk::ListBoxRow::builder()
-        .child(&content)
+        .activatable(false)
+        .selectable(false)
+        .child(&row)
+        .build()
+}
+
+fn player_row(
+    player: &PlayerSummary,
+    images: &Images,
+    widths: &[gtk::SizeGroup; 4],
+) -> gtk::ListBoxRow {
+    let icon = players::primary_class(player).and_then(|class| images.class_icon(class));
+    let row = row_box(icon.as_ref());
+    row.append(
+        &gtk::Label::builder()
+            .label(player.name.as_str())
+            .use_markup(false)
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes([team_class(players::primary_team(player))])
+            .build(),
+    );
+    for (column, group) in Column::NUMBERS.into_iter().zip(widths) {
+        let value = column.value(&player.scoreboard).unwrap_or_default();
+        let label = gtk::Label::builder()
+            .label(value.to_string())
+            .width_chars(5)
+            .xalign(1.0)
+            .build();
+        group.add_widget(&label);
+        row.append(&label);
+    }
+
+    gtk::ListBoxRow::builder()
+        .child(&row)
         .name(u16::from(player.user_id).to_string())
         .build()
 }
 
-/// A row of the teams' tables: a class icon, the name, and four numbers in fixed columns
-fn columns(
-    name: &str,
-    values: [&str; 4],
-    icon: Option<&gtk::gdk::Texture>,
-    css_classes: &[&str],
-) -> gtk::Box {
+/// A row of the teams' tables, with a class icon: the name, and four numbers in fixed columns,
+/// follow
+fn row_box(icon: Option<&gtk::gdk::Texture>) -> gtk::Box {
     let row = gtk::Box::builder()
         .spacing(12)
         .margin_top(6)
@@ -423,26 +551,6 @@ fn columns(
     let image = gtk::Image::builder().pixel_size(24).build();
     image.set_paintable(icon);
     row.append(&image);
-    row.append(
-        &gtk::Label::builder()
-            .label(name)
-            .use_markup(false)
-            .xalign(0.0)
-            .hexpand(true)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(css_classes)
-            .build(),
-    );
-    for value in values {
-        row.append(
-            &gtk::Label::builder()
-                .label(value)
-                .width_chars(5)
-                .xalign(1.0)
-                .css_classes(css_classes)
-                .build(),
-        );
-    }
 
     row
 }

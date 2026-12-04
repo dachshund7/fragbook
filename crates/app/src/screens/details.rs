@@ -54,7 +54,7 @@ use crate::{
     bookmarks::{self, CHANGED_MEANWHILE, EventEdit},
     clip::{self, Around, ClipResolution, FieldErrors},
     play::{self, PlayButton, PlayOption},
-    players::{self, ScoreboardTab},
+    players::{self, Column, ScoreboardTab, Sort},
     request::{ClipRequest, Reply, Request, TickInterval},
     settings::SettingsChange,
     tags::{TagChange, TagPicker},
@@ -79,6 +79,9 @@ pub enum Msg {
     /// Shows a player's details
     Player(UserId),
     Scoreboard(ScoreboardTab),
+    /// A click on a column's header in the teams' tables, which sorts both by it, or the other
+    /// way if they are
+    SortPlayers(Column),
     /// Shows or hides a category of the timeline
     Category(Category, bool),
     /// The "All" box of the timeline's categories
@@ -432,6 +435,8 @@ pub struct Details {
     tab: Tab,
     player: Option<UserId>,
     scoreboard: ScoreboardTab,
+    /// How the teams' tables are sorted
+    player_sort: Sort,
     filter: TimelineFilter,
     /// The library's search the page was opened from, if it's about players (see
     /// [`Query::finds_players`](crate::query::Query::finds_players)), as every one that can find
@@ -484,6 +489,7 @@ impl Details {
             tab: if finds { Tab::Timeline } else { Tab::default() },
             player: None,
             scoreboard: ScoreboardTab::default(),
+            player_sort: Sort::default(),
             filter,
             awaiting_found: finds,
             search,
@@ -543,6 +549,12 @@ impl Details {
     #[must_use]
     pub const fn scoreboard(&self) -> ScoreboardTab {
         self.scoreboard
+    }
+
+    /// How the teams' tables are sorted
+    #[must_use]
+    pub const fn player_sort(&self) -> Sort {
+        self.player_sort
     }
 
     #[must_use]
@@ -666,6 +678,7 @@ impl Details {
             }
             Msg::Player(player) => self.player = Some(player),
             Msg::Scoreboard(tab) => self.scoreboard = tab,
+            Msg::SortPlayers(column) => self.player_sort = self.player_sort.clicked(column),
             Msg::Category(..)
             | Msg::AllCategories
             | Msg::TimelinePlayer(..)
@@ -1575,6 +1588,7 @@ mod tests {
     use crate::{
         bookmarks::{CHANGED_MEANWHILE, EventEdit},
         play::{PlayOption, PlayState},
+        players::{Column, Sort},
         rcon_monitor::RconStatus,
         request::{Reply, Request},
         screens::{Command, UiEffect, dialogs, tests::context},
@@ -2266,6 +2280,33 @@ mod tests {
             now,
         );
         assert_eq!(details.player(), Some(5_u16.into()));
+    }
+
+    /// A column's header sorts both teams' tables by it, then the other way, and the sort is the
+    /// page's, which another recording keeps, as it keeps the scoreboard chosen
+    #[test]
+    fn test_sorting_the_players() {
+        let now = Instant::now();
+        let (mut details, commands) = Details::new(PATH.into(), None);
+        details.reply(
+            Reply::Demo {
+                generation: generation(&commands),
+                result: Ok(match_demo(Vec::new())),
+            },
+            now,
+        );
+        assert_eq!(details.player_sort(), Sort::default());
+        let sorted = |column, descending| Sort { column, descending };
+
+        details.update(Msg::SortPlayers(Column::Kills), &context(), now);
+        assert_eq!(details.player_sort(), sorted(Column::Kills, true));
+        details.update(Msg::SortPlayers(Column::Kills), &context(), now);
+        assert_eq!(details.player_sort(), sorted(Column::Kills, false));
+        details.update(Msg::SortPlayers(Column::Name), &context(), now);
+        assert_eq!(details.player_sort(), sorted(Column::Name, false));
+
+        rerecord(&mut details);
+        assert_eq!(details.player_sort(), sorted(Column::Name, false));
     }
 
     /// A demo whose header data couldn't be read, as one TF2 had only begun, is analyzed again

@@ -8,7 +8,7 @@ use std::{
 
 use fragbook_app::{
     describe::{Segment, describe},
-    players::{Teams, class_times, main_player, round_tabs},
+    players::{Column, Sort, Teams, class_times, main_player, round_tabs},
     query::quote_value,
     timeline::{Category, TimelineFilter, involved_players, player_choices, search_texts},
 };
@@ -104,11 +104,29 @@ fn test_fixture_demo() {
     let shown = filter.apply(&summary, &[], &texts).len();
     assert!(0 < shown && shown < all.len());
 
-    let teams = Teams::of(&summary);
+    let teams = Teams::of(&summary, Sort::default());
     assert_eq!(
         teams.blue.len() + teams.red.len() + teams.others.len(),
         summary.players.len()
     );
+    // Each column sorts both teams by it, either way, with the same players
+    for column in [Column::Name].into_iter().chain(Column::NUMBERS) {
+        let sort = Sort::default().clicked(column);
+        for sort in [sort, sort.clicked(column)] {
+            let sorted = Teams::of(&summary, sort);
+            for (team, players) in [(&sorted.blue, &teams.blue), (&sorted.red, &teams.red)] {
+                assert!(
+                    team.is_sorted_by(|a, b| sort.compare(a, b).is_le()),
+                    "{sort:?}"
+                );
+                let mut ids: Vec<_> = team.iter().map(|player| player.user_id).collect();
+                let mut before: Vec<_> = players.iter().map(|player| player.user_id).collect();
+                ids.sort_unstable();
+                before.sort_unstable();
+                assert_eq!(ids, before, "{sort:?}");
+            }
+        }
+    }
     // The menu's groups have every player once
     let offered: usize = player_choices(&summary)
         .iter()

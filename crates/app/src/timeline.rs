@@ -34,7 +34,7 @@ use crate::{
     TriState,
     describe::describe,
     format,
-    players::{Teams, primary_class},
+    players::{Sort, Teams, name_order, primary_class},
 };
 
 /// A kind of highlight that the timeline can hide
@@ -437,7 +437,7 @@ impl PlayerGroup {
 /// nobody, each sorted by name ignoring case
 #[must_use]
 pub fn player_choices(summary: &GameSummary) -> Vec<PlayerGroup> {
-    let teams = Teams::of(summary);
+    let teams = Teams::of(summary, Sort::default());
     [
         (Team::Blue, teams.blue),
         (Team::Red, teams.red),
@@ -481,16 +481,6 @@ pub(crate) fn choices<'a>(
         .into_iter()
         .map(|player| (player.name.clone(), player.user_id))
         .collect()
-}
-
-/// What players are sorted by: their name ignoring case, then as it is, then the order they
-/// joined in
-fn name_order(player: &PlayerSummary) -> (String, String, UserId) {
-    (
-        player.name.to_lowercase(),
-        player.name.clone(),
-        player.user_id,
-    )
 }
 
 #[cfg(test)]

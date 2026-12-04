@@ -1,7 +1,7 @@
 //! The details view's players tab: the teams, a player's classes, and their scoreboards
 
 use fragbook_core::demo::analyzer::{
-    Class, GameSummary, MIN_CLASS_SECONDS, PlayerSummary, Scoreboard, Team, tick_seconds,
+    Class, GameSummary, MIN_CLASS_SECONDS, PlayerSummary, Scoreboard, Team, UserId, tick_seconds,
 };
 
 use crate::format;
@@ -64,12 +64,138 @@ pub fn primary_class(player: &PlayerSummary) -> Option<Class> {
     primary
 }
 
+/// What players are sorted by: their name ignoring case, then as it is, then the order they
+/// joined in
+pub(crate) fn name_order(player: &PlayerSummary) -> (String, String, UserId) {
+    (
+        player.name.to_lowercase(),
+        player.name.clone(),
+        player.user_id,
+    )
+}
+
+/// A column of the teams' tables
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Name,
+    Score,
+    Kills,
+    Assists,
+    Deaths,
+}
+
+impl Column {
+    /// The columns of numbers, in the order the tables show them after the name
+    pub const NUMBERS: [Self; 4] = [Self::Score, Self::Kills, Self::Assists, Self::Deaths];
+
+    /// The header's text: "K" for the kills
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Score => "Score",
+            Self::Kills => "K",
+            Self::Assists => "A",
+            Self::Deaths => "D",
+        }
+    }
+
+    /// What the header stands for, which its tooltip says: "Kills" for "K"
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Score => "Score",
+            Self::Kills => "Kills",
+            Self::Assists => "Assists",
+            Self::Deaths => "Deaths",
+        }
+    }
+
+    /// The column's number in a player's match scoreboard, or none for the name
+    #[must_use]
+    pub const fn value(self, scoreboard: &Scoreboard) -> Option<u32> {
+        match self {
+            Self::Name => None,
+            Self::Score => Some(scoreboard.points),
+            Self::Kills => Some(scoreboard.kills),
+            Self::Assists => Some(scoreboard.assists),
+            Self::Deaths => Some(scoreboard.deaths),
+        }
+    }
+}
+
+/// How the teams' tables are sorted, both by the same
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub column: Column,
+    pub descending: bool,
+}
+
+impl Default for Sort {
+    /// The most points first, as the game's scoreboard has them
+    fn default() -> Self {
+        Self {
+            column: Column::Score,
+            descending: true,
+        }
+    }
+}
+
+impl Sort {
+    /// The sort after a click on `column`'s header: the other way if the tables are sorted by
+    /// it, else by it, the names from A and the numbers the most first
+    #[must_use]
+    pub fn clicked(self, column: Column) -> Self {
+        Self {
+            column,
+            descending: if column == self.column {
+                !self.descending
+            } else {
+                column != Column::Name
+            },
+        }
+    }
+
+    /// Orders two players as the tables list them: by the column, then those it holds as equal by
+    /// points, the most first, then by name, whichever way the column goes
+    #[must_use]
+    pub fn compare(self, a: &PlayerSummary, b: &PlayerSummary) -> std::cmp::Ordering {
+        let by_column = match self.column {
+            Column::Name => name_order(a).cmp(&name_order(b)),
+            column => column
+                .value(&a.scoreboard)
+                .cmp(&column.value(&b.scoreboard)),
+        };
+        let by_column = if self.descending {
+            by_column.reverse()
+        } else {
+            by_column
+        };
+
+        by_column
+            .then_with(|| b.scoreboard.points.cmp(&a.scoreboard.points))
+            .then_with(|| name_order(a).cmp(&name_order(b)))
+    }
+
+    /// What the sorted column's header tells a screen reader of the order: "Sorted, most first"
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match (self.column, self.descending) {
+            (Column::Name, false) => "Sorted, A to Z",
+            (Column::Name, true) => "Sorted, Z to A",
+            (_, true) => "Sorted, most first",
+            (_, false) => "Sorted, least first",
+        }
+    }
+}
+
 /// The players by the team they spent the most time on
 #[derive(Debug)]
 pub struct Teams<'a> {
-    /// By points, the most first
+    /// By the sort
     pub blue: Vec<&'a PlayerSummary>,
-    /// By points, the most first
+    /// By the sort
     pub red: Vec<&'a PlayerSummary>,
     /// Spectators, and players who spent as much time on both teams, in the demo's order
     pub others: Vec<&'a PlayerSummary>,
@@ -77,7 +203,7 @@ pub struct Teams<'a> {
 
 impl<'a> Teams<'a> {
     #[must_use]
-    pub fn of(summary: &'a GameSummary) -> Self {
+    pub fn of(summary: &'a GameSummary, sort: Sort) -> Self {
         let mut teams = Self {
             blue: Vec::new(),
             red: Vec::new(),
@@ -92,7 +218,7 @@ impl<'a> Teams<'a> {
             }
         }
         for team in [&mut teams.blue, &mut teams.red] {
-            team.sort_by_key(|player| std::cmp::Reverse(player.scoreboard.points));
+            team.sort_by(|a, b| sort.compare(a, b));
         }
 
         teams
@@ -112,8 +238,8 @@ pub fn main_player(summary: &GameSummary) -> Option<&PlayerSummary> {
 /// The player the details view shows first of those that the library's search found, by index in
 /// the summary's players (see `fragbook_core::library::found_players`): the one who recorded the
 /// demo if they're one, as the view shows them otherwise, else the one with the most points, as
-/// the teams' tables have them, and of those with as many, the first to join, whose user ID is
-/// the lowest. None if it found nobody.
+/// the teams' tables have them at first, and of those with as many, the first to join, whose user
+/// ID is the lowest. None if it found nobody.
 #[must_use]
 pub fn first_found<'a>(summary: &'a GameSummary, found: &[usize]) -> Option<&'a PlayerSummary> {
     let found = found.iter().filter_map(|&index| summary.players.get(index));
@@ -276,8 +402,8 @@ mod tests {
     use fragbook_core::demo::analyzer::{Class, GameSummary, PlayerSummary, Scoreboard, Team};
 
     use super::{
-        ClassTime, ScoreboardTab, Teams, class_times, first_found, main_player, primary_class,
-        primary_team, round_tabs, scoreboard, steam_id, steam_profile_url,
+        ClassTime, Column, ScoreboardTab, Sort, Teams, class_times, first_found, main_player,
+        primary_class, primary_team, round_tabs, scoreboard, steam_id, steam_profile_url,
     };
 
     fn player(user_id: u16, time_on_team: [usize; 2], points: u32) -> PlayerSummary {
@@ -321,11 +447,77 @@ mod tests {
             ..GameSummary::default()
         };
 
-        let teams = Teams::of(&summary);
+        let teams = Teams::of(&summary, Sort::default());
 
+        // The most points first, and of 1 and 6, who have as many, "player 1" by name
         assert_eq!(ids(&teams.red), [3, 1, 6]);
         assert_eq!(ids(&teams.blue), [5, 2]);
         assert_eq!(ids(&teams.others), [4]);
+
+        // Both teams by the same sort, the spectators as they were
+        let teams = Teams::of(&summary, Sort::default().clicked(Column::Score));
+        assert_eq!(ids(&teams.red), [1, 6, 3]);
+        assert_eq!(ids(&teams.blue), [2, 5]);
+        assert_eq!(ids(&teams.others), [4]);
+    }
+
+    #[test]
+    fn test_sort() {
+        let with = |user_id: u16, name: &str, points: u32, kills: u32, deaths: u32| {
+            let mut player = player(user_id, [10, 0], points);
+            player.name = name.into();
+            player.scoreboard.kills = kills;
+            player.scoreboard.deaths = deaths;
+            player
+        };
+        let summary = GameSummary {
+            players: vec![
+                with(1, "bravo", 10, 3, 5),
+                with(2, "Alpha", 20, 3, 2),
+                with(3, "charlie", 5, 7, 2),
+                with(4, "alpha", 20, 1, 9),
+            ],
+            ..GameSummary::default()
+        };
+        let sorted = |sort: Sort| ids(&Teams::of(&summary, sort).red);
+
+        // A first click: the numbers the most first, the names from A
+        let kills = Sort::default().clicked(Column::Kills);
+        assert_eq!(
+            kills,
+            Sort {
+                column: Column::Kills,
+                descending: true,
+            }
+        );
+        // 1 and 2 have as many kills: 2 has more points
+        assert_eq!(sorted(kills), [3, 2, 1, 4]);
+        let name = kills.clicked(Column::Name);
+        assert!(!name.descending);
+        // Ignoring case, then "Alpha" before "alpha"
+        assert_eq!(sorted(name), [2, 4, 1, 3]);
+
+        // A second click turns the column around, but not what breaks its ties
+        assert_eq!(sorted(kills.clicked(Column::Kills)), [4, 2, 1, 3]);
+        assert_eq!(sorted(name.clicked(Column::Name)), [3, 1, 4, 2]);
+        // And a third back
+        assert_eq!(kills.clicked(Column::Kills).clicked(Column::Kills), kills);
+
+        // 2 and 4 have as many points, and their names differ only by case
+        assert_eq!(sorted(Sort::default()), [2, 4, 1, 3]);
+        // 2 and 3 have as many deaths, and 2 more points
+        assert_eq!(
+            sorted(Sort::default().clicked(Column::Deaths)),
+            [4, 1, 2, 3]
+        );
+        assert_eq!(
+            sorted(
+                Sort::default()
+                    .clicked(Column::Deaths)
+                    .clicked(Column::Deaths)
+            ),
+            [2, 3, 1, 4]
+        );
     }
 
     #[test]

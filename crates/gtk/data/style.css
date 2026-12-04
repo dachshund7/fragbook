@@ -160,6 +160,16 @@ row.syntax label.title {
   background-color: @view_bg_color;
 }
 
+/* The tables' headers, which sort them: as small as their text, so that the header row keeps its
+   height, with the padding a hover fills taken back by the margin, so that the text lines up
+   with the column's numbers */
+.team-table button.column-header {
+  min-height: 0;
+  min-width: 0;
+  padding: 2px 4px;
+  margin: -2px -4px;
+}
+
 row.chosen-player {
   background-color: alpha(@accent_bg_color, 0.15);
 }

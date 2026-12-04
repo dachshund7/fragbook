@@ -67,8 +67,7 @@ Linux and GNOME.
 - A button to copy a player's SteamID, in the players tab
 - Sorting the players tab's tables by a column, with a click on its header, and the other way
   with another. Both teams sort by the same column, the numbers the most first and the names
-  from A, and an arrow shows which. Players with as many points are listed by name, rather
-  than in no particular order
+  from A. Players with as many points are listed by name, rather than in no particular order
 - Ubers in the timeline, under a toggle of their own: who deployed one, on whom, and with which
   medigun, where the demo says. Most servers tell every player of every uber; a POV demo from
   one that doesn't has those of the medics in view, and on servers in tournament mode every

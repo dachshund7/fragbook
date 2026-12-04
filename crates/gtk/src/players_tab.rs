@@ -94,9 +94,6 @@ type Shown = (Arc<GameSummary>, Option<UserId>, ScoreboardTab, Sort);
 struct Header {
     column: Column,
     button: gtk::Button,
-    /// Which way the tables go, shown only on the sorted column's, and hidden as transparent
-    /// rather than invisible, so that its room stays and the columns don't move as the sort does
-    arrow: gtk::Image,
 }
 
 pub struct Players {
@@ -275,22 +272,15 @@ impl Players {
         rows
     }
 
-    /// Shows which column the tables are sorted by, and which way
+    /// Tells assistive technology which column the tables are sorted by, and which way. The
+    /// headers show nothing of it: the rows' order does.
     fn render_headers(&self, sort: Sort) {
-        let icon = if sort.descending {
-            "pan-down-symbolic"
-        } else {
-            "pan-up-symbolic"
-        };
         for header in &self.headers {
             if header.column == sort.column {
-                header.arrow.set_icon_name(Some(icon));
-                header.arrow.set_opacity(1.0);
                 header
                     .button
                     .update_property(&[gtk::accessible::Property::Description(sort.description())]);
             } else {
-                header.arrow.set_opacity(0.0);
                 header
                     .button
                     .reset_property(gtk::AccessibleProperty::Description);
@@ -444,32 +434,18 @@ fn header_row(
     for column in std::iter::once(Column::Name).chain(Column::NUMBERS) {
         let label = gtk::Label::builder()
             .label(column.label())
-            .css_classes(["caption-heading"])
+            .css_classes(["caption-heading", "dim-label"])
             .build();
-        let arrow = gtk::Image::builder()
-            .pixel_size(12)
-            .opacity(0.0)
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .build();
-        let content = gtk::Box::builder()
-            .spacing(2)
-            .css_classes(["dim-label"])
-            .build();
-        // The arrow at the column's inner edge: after a name, before a number, so that the
-        // header's text lines up with the column's
         let button = gtk::Button::builder()
-            .child(&content)
+            .child(&label)
             .css_classes(["flat", "column-header"])
             .build();
         if column == Column::Name {
-            content.append(&label);
-            content.append(&arrow);
             button.set_hexpand(true);
             button.set_halign(gtk::Align::Start);
         } else {
-            content.append(&arrow);
-            content.append(&label);
-            content.set_halign(gtk::Align::End);
+            // At the end of the width the column's size group gives the button, above the numbers
+            label.set_halign(gtk::Align::End);
         }
         if column.title() == column.label() {
             button.update_property(&[gtk::accessible::Property::Label(column.title())]);
@@ -488,11 +464,7 @@ fn header_row(
             move |_button| send(Msg::SortPlayers(column))
         });
         row.append(&button);
-        headers.push(Header {
-            column,
-            button,
-            arrow,
-        });
+        headers.push(Header { column, button });
     }
 
     gtk::ListBoxRow::builder()

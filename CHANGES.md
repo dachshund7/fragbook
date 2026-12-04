@@ -67,7 +67,10 @@ Linux and GNOME.
 - A button to copy a player's SteamID, in the players tab
 - Sorting the players tab's tables by a column, with a click on its header, and the other way
   with another. Both teams sort by the same column, the numbers the most first and the names
-  from A. Players with as many points are listed by name, rather than in no particular order
+  from A. Players with as many points are listed by name, rather than in no particular order.
+  Players' names sort as file names do, there, in the timeline's players menu and in a clip's
+  Follow list: whatever their capitals, accents and styled letters, with the numbers in them in
+  order
 - Ubers in the timeline, under a toggle of their own: who deployed one, on whom, and with which
   medigun, where the demo says. Most servers tell every player of every uber; a POV demo from
   one that doesn't has those of the medics in view, and on servers in tournament mode every
@@ -127,7 +130,8 @@ Linux and GNOME.
   another demo
 - Sorted by file name or map name, every name that starts with a capital letter came before the
   others, and `demo10` before `demo2`. Names sort as the search reads them now, whatever their
-  capitals and accents, with the numbers in them in order
+  capitals and accents, with the numbers in them in order. So do the search's completions, the
+  Map picker and the tag lists, which put `koth_product_rc10` before `koth_product_rc8`
 - A folder with letters beyond Latin-1 in its path, such as `/home/иван/demos`, crashed the
   folder list
 - Clearing the tags of a demo without a `.json` failed

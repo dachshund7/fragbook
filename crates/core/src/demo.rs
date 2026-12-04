@@ -444,13 +444,14 @@ pub(crate) fn sort_demos_by<T>(
     }
 }
 
-/// A file or map name as a list sorts it: as the search reads it (`fold`), so that neither
-/// capitals nor accents set names apart, and in [`natural_order`]
-#[derive(PartialEq, Eq)]
-struct SortedName(String);
+/// A name as a list sorts it, a file's, a map's or a player's: as the search reads it (`fold`), so
+/// that neither capitals, accents nor styled letters set names apart, and in [`natural_order`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortedName(String);
 
 impl SortedName {
-    fn new(name: &str) -> Self {
+    #[must_use]
+    pub fn new(name: &str) -> Self {
         Self(fold(name))
     }
 }

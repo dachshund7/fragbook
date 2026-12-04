@@ -445,7 +445,7 @@ pub struct PlayerChoice {
 pub struct PlayerGroup {
     /// BLU, RED, or [`Team::Other`] for the rest
     pub team: Team,
-    /// Sorted by name ignoring case
+    /// Sorted by name, as names are
     pub players: Vec<PlayerChoice>,
 }
 
@@ -462,7 +462,7 @@ impl PlayerGroup {
 
 /// The players to choose from for the player filter, by the team they spent the most time on, as
 /// the players tab has them ([`Teams`]): BLU, RED, then the rest, without the groups that have
-/// nobody, each sorted by name ignoring case
+/// nobody, each sorted by name, as names are
 #[must_use]
 pub fn player_choices(summary: &GameSummary) -> Vec<PlayerGroup> {
     let teams = Teams::of(summary, Sort::default());

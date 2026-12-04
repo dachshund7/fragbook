@@ -24,7 +24,7 @@
 use std::{borrow::Cow, sync::LazyLock};
 
 use fragbook_core::{
-    demo::analyzer::weapons,
+    demo::{SortedName, analyzer::weapons},
     library::KnownPlayer,
     search::{
         Class, DemoType, Field, Has, TypedTerm, Word, fold, group_at, kill_name, names,
@@ -100,7 +100,8 @@ pub(crate) type Offer<'a> = (Cow<'a, str>, Option<&'a KnownPlayer>);
 
 impl KnownValues {
     /// What the library knows, with the labels of the folders. Each list but the players' is
-    /// sorted, ignoring case.
+    /// sorted as names are ([`sort_names`]), which decides what completions and pickers list
+    /// first, as they list only so many.
     #[must_use]
     pub fn new(known: fragbook_core::library::KnownValues, mut folders: Vec<String>) -> Self {
         let fragbook_core::library::KnownValues {
@@ -121,7 +122,7 @@ impl KnownValues {
             &mut bookmarks,
             &mut folders,
         ] {
-            sort_ignoring_case(values);
+            sort_names(values);
             values.dedup();
         }
 
@@ -243,9 +244,11 @@ pub(crate) fn shown((value, player): Offer<'_>) -> (String, Cow<'_, str>) {
     }
 }
 
-/// Sorts `values` by their lowercase form, then as they are
-pub(crate) fn sort_ignoring_case(values: &mut [String]) {
-    values.sort_by_cached_key(|value| (value.to_lowercase(), value.clone()));
+/// Sorts `values` as the library sorts file and map names ([`SortedName`]: as the search reads
+/// them, whatever their capitals, accents and styled letters, with the numbers in them in order),
+/// then as they are, so that values the same are side by side
+pub(crate) fn sort_names(values: &mut [String]) {
+    values.sort_by_cached_key(|value| (SortedName::new(value), value.clone()));
 }
 
 /// A completion of the word at the caret
@@ -694,6 +697,45 @@ mod tests {
         let suggestions = suggest("player:bot", None, &known);
         assert_eq!(suggestions[0].label, "BOT \"Pyro\"");
         assert_eq!(suggestions[0].query, "player:\"BOT \\\"Pyro\\\"\" ");
+    }
+
+    /// Values are offered as the library sorts names, with the numbers in them in order, which
+    /// decides which are offered at all, as only so many are
+    #[test]
+    fn test_values_are_sorted_as_names() {
+        let known = KnownValues::new(
+            library::KnownValues {
+                maps: ["koth_product_rc10", "Koth_Product_rc8", "koth_product_rc8"]
+                    .into_iter()
+                    .chain(["koth_product_rc9", "koth_product_rc8", "kóth_product_rc11"])
+                    .map(str::to_owned)
+                    .collect(),
+                tags: vec!["frag 10".into(), "Frag 2".into()],
+                ..library::KnownValues::default()
+            },
+            Vec::new(),
+        );
+        let offered = |name: &str, limit: usize| -> Vec<String> {
+            known
+                .matching(name, "", limit)
+                .into_iter()
+                .map(|(value, _player)| value.into_owned())
+                .collect()
+        };
+
+        // Each once, capitals and accents aside, the same text written two ways side by side
+        assert_eq!(
+            offered("map", 10),
+            [
+                "Koth_Product_rc8",
+                "koth_product_rc8",
+                "koth_product_rc9",
+                "koth_product_rc10",
+                "kóth_product_rc11",
+            ]
+        );
+        assert_eq!(offered("map", 2), ["Koth_Product_rc8", "koth_product_rc8"]);
+        assert_eq!(offered("tag", 10), ["Frag 2", "frag 10"]);
     }
 
     #[test]

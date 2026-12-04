@@ -12,7 +12,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use fragbook_core::demo::Demo;
 
-use crate::{TriState, autocomplete::sort_ignoring_case};
+use crate::{TriState, autocomplete::sort_names};
 
 /// A tag turned on (`true`) or off
 pub type TagChange = (String, bool);
@@ -56,7 +56,7 @@ fn create_option<'a>(mut tags: impl Iterator<Item = &'a str>, search: &str) -> O
 /// The tags of several demos, each on, off or mixed, as the user changes them
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchTagger {
-    /// Every tag on offer, sorted ignoring case, with the state it started in
+    /// Every tag on offer, sorted as names are, with the state it started in
     initial: Vec<(String, TriState)>,
     /// The tags the user set on or off, in the order they first did
     changes: Vec<TagChange>,
@@ -78,7 +78,7 @@ impl BatchTagger {
             .collect::<HashSet<String>>()
             .into_iter()
             .collect();
-        sort_ignoring_case(&mut tags);
+        sort_names(&mut tags);
 
         let initial = tags
             .into_iter()
@@ -113,12 +113,12 @@ impl BatchTagger {
             .map_or(TriState::Off, |(_tag, state)| *state)
     }
 
-    /// The tags that match `search`, sorted ignoring case, with their states. Created tags are
+    /// The tags that match `search`, sorted as names are, with their states. Created tags are
     /// among them.
     #[must_use]
     pub fn tags(&self, search: &str) -> Vec<(String, TriState)> {
         let mut tags: Vec<String> = self.all_tags().map(str::to_owned).collect();
-        sort_ignoring_case(&mut tags);
+        sort_names(&mut tags);
 
         tags.into_iter()
             .filter(|tag| matches(tag, search))
@@ -194,7 +194,7 @@ impl TagPicker {
     }
 
     pub fn set_known_tags(&mut self, mut known: Vec<String>) {
-        sort_ignoring_case(&mut known);
+        sort_names(&mut known);
         self.known = Some(known);
     }
 

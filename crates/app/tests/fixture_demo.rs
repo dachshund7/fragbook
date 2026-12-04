@@ -115,8 +115,18 @@ fn test_fixture_demo() {
         for sort in [sort, sort.clicked(column)] {
             let sorted = Teams::of(&summary, sort);
             for (team, players) in [(&sorted.blue, &teams.blue), (&sorted.red, &teams.red)] {
+                let values = team.iter().map(|player| column.value(&player.scoreboard));
+                let in_order = if sort.descending {
+                    values.rev().is_sorted()
+                } else {
+                    values.is_sorted()
+                };
+                assert!(in_order, "{sort:?}");
+                // Sorted again, as it is
+                let mut again = team.clone();
+                sort.sort(&mut again);
                 assert!(
-                    team.is_sorted_by(|a, b| sort.compare(a, b).is_le()),
+                    again.iter().zip(team).all(|(a, b)| std::ptr::eq(*a, *b)),
                     "{sort:?}"
                 );
                 let mut ids: Vec<_> = team.iter().map(|player| player.user_id).collect();

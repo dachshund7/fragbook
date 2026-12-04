@@ -1,7 +1,11 @@
 //! The details view's players tab: the teams, a player's classes, and their scoreboards
 
-use fragbook_core::demo::analyzer::{
-    Class, GameSummary, MIN_CLASS_SECONDS, PlayerSummary, Scoreboard, Team, UserId, tick_seconds,
+use fragbook_core::demo::{
+    SortedName,
+    analyzer::{
+        Class, GameSummary, MIN_CLASS_SECONDS, PlayerSummary, Scoreboard, Team, UserId,
+        tick_seconds,
+    },
 };
 
 use crate::format;
@@ -64,11 +68,11 @@ pub fn primary_class(player: &PlayerSummary) -> Option<Class> {
     primary
 }
 
-/// What players are sorted by: their name ignoring case, then as it is, then the order they
-/// joined in
-pub(crate) fn name_order(player: &PlayerSummary) -> (String, String, UserId) {
+/// What players are sorted by: their name as the library sorts names ([`SortedName`]: as the
+/// search reads it, with the numbers in it in order), then as it is, then the order they joined in
+pub(crate) fn name_order(player: &PlayerSummary) -> (SortedName, String, UserId) {
     (
-        player.name.to_lowercase(),
+        SortedName::new(&player.name),
         player.name.clone(),
         player.user_id,
     )
@@ -157,25 +161,31 @@ impl Sort {
         }
     }
 
-    /// Orders two players as the tables list them: by the column, then those it holds as equal by
+    /// Sorts `players` as the tables list them: by the column, then those it holds as equal by
     /// points, the most first, then by name, whichever way the column goes
-    #[must_use]
-    pub fn compare(self, a: &PlayerSummary, b: &PlayerSummary) -> std::cmp::Ordering {
-        let by_column = match self.column {
-            Column::Name => name_order(a).cmp(&name_order(b)),
-            column => column
+    pub fn sort(self, players: &mut [&PlayerSummary]) {
+        // By name first, each made once rather than once a comparison, which the stable sort by
+        // the column then keeps between players it holds as equal
+        players.sort_by_cached_key(|player| name_order(player));
+        if self.column == Column::Name {
+            // No two players are equal by name, which ends with their user ID
+            if self.descending {
+                players.reverse();
+            }
+            return;
+        }
+        players.sort_by(|a, b| {
+            let by_column = self
+                .column
                 .value(&a.scoreboard)
-                .cmp(&column.value(&b.scoreboard)),
-        };
-        let by_column = if self.descending {
-            by_column.reverse()
-        } else {
-            by_column
-        };
-
-        by_column
-            .then_with(|| b.scoreboard.points.cmp(&a.scoreboard.points))
-            .then_with(|| name_order(a).cmp(&name_order(b)))
+                .cmp(&self.column.value(&b.scoreboard));
+            let by_column = if self.descending {
+                by_column.reverse()
+            } else {
+                by_column
+            };
+            by_column.then_with(|| b.scoreboard.points.cmp(&a.scoreboard.points))
+        });
     }
 
     /// What the sorted column's header tells a screen reader of the order: "Sorted, most first"
@@ -218,7 +228,7 @@ impl<'a> Teams<'a> {
             }
         }
         for team in [&mut teams.blue, &mut teams.red] {
-            team.sort_by(|a, b| sort.compare(a, b));
+            sort.sort(team);
         }
 
         teams
@@ -459,6 +469,36 @@ mod tests {
         assert_eq!(ids(&teams.red), [1, 6, 3]);
         assert_eq!(ids(&teams.blue), [2, 5]);
         assert_eq!(ids(&teams.others), [4]);
+    }
+
+    /// Names sort as the library sorts a demo's: as the search reads them, whatever their
+    /// capitals, accents or styled letters, with the numbers in them in order
+    #[test]
+    fn test_sort_by_name() {
+        let summary = GameSummary {
+            players: [
+                "player10",
+                "Éclair",
+                "player2",
+                "\u{1d41d}\u{1d41a}\u{1d427}",
+                "Bea",
+            ]
+            .into_iter()
+            .zip(1..)
+            .map(|(name, user_id)| PlayerSummary {
+                name: name.into(),
+                ..player(user_id, [10, 0], 0)
+            })
+            .collect(),
+            ..GameSummary::default()
+        };
+        let by_name = Sort::default().clicked(Column::Name);
+        // "𝐝𝐚𝐧" in bold letters is "dan"
+        assert_eq!(ids(&Teams::of(&summary, by_name).red), [5, 4, 2, 3, 1]);
+        assert_eq!(
+            ids(&Teams::of(&summary, by_name.clicked(Column::Name)).red),
+            [1, 3, 2, 4, 5]
+        );
     }
 
     #[test]

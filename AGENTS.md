@@ -191,3 +191,23 @@ The apps search a SQLite database of every demo of the folders the user added (`
 ## Releases
 
 The app version is `version` under `[workspace.package]` in the root `Cargo.toml`, which every crate inherits. Pushing a tag that is that version (`2.3.0`) runs `.github/workflows/release.yml`, which first checks that the tag is the version and that `CHANGES.md` has its section, then builds the GTK app with LTO on Ubuntu 24.04, packs it with `make-tarball.sh`, and puts the tarball in a draft GitHub release, with the version's section of `CHANGES.md` as its notes, read from the tagged commit through the API. Only the draft job can write to the repository, and it runs none of its code. `CHANGES.md` has an `[unreleased]` section at the top, with Added, Changed, Fixed and Removed, written for users: add to it with a change they'd notice. Run by hand, the workflow only builds the tarball, and warns of a missing section: `RELEASING.md` has it run on the release commit, once CI has passed, before the tag. `RELEASING.md` has the checklist, and the dependency updates between releases.
+
+## Writing
+
+These rules cover the Markdown files (`README.md`, `CHANGES.md`, `RELEASING.md` and this one) and the wiki, which is a repository of its own (`dachshund7/fragbook.wiki`, usually checked out beside this one as `../fragbook.wiki`). The first applies to everything written in the project.
+
+- American English everywhere: UI text, documents and the wiki, comments, log and commit messages, and identifiers (`analyzer`, `color`, `canceled`, `labeled`, `normalize`, `gray`, `license` as a noun). What comes from elsewhere stays as it is: dependencies' names, such as tf-demo-parser's `analyser` and tokio's `is_cancelled`, and quoted game or Steam text. `typos` doesn't catch British spellings, so check by eye.
+- Plain, direct sentences that say what a thing does. No marketing words (powerful, seamless, accurate, interactive, simply), no filler labels ("Rules to know:"), and no opening sentence that describes the page ("This page describes…").
+- No em dashes. Use a colon, a semicolon, a comma, parentheses or a new sentence.
+- **Bold** for the names of UI elements (buttons, menus, tabs, dialog fields), written as the app writes them, and for the label that starts a list item naming a thing, such as a requirement or an error message. Not for emphasis.
+- Code formatting for what's typed or read literally: search terms, commands, cvars, file names and paths. App messages quoted in a table are plain text.
+- GitHub alert boxes (`> [!WARNING]`, `> [!IMPORTANT]`) only for what can cost the reader something, such as a security exposure or data that can't be rebuilt (`plays.db`). Anything else is plain text.
+- Each fact in one place, which the others link to, so that two pages can't disagree. A link may sum the fact up in a clause; its details stay in its home.
+- Check every claim against the code, not against another document: the README, the change log and the wiki have each been wrong in ways only the code showed. UI names come from the `.blp` files and the strings in `crates/app` and `crates/gtk`; a button that shows only an icon goes by its tooltip.
+- Hard-wrap prose at 100 columns, except in this file, which keeps each paragraph and list item to one line. Tables and code blocks can run longer.
+- In `CHANGES.md` and the README's feature list, items end without a period. Added and Changed say what Fragbook does now; Fixed says what went wrong before, as "Renaming a demo to the name of another replaced that demo", then what it does instead.
+
+In the wiki:
+
+- A page's file name is its URL. The app links to `Contributing-a-map-thumbnail` (`crates/app/src/screens/details.rs`) and `Playing-demos-over-RCON` (`crates/gtk/ui/header-end.blp`), and the README to those, `Search-syntax` and `Recording-a-clip`, so they're never renamed or deleted; a page that has to move leaves a page under its old name that links to the new one. A new page is listed on `Home.md` and `_Sidebar.md`.
+- Every search example parses: run each through `fragbook_core::search::Query::parse` and look at its `problems()`, alone and with a word after it, since a value at the end of a search is taken as still being typed and passes unchecked. Examples tag what Fragbook can't know (`tag:scrim`), not what it tracks (`-has:played`, never `-tag:watched`).

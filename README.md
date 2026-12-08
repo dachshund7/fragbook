@@ -4,7 +4,7 @@
 
 <h1 align="center">Fragbook</h1>
 
-<p align="center">A demo manager for Team Fortress 2, for Linux and GNOME.</p>
+<p align="center">A demo manager for Team Fortress 2 on Linux.</p>
 
 <p align="center">
   <a href="https://github.com/dachshund7/fragbook/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/dachshund7/fragbook/ci.yml?branch=main&label=CI"></a>

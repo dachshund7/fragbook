@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [unreleased]
 
 Fragbook's first release, a fork of DemoMan 2.2.0 that replaces its app with a native one for
-Linux and GNOME.
+Linux.
 
 ### Added
 
